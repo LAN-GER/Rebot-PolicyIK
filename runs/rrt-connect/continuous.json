@@ -1,0 +1,148 @@
+{
+  "seeed_revision": "131dcf2c252802be54903e3f14c3222e16ce4125",
+  "tolerance_mm": 1.0,
+  "horizon_steps": 900,
+  "required_samples": 7,
+  "control_dt": 0.03333333333333333,
+  "gravity_feedforward": true,
+  "model": "models/reach.xml",
+  "joint_limits_deg": [
+    [
+      -145.0,
+      0.0,
+      0.0,
+      -80.0,
+      -89.95437383553924,
+      -90.0
+    ],
+    [
+      145.0,
+      170.0,
+      179.9087476710785,
+      89.95437383553924,
+      89.95437383553924,
+      90.0
+    ]
+  ],
+  "continuous": true,
+  "seed": 91000,
+  "results": [
+    {
+      "goal": [
+        0.46,
+        0.03,
+        0.36
+      ],
+      "steps": 30,
+      "Seeed IK (XYZ)": {
+        "status": "reached",
+        "final_mm": 0.07367594912966484,
+        "contacts": [],
+        "simulated_s": 1.0,
+        "settled_s": 0.5,
+        "ik_solved": true,
+        "ik_residual_mm": 0.06418245372709264,
+        "ik_iterations": 10
+      },
+      "RRT-Connect + PolicyIK": {
+        "status": "reached",
+        "final_mm": 0.01675636133187649,
+        "contacts": [],
+        "simulated_s": 1.0,
+        "settled_s": 0.7,
+        "path_segments": 1,
+        "direct_segment_clear": true,
+        "handoff_mm": 3.672785265359454,
+        "policy_fine_steps": 13,
+        "reapproaches": 0
+      }
+    },
+    {
+      "goal": [
+        -0.1679559,
+        -0.012525,
+        0.3996063
+      ],
+      "steps": 144,
+      "Seeed IK (XYZ)": {
+        "status": "reached",
+        "final_mm": 0.05902073924448248,
+        "contacts": [],
+        "simulated_s": 4.8,
+        "settled_s": 1.7,
+        "ik_solved": true,
+        "ik_residual_mm": 0.05899325555273062,
+        "ik_iterations": 24
+      },
+      "RRT-Connect + PolicyIK": {
+        "status": "reached",
+        "final_mm": 0.11434953169641855,
+        "contacts": [],
+        "simulated_s": 4.8,
+        "settled_s": 4.2,
+        "path_segments": 1,
+        "direct_segment_clear": true,
+        "handoff_mm": 2.9981395956343952,
+        "policy_fine_steps": 28,
+        "reapproaches": 0
+      }
+    },
+    {
+      "goal": [
+        0.0,
+        0.0,
+        0.3
+      ],
+      "steps": 0,
+      "Seeed IK (XYZ)": {
+        "status": "unreachable",
+        "final_mm": 195.61659761961525,
+        "contacts": [],
+        "simulated_s": 0.0,
+        "settled_s": null
+      },
+      "RRT-Connect + PolicyIK": {
+        "status": "unreachable",
+        "final_mm": 195.6395836911068,
+        "contacts": [],
+        "simulated_s": 0.0,
+        "settled_s": null,
+        "path_segments": 0,
+        "direct_segment_clear": null,
+        "handoff_mm": null,
+        "policy_fine_steps": 0,
+        "reapproaches": 0
+      }
+    },
+    {
+      "goal": [
+        0.2,
+        0.0,
+        0.3
+      ],
+      "steps": 124,
+      "Seeed IK (XYZ)": {
+        "status": "reached",
+        "final_mm": 0.09469986519646305,
+        "contacts": [],
+        "simulated_s": 4.133333,
+        "settled_s": 1.5,
+        "ik_solved": true,
+        "ik_residual_mm": 0.09472773049562638,
+        "ik_iterations": 13
+      },
+      "RRT-Connect + PolicyIK": {
+        "status": "reached",
+        "final_mm": 0.019014235853336173,
+        "contacts": [],
+        "simulated_s": 4.133333,
+        "settled_s": 3.8,
+        "path_segments": 1,
+        "direct_segment_clear": true,
+        "handoff_mm": 3.006067565674351,
+        "policy_fine_steps": 14,
+        "reapproaches": 0
+      }
+    }
+  ]
+}

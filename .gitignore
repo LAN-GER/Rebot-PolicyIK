@@ -1,0 +1,8 @@
+.venv/
+.venv-hardware/
+rebot_policyik_sdk/build/
+rebot_policyik_sdk/*.egg-info/
+__pycache__/
+runs/
+MUJOCO_LOG.TXT
+dist/

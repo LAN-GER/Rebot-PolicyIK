@@ -1,0 +1,27 @@
+[project]
+name = "rebot-policyik"
+version = "0.1.0"
+description = "Position-only PolicyIK with PPO for the reBot B601-RS in MuJoCo"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "gymnasium[mujoco]>=1.4,<2",
+    "mujoco==3.8.1",
+    "numpy>=2.2,<3",
+    "ompl==2.0.1",
+    "pillow>=10",
+    "pyyaml>=6,<7",
+    "stable-baselines3==2.9.2",
+    "tensorboard>=2.18,<3",
+    "torch==2.9.1",
+]
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }

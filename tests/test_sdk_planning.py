@@ -1,0 +1,404 @@
+"""Offline tests of the hardware geometry, reference gate and SDK lifecycle."""
+
+from threading import Event, Thread
+from time import monotonic
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+import numpy as np
+
+from rebot_policyik_sdk import HomeHoldingError, PolicyIK
+from rebot_policyik_sdk.motion import MotionRejected, PlannedMotion, RefinementStalled
+from rebot_policyik_sdk.servo_io import CONTROL_DT
+from test_policyik_sdk import Motor
+
+
+class HardwarePaths(unittest.TestCase):
+    def setUp(self):
+        self.arm = PolicyIK()
+        self.q = np.deg2rad([1, 1.5, 1, -.7, .4, 1.7])
+        self.motors = [Motor(q) for q in self.q]
+        fake = patch("rebot_policyik_sdk.rs_bus.Controller")
+        self.bus = fake.start()
+        self.addCleanup(fake.stop)
+        self.bus.return_value.add_robstride_motor.side_effect = lambda i, host, model: self.motors[i - 1]
+        self.arm._bus.channel = "planned-test-" + uuid4().hex
+        self.addCleanup(self.arm.end, home=False)
+
+    def test_sweep_from_negative_feedback_checks_intermediate_geometry(self):
+        geometry = self.arm._geometry
+        measured = self.q.copy()
+        measured[2] = np.deg2rad(-2.)
+        reference = measured.copy()
+        reference[2] = 0.
+
+        def clear_except_midpoint():
+            j3 = geometry.guard.probe.qpos[geometry.q_idx[2]]
+            return not np.isclose(j3, np.deg2rad(-1.))
+
+        with patch.object(geometry.guard, "clear_geometry", side_effect=clear_except_midpoint):
+            with self.assertRaisesRegex(RuntimeError, "collision model"):
+                geometry.check_hold(measured, reference)
+            with self.assertRaises(MotionRejected):
+                geometry.check_step(measured, reference, reference, np.zeros(6))
+        self.assertFalse(geometry.guard.measured_edge_valid(reference, measured))
+
+    def test_cartesian_goal_detours_in_the_packaged_gripper_envelope(self):
+        g = self.arm._geometry
+        start = np.array([.42409, 2.39131, 1.89535, -.93546, 1.20349, -.27032])
+        xyz = np.array([.39776, .59908, .04245])
+        path, end = g.plan(start, xyz, .001)
+        self.assertFalse(g.guard.edge_valid(start, end))
+        self.assertGreater(len(path), 2)
+        for a, b in zip(path, [*path[1:], end]):
+            self.assertTrue(g.guard.edge_valid(a, b))
+        self.assertLess(np.linalg.norm(g.guard.tcp_at(end) - xyz), .00012)
+        self.assertAlmostEqual(np.linalg.norm(g.guard.tcp_at(path[-1]) - xyz), .00025, delta=.00002)
+        self.bus.assert_not_called()
+
+    def test_blocked_home_edge_uses_intermediate_posture_and_stays_clear(self):
+        g, policy = self.arm._geometry, self.arm._policy
+        q = np.array([1.80752, 1.64755, .25369, -.20045, 1.26156, -1.47582])
+        self.assertFalse(g.guard.edge_valid(q, np.zeros(6)))
+        path, end = g.plan(q, None, 0.)
+        np.testing.assert_array_equal(end, np.zeros(6))
+        self.assertGreater(len(path), 2)
+        policy.reset(q)
+        speed = .05
+        motion = PlannedMotion(g, policy, path, speed, None)
+        velocity = np.zeros(6)
+        for i in range(int(motion.timeout / CONTROL_DT)):
+            motion.advance(CONTROL_DT, i * CONTROL_DT, q, velocity, None, None)
+            velocity = (policy.reference - q) / CONTROL_DT
+            self.assertLessEqual(np.max(np.abs(velocity)), speed + 1e-10)
+            q = policy.reference.copy()
+            self.assertTrue(g.guard.valid(q))
+            if motion.done:
+                break
+        self.assertTrue(motion.done)
+        np.testing.assert_array_equal(q, np.zeros(6))
+        self.bus.assert_not_called()
+
+    def test_reported_encoder_pose_can_start_fine_control(self):
+        g, policy = self.arm._geometry, self.arm._policy
+        goal, rotation = np.full(3, .3), np.eye(3)
+        path, _ = g.plan(np.zeros(6), goal, .001, rotation=rotation)
+        waypoint = path[-1]
+        measured = np.array([-1.24065, 1.49453, .83950, .63816, -1.23873, .00115])
+        xyz, measured_rotation, _ = policy.fk(measured)
+        # Replay the hold at the last reference with stationary encoder feedback.
+        policy.reset(waypoint)
+        motion = PlannedMotion(g, policy, [waypoint, waypoint], np.deg2rad(20.), goal, rotation,
+                               fine_speed=np.deg2rad(15.))
+        step = (measured, np.zeros(6), xyz, measured_rotation, .001)
+        motion.advance(CONTROL_DT, 0., *step)
+        self.assertFalse(motion.fine)
+        motion.advance(CONTROL_DT, CONTROL_DT, *step)
+        self.assertTrue(motion.fine)
+        self.assertGreater(np.linalg.norm(xyz - goal), .001)
+        motion.advance(CONTROL_DT, 2 * CONTROL_DT, *step)
+        self.assertGreater(np.max(np.abs(policy.reference - waypoint)), 0.)
+        self.bus.assert_not_called()
+
+    def test_pose_hold_resets_on_gap_position_or_rotation_excursion(self):
+        geometry, policy = self.arm._geometry, self.arm._policy
+        xyz, rotation, _ = policy.fk(self.q)
+        for gap, speed, offset, twist in ((3 * CONTROL_DT, 0., 0., 0.),
+                                          (CONTROL_DT, 0., .0011, 0.),
+                                          (CONTROL_DT, 0., 0., 1.1)):
+            with self.subTest(gap=gap, speed=speed, offset=offset, twist=twist):
+                policy.reset(self.q)
+                motion = PlannedMotion(geometry, policy, [self.q, self.q], .2, xyz, rotation)
+                motion.fine = True
+                stamp = 0.
+                def tick(dt=CONTROL_DT, velocity=0., delta=0., angle=0.):
+                    nonlocal stamp
+                    stamp += dt
+                    q = self.q.copy()
+                    q[-1] += np.deg2rad(angle)
+                    _, actual_rotation, _ = policy.fk(q)
+                    motion.advance(dt, stamp, q, np.full(6, velocity), xyz + [delta, 0, 0],
+                                   actual_rotation, .001)
+
+                with patch.object(policy, "advance") as actor:
+                    tick()
+                    tick()
+                    self.assertFalse(motion.done)
+                    actor.assert_not_called()
+                    tick(gap, speed, offset, twist)
+                    self.assertFalse(motion.done)
+                    self.assertIsNone(motion.goal_hold_since)
+                    policy.reference = self.q.copy()
+                    tick()
+                    tick()
+                    self.assertFalse(motion.done)
+                    for _ in range(7):
+                        tick()
+                    self.assertTrue(motion.done)
+
+    def test_settling_near_tolerance_boundary_keeps_normal_dwell(self):
+        geometry, policy = self.arm._geometry, self.arm._policy
+        policy.reset(self.q)
+        xyz, rotation, _ = policy.fk(self.q)
+        motion = PlannedMotion(geometry, policy, [self.q, self.q], .2, xyz + [.0008, 0, 0])
+        motion.fine = True
+        with patch.object(policy, "advance"):
+            for i in range(9):
+                motion.advance(CONTROL_DT, i * CONTROL_DT, self.q, np.zeros(6), xyz, rotation, .001)
+                self.assertEqual(motion.done, i * CONTROL_DT >= .20)
+
+    def test_terminal_jitter_requires_bounded_encoder_span(self):
+        g, p = self.arm._geometry, self.arm._policy
+        goal = np.full(3, .3)
+        path, _ = g.plan(np.zeros(6), goal, .001, rotation=np.eye(3))
+        waypoint = path[-1]
+        for name, drive, drift, amplitude, expected in (
+                ("bounded jitter", np.zeros(6), 0., .04, True),
+                ("missing velocity", None, 0., .04, True),
+                ("moving drive", np.full(6, .04), 0., .04, True),
+                ("angular drift", np.zeros(6), .06, 0., False),
+                ("fast excursion", np.zeros(6), 0., .06, False)):
+            with self.subTest(name=name):
+                p.reset(waypoint)
+                motion = PlannedMotion(g, p, [waypoint, waypoint], np.deg2rad(20.), goal, np.eye(3))
+                prev = waypoint.copy()
+                for i in range(30):
+                    q = waypoint.copy()
+                    q[-1] += np.deg2rad((-1)**i * amplitude + i * drift)
+                    xyz, rotation, _ = p.fk(q)
+                    motion.advance(CONTROL_DT, i * CONTROL_DT, q, (q - prev) / CONTROL_DT,
+                                   xyz, rotation, .001, motor_velocity=drive)
+                    prev = q
+                    if motion.done:
+                        break
+                self.assertEqual(motion.done, expected)
+
+    def test_drive_disagreement_at_last_waypoint_confirms_only_bounded_goal_hold(self):
+        g, p = self.arm._geometry, self.arm._policy
+        goal, rotation = np.full(3, .3), np.eye(3)
+        path, _ = g.plan(np.zeros(6), goal, .001, rotation=rotation)
+        waypoint = path[-1]
+        for mode, drive_deg_s in (("stationary", 3.520), ("stationary", -4.),
+                                  ("drifting", 3.520), ("overspeed", 4.001), ("gapped", 3.520)):
+            with self.subTest(mode=mode):
+                p.reset(waypoint)
+                motion = PlannedMotion(g, p, [waypoint, waypoint], .3, goal, rotation)
+                previous = waypoint.copy()
+                stamp = 0.
+                for i in range(32):
+                    interval = 3 * CONTROL_DT if mode == "gapped" and i % 5 == 0 else CONTROL_DT
+                    stamp += interval
+                    q = waypoint.copy()
+                    increment = .678 * CONTROL_DT
+                    q[5] += np.deg2rad(increment * (i if mode == "drifting" else i % 2))
+                    drive = np.zeros(6)
+                    drive[5] = np.deg2rad(drive_deg_s)
+                    xyz, rot, _ = p.fk(q)
+                    motion.advance(interval, stamp, q, (q-previous)/interval, xyz, rot, .001,
+                                   motor_velocity=drive)
+                    previous = q
+                self.assertEqual(motion.done, mode in ("stationary", "overspeed"))
+
+    def test_measured_goal_hold_after_replan_or_in_fine_control(self):
+        g, p = self.arm._geometry, self.arm._policy
+        goal = np.full(3, .3)
+        _, end = g.plan(np.zeros(6), goal, .001, rotation=np.eye(3))
+        drive = np.zeros(6)
+        drive[3] = np.deg2rad(3.982)
+        for fine in (False, True):
+            with self.subTest(fine=fine):
+                p.reset(end)
+                motion = PlannedMotion(g, p, [end, end], .3, goal, np.eye(3))
+                motion.fine = fine
+                prev = end.copy()
+                for i in range(32):
+                    q = end.copy()
+                    q[3] += np.deg2rad(.681 * CONTROL_DT * (i % 2))
+                    xyz, rot, _ = p.fk(q)
+                    # Synthetic feedback with the reported residual and bounded motion.
+                    xyz = xyz + [.00015, -.00040, -.00048]
+                    # A drive velocity spike alone must not interrupt a measured hold.
+                    speeds = drive * (1.02 if i == 4 else 1.)
+                    motion.advance(CONTROL_DT, i * CONTROL_DT, q, (q-prev)/CONTROL_DT,
+                                   xyz, rot, .001, motor_velocity=speeds)
+                    if i == 0:
+                        held = p.reference.copy()
+                    if i > 0:
+                        np.testing.assert_array_equal(p.reference, held)
+                    if i < 6:
+                        self.assertFalse(motion.done)
+                    prev = q
+                self.assertTrue(motion.done)
+                self.assertEqual(motion.policy_evaluations, 0)
+
+    def test_measured_pose_can_hold_with_static_reference_offset(self):
+        g, p = self.arm._geometry, self.arm._policy
+        p.reset(self.q)
+        measured = self.q.copy()
+        measured[0] += np.deg2rad(.4)
+        goal, rot, _ = p.fk(measured)
+        command_xyz, _, _ = p.fk(self.q)
+        self.assertGreater(np.linalg.norm(goal - command_xyz), .001)
+        motion = PlannedMotion(g, p, [self.q, self.q], .3, goal, rot)
+        for i in range(32):
+            motion.advance(CONTROL_DT, i * CONTROL_DT, measured, np.zeros(6),
+                           goal, rot, .001, motor_velocity=np.full(6, np.deg2rad(5.)))
+        self.assertTrue(motion.done)
+        np.testing.assert_array_equal(p.reference, self.q)
+
+    def test_pose_crossing_target_with_leading_reference_cannot_fast_confirm(self):
+        geometry, policy = self.arm._geometry, self.arm._policy
+        reference = self.q.copy()
+        reference[-1] += np.deg2rad(.8)
+        policy.reset(reference)
+        xyz, rotation, _ = policy.fk(self.q)
+        motion = PlannedMotion(geometry, policy, [reference, reference], .2, xyz, rotation)
+        motion.fine = True
+        with patch.object(policy, "advance"):
+            for i in range(3):
+                motion.advance(CONTROL_DT, i * CONTROL_DT, self.q, np.zeros(6), xyz, rotation, .001)
+        self.assertFalse(motion.done)
+
+    def test_two_degree_limit_only_applies_at_policy_handoff(self):
+        g, policy = self.arm._geometry, self.arm._policy
+        q = self.q.copy()
+        q[5] = 0.
+        xyz, rotation, _ = policy.fk(q)
+        xyz = xyz + [.003, 0, 0]  # Requires refinement after the handoff.
+        measured_xyz, _, _ = policy.fk(q)
+        for name, path, goal, error, moving, expected_fine in (
+                ("positive boundary", [q, q], xyz, 2., False, True),
+                ("negative boundary", [q, q], xyz, -2., False, True),
+                ("outside", [q, q], xyz, -2.001, False, False),
+                ("still moving", [q, q], xyz, 1., True, False),
+                ("intermediate", [q, q, q], xyz, 1., False, False),
+                ("home outside tolerance", [q, q], None, 2.001, False, False)):
+            with self.subTest(name=name):
+                policy.reset(q)
+                motion = PlannedMotion(g, policy, path, .3, goal)
+                measured = q.copy()
+                measured[5] += np.deg2rad(error)
+                velocity = np.full(6, np.deg2rad(4.01 if moving else 4.))
+                for frame in range(12):
+                    motion.advance(CONTROL_DT, frame * CONTROL_DT, measured, velocity, measured_xyz, rotation, .001)
+                    if motion.fine or motion.done:
+                        break
+                self.assertEqual(motion.fine, expected_fine)
+                self.assertFalse(motion.done)
+                if not expected_fine:
+                    self.assertEqual(motion.index, 0)
+
+    def test_planning_keeps_sending_holds_and_rejects_without_motion(self):
+        self.arm.start()
+        entered, release = Event(), Event()
+        rejected = []
+
+        plan = self.arm._geometry.plan
+        def reject(measured, goal, *args):
+            if goal is None:
+                return plan(measured, goal, *args)
+            entered.set()
+            release.wait(1.)
+            raise MotionRejected("no exact collision-free path")
+
+        def move():
+            try:
+                self.arm.move_to_ik(.30, 0., .23)
+            except MotionRejected as exc:
+                rejected.append(str(exc))
+
+        with patch.object(self.arm._geometry, "plan", side_effect=reject):
+            work = Thread(target=move)
+            work.start()
+            try:
+                self.assertTrue(entered.wait(1.))
+                ticks = self.motors[-1].sequence
+                with self.arm._changed:
+                    self.assertTrue(self.arm._changed.wait_for(lambda: self.motors[-1].sequence >= ticks + 10, .5))
+                np.testing.assert_array_equal([m.reference for m in self.motors], self.q)
+            finally:
+                release.set()
+                work.join(5.)
+        self.assertTrue(rejected)
+        self.assertFalse(any(m.disabled for m in self.motors))
+        np.testing.assert_array_equal([m.reference for m in self.motors], self.q)
+
+    def test_no_home_path_never_falls_back_to_direct_zero(self):
+        self.arm.start()
+        with patch.object(self.arm._geometry.planner, "path_to", return_value=None):
+            with self.assertRaisesRegex(HomeHoldingError, "no exact"):
+                self.arm.end()
+        self.assertFalse(any(m.disabled for m in self.motors))
+        np.testing.assert_array_equal([m.reference for m in self.motors], self.q)
+        self.arm.end()
+        self.assertTrue(self.arm.homed_and_disabled)
+
+    def test_measured_start_is_not_an_extra_stop_on_a_verified_edge(self):
+        arm = self.arm
+        arm.start()
+        motor = self.motors[3]
+        send = motor.send_mit
+        bias = np.deg2rad(.15)
+
+        def follow_with_bias(pos, *args):
+            send(pos, *args)
+            motor.pos = pos + bias
+
+        motor.send_mit = follow_with_bias
+        with arm._changed:
+            self.assertTrue(arm._changed.wait_for(lambda: abs(arm._previous_q[3] - self.q[3]) > .002, 1.))
+        target = self.q.copy()
+        target[0] += .02
+        goal = arm._policy.fk(target)[0]
+        report = {}
+        plan = arm._geometry.plan
+        def single_edge(measured, goal, *args):
+            if goal is None:
+                return plan(measured, goal, *args)
+            return [measured.copy(), target], target
+
+        with patch.object(arm._geometry, "plan", side_effect=single_edge):
+            arm.move_to_ik(*goal, timeout=1.2, diagnostics=report)
+            self.assertGreater(report["reference_peak_deg"][0], .8)
+            self.assertGreater(report["encoder_peak_deg"][0], .7)
+            self.assertGreater(report["tcp_peak_mm"], 2.)
+            self.assertNotEqual(report["stage"], "start_bridge")
+
+    def test_edge_join_requires_fresh_pose_near_planning_origin_and_same_reference(self):
+        arm = self.arm
+        arm._policy.reset(self.q)
+        planned_start = self.q.copy()
+        planned_start[3] += .003
+        path = [planned_start, planned_start + .01]
+        arm._previous_q = planned_start.copy()
+        def install(reference):
+            arm._stamp = monotonic()
+            return arm._install_path(path, .05, np.array([0., .3, .3]), join_reference=reference)
+        self.assertFalse(install(self.q).has_start_bridge)
+        self.assertTrue(install(self.q + .001).has_start_bridge)
+        arm._previous_q[0] += .003
+        self.assertTrue(install(self.q).has_start_bridge)
+
+    def test_unsafe_refinement_never_reaches_motors(self):
+        self.arm.start()
+        target = np.asarray(self.arm.get_position()) + [0., 0., .002]
+        # Keep a measured residual even when the planned reference reaches the goal.
+        for motor in self.motors:
+            def stationary(*args, send=motor.send_mit, m=motor, pos=motor.pos):
+                send(*args)
+                m.pos = pos
+            motor.send_mit = stationary
+        attempted = []
+        def unsafe(*args):
+            attempted.append(True)
+            self.arm._policy.reference = np.full(6, 4.)
+
+        report = {}
+        with patch.object(self.arm._policy, "advance", side_effect=unsafe):
+            with self.assertRaises(RefinementStalled):
+                self.arm.move_to_ik(*target, diagnostics=report)
+        self.assertEqual(len(attempted), 1)
+        self.assertEqual(report["policy_evaluations"], len(attempted))
+        np.testing.assert_allclose(self.arm._policy.reference, [m.pos for m in self.motors])
+        self.assertFalse(any(m.disabled for m in self.motors))

@@ -1,0 +1,91 @@
+{
+  "seeed_revision": "131dcf2c252802be54903e3f14c3222e16ce4125",
+  "tolerance_mm": 1.0,
+  "horizon_steps": 900,
+  "required_samples": 7,
+  "control_dt": 0.03333333333333333,
+  "gravity_feedforward": true,
+  "model": "models/reach.xml",
+  "joint_limits_deg": [
+    [
+      -145.0,
+      0.0,
+      0.0,
+      -80.0,
+      -89.95437383553924,
+      -90.0
+    ],
+    [
+      145.0,
+      170.0,
+      179.9087476710785,
+      89.95437383553924,
+      89.95437383553924,
+      90.0
+    ]
+  ],
+  "continuous": true,
+  "seed": 91000,
+  "results": [
+    {
+      "goal": [
+        -0.169,
+        -0.311,
+        0.072
+      ],
+      "steps": 88,
+      "Seeed IK (XYZ)": {
+        "status": "reached",
+        "final_mm": 0.09278755564349606,
+        "contacts": [],
+        "simulated_s": 2.933333,
+        "settled_s": 1.3333333333333333,
+        "ik_solved": true,
+        "ik_residual_mm": 0.09275826970485947,
+        "ik_iterations": 15
+      },
+      "RRT-Connect + PolicyIK": {
+        "status": "reached",
+        "final_mm": 0.011290455893862975,
+        "contacts": [],
+        "simulated_s": 2.933333,
+        "settled_s": 2.533333333333333,
+        "path_segments": 1,
+        "direct_segment_clear": true,
+        "handoff_mm": 3.4493505473209707,
+        "policy_fine_steps": 16,
+        "reapproaches": 0
+      }
+    },
+    {
+      "goal": [
+        -0.258,
+        0.106,
+        0.046
+      ],
+      "steps": 193,
+      "Seeed IK (XYZ)": {
+        "status": "ik_failed",
+        "final_mm": 427.120835856874,
+        "contacts": [],
+        "simulated_s": 6.433333,
+        "settled_s": null,
+        "ik_solved": false,
+        "ik_residual_mm": 33.70108619009143,
+        "ik_iterations": 33
+      },
+      "RRT-Connect + PolicyIK": {
+        "status": "reached",
+        "final_mm": 0.07936857268916638,
+        "contacts": [],
+        "simulated_s": 6.433333,
+        "settled_s": 5.966666666666667,
+        "path_segments": 2,
+        "direct_segment_clear": false,
+        "handoff_mm": 3.006175323671153,
+        "policy_fine_steps": 19,
+        "reapproaches": 0
+      }
+    }
+  ]
+}

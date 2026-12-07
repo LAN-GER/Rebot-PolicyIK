@@ -1,0 +1,19 @@
+<mujoco model="B601-RS point reach">
+  <include file="rs_arm.xml"/>
+  <compiler angle="radian" meshdir="meshes/"/>
+  <option timestep="0.0033333333333333335" integrator="implicitfast"/>
+  <statistic center="0.28 0 0.28" extent="0.68"/>
+  <contact>
+    <exclude body1="world" body2="link1"/>
+    <exclude body1="base_link" body2="link1"/>
+    <exclude body1="link2" body2="link5"/>
+    <exclude body1="link3" body2="link5"/>
+  </contact>
+  <worldbody>
+    <light pos="0.2 -0.4 1.5" dir="0 0 -1"/>
+    <geom name="floor" type="plane" size="1 1 0.02" rgba=".35 .37 .39 1"/>
+    <body name="goal" mocap="true">
+      <site name="target" size=".012" rgba="0 .8 .3 .7"/>
+    </body>
+  </worldbody>
+</mujoco>

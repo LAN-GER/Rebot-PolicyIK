@@ -1,0 +1,86 @@
+{
+  "seeed_revision": "131dcf2c252802be54903e3f14c3222e16ce4125",
+  "tolerance_mm": 1.0,
+  "horizon_steps": 450,
+  "required_samples": 7,
+  "control_dt": 0.03333333333333333,
+  "gravity_feedforward": true,
+  "model": "models/reach.xml",
+  "joint_limits_deg": [
+    [
+      -145.0,
+      0.0,
+      0.0,
+      -80.0,
+      -89.95437383553924,
+      -90.0
+    ],
+    [
+      145.0,
+      170.0,
+      179.9087476710785,
+      89.95437383553924,
+      89.95437383553924,
+      90.0
+    ]
+  ],
+  "continuous": true,
+  "seed": 91000,
+  "results": [
+    {
+      "goal": [
+        0.46,
+        0.03,
+        0.36
+      ],
+      "steps": 21,
+      "Seeed IK (XYZ)": {
+        "status": "reached",
+        "final_mm": 0.1414972614701293,
+        "contacts": [],
+        "simulated_s": 0.7,
+        "settled_s": 0.5,
+        "ik_solved": true,
+        "ik_residual_mm": 0.06418245372709264,
+        "ik_iterations": 10
+      },
+      "PolicyIK": {
+        "status": "reached",
+        "final_mm": 0.019686321318184083,
+        "contacts": [],
+        "simulated_s": 0.7,
+        "settled_s": 0.4
+      }
+    },
+    {
+      "goal": [
+        -0.1679559,
+        -0.012525,
+        0.3996063
+      ],
+      "steps": 166,
+      "Seeed IK (XYZ)": {
+        "status": "reached",
+        "final_mm": 0.06391393270155199,
+        "contacts": [],
+        "simulated_s": 5.533333,
+        "settled_s": 1.3,
+        "ik_solved": true,
+        "ik_residual_mm": 0.06387750449314274,
+        "ik_iterations": 44
+      },
+      "PolicyIK": {
+        "status": "contact",
+        "final_mm": 403.481359788458,
+        "contacts": [
+          [
+            "link2",
+            "gripper_end"
+          ]
+        ],
+        "simulated_s": 5.513333,
+        "settled_s": null
+      }
+    }
+  ]
+}
