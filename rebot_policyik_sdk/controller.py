@@ -7,6 +7,7 @@ from time import monotonic
 
 import numpy as np
 
+from .hardware_config import DEFAULT_CONFIG, load_config
 from .policy import JOINTS, JointPolicy
 import pinocchio as pin
 from .motion import (HardwareGeometry, HOME_REST_SPEED, HOME_SETTLE_TIMEOUT, HOME_TOLERANCE,
@@ -32,6 +33,9 @@ class _MoveTrace:
         self.peak_q, self.peak_ref = np.zeros(6), np.zeros(6)
         self.peak_tcp = 0.
         self.motion = None
+        self.path_samples = self.paced_samples = 0
+        self.last_path_send = None
+        self.max_path_send_gap = 0.
         self.started = monotonic()
         self.observe(q, ref, xyz, rotation, velocity, motor_velocity)
 
@@ -42,6 +46,17 @@ class _MoveTrace:
         self.peak_ref = np.maximum(self.peak_ref, np.abs(ref - self.start_ref))
         self.peak_tcp = max(self.peak_tcp, np.linalg.norm(xyz - self.start_xyz))
 
+    def path_send(self, stamp, motion, fresh_feedback):
+        if motion is None or not motion.traversing:
+            self.last_path_send = None
+            return
+        if self.last_path_send is not None:
+            self.max_path_send_gap = max(self.max_path_send_gap, stamp - self.last_path_send)
+        self.last_path_send = stamp
+        if fresh_feedback:
+            self.path_samples += 1
+            self.paced_samples += int(motion.segment.pace < 1.)
+
     def report(self, goal, target_rotation):
         result = dict(stage="planning", reference_peak_deg=np.rad2deg(self.peak_ref).tolist(),
                       encoder_peak_deg=np.rad2deg(self.peak_q).tolist(), tcp_peak_mm=self.peak_tcp * 1000,
@@ -50,6 +65,8 @@ class _MoveTrace:
                       tracking_error_deg=np.rad2deg(self.ref - self.q).tolist(),
                       encoder_speed_deg_s=np.rad2deg(self.velocity).tolist(),
                       motor_speed_deg_s=None if self.motor_velocity is None else np.rad2deg(self.motor_velocity).tolist())
+        result.update(path_feedback_frames=self.path_samples, tracking_limited_frames=self.paced_samples,
+                      max_path_send_gap_ms=1000 * self.max_path_send_gap)
         if target_rotation is not None:
             result["rotation_error_deg"] = float(np.rad2deg(np.linalg.norm(rotation_error(target_rotation, self.rotation))))
         motion = self.motion
@@ -63,7 +80,7 @@ class _MoveTrace:
                 result.update(stage="start_bridge" if motion.has_start_bridge and motion.index == 0 else "path",
                               waypoint=motion.index + 1, waypoints=len(motion.waypoints),
                               waiting_for_settle=segment.elapsed >= segment.duration,
-                              max_axis_speed_deg_s=float(np.rad2deg(segment.max_axis_speed)),
+                              max_axis_speed_deg_s=float(np.rad2deg(np.max(np.abs(self.velocity)))),
                               segment_fraction=segment.elapsed / segment.duration,
                               waypoint_error_deg=np.rad2deg(segment.target - self.q).tolist())
         return result
@@ -79,7 +96,7 @@ class PolicyIK:
 
     controller_name = "RRT-Connect + PolicyIK"
 
-    def __init__(self, *, actor_path=None, max_joint_speed=FIRST_TRIAL_SPEED,
+    def __init__(self, *, actor_path=None, config_path=DEFAULT_CONFIG, max_joint_speed=FIRST_TRIAL_SPEED,
                  max_fine_speed=FIRST_TRIAL_SPEED, max_home_speed=FIRST_TRIAL_SPEED,
                  j2_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG,
                  j3_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG):
@@ -91,10 +108,11 @@ class PolicyIK:
         self._fine_speed = min(max_joint_speed, max_fine_speed)
         self._home_speed = min(max_joint_speed, max_home_speed)
         weights = Path(__file__).with_name("b601_rs.pt") if actor_path is None else actor_path
-        self._policy = JointPolicy(weights, j2_zero_tolerance_deg=j2_zero_tolerance_deg,
+        config = load_config(config_path)
+        self._policy = JointPolicy(weights, config=config, j2_zero_tolerance_deg=j2_zero_tolerance_deg,
                                    j3_zero_tolerance_deg=j3_zero_tolerance_deg)
         self._geometry = HardwareGeometry(self._policy)
-        self._bus = RSBus()
+        self._bus = RSBus(config)
         self._changed = Condition()
         self._lifecycle = Lock()
         self._stop = Event()
@@ -347,29 +365,48 @@ class PolicyIK:
         self._rotation = rotation
         self._geometry.check_hold(q, self._policy.reference)
         self._gravity = self._policy.gravity(q)
-        if self._home is not None:
-            try:
-                self._advance_checked(self._home, elapsed, stamp, q, velocity, position, rotation, 0.)
-            except MotionRejected as exc:
-                self._home_error, self._home = exc, None
-        elif self._goal is not None:
-            if monotonic() >= self._deadline:
-                self._goal = None
-            else:
-                try:
-                    self._advance_checked(self._motion, elapsed, stamp, q, velocity, position, rotation, self._tolerance)
-                    if self._motion.done:
-                        self._goal, self._reached = None, True
-                except MotionRejected as exc:
-                    self._motion_error, self._goal = exc, None
+        self._advance_motion(elapsed, stamp, sending=False)
         self._ready = True
         self._changed.notify_all()
 
-    def _advance_checked(self, motion, elapsed, stamp, q, velocity, position, rotation, tolerance):
+    def _advance_motion(self, interval, stamp, *, sending):
+        motion = self._home
+        if motion is None:
+            if self._goal is None:
+                return
+            if monotonic() >= self._deadline:
+                self._goal = None
+                self._changed.notify_all()
+                return
+            motion = self._motion
+        # Walk the checked joint-space edge at the MIT send rate. Arrival,
+        # transfer to the next waypoint and policy inference require new feedback.
+        if motion.traversing and not sending and motion.goal is not None:
+            motion.segment.pace_from_feedback(self._previous_q)
+        if motion.traversing != sending or motion.done:
+            return
+        try:
+            self._advance_checked(motion, interval, stamp, sending)
+        except MotionRejected as exc:
+            if motion is self._home:
+                self._home_error, self._home = exc, None
+            else:
+                self._motion_error, self._goal = exc, None
+            self._changed.notify_all()
+        else:
+            if motion.done and motion is not self._home:
+                self._goal, self._reached = None, True
+
+    def _advance_checked(self, motion, interval, stamp, sending):
+        q, velocity = self._previous_q, self._velocity
         previous = self._policy.reference.copy()
         try:
-            motion.advance(elapsed, stamp, q, velocity, position, rotation, tolerance,
-                           motor_velocity=self._motor_velocity)
+            if sending:
+                motion.stream_path(interval, q, velocity)
+            else:
+                motion.advance(interval, stamp, q, velocity, self._xyz, self._rotation,
+                               0. if motion is self._home else self._tolerance,
+                               motor_velocity=self._motor_velocity)
         except Exception as exc:
             # A failed actor or candidate must never leak a partially updated target to MIT.
             self._policy.reference = previous
@@ -387,7 +424,8 @@ class PolicyIK:
     def _loop(self):
         try:
             # Only report ready on streamed feedback newer than the register handoff.
-            handoff = next_read = monotonic()
+            send_period = 1 / self._bus.rate
+            handoff = next_read = last_send = monotonic()
             while not self._stop.is_set():
                 tick = monotonic()
                 with self._changed:
@@ -400,11 +438,17 @@ class PolicyIK:
                             next_read += CONTROL_DT
                             if next_read <= tick:
                                 next_read = tick + CONTROL_DT
+                    now = monotonic()
+                    # A delayed send never catches up by jumping several reference steps.
+                    self._advance_motion(min(now - last_send, send_period), now, sending=True)
+                    last_send = now
                     self._bus.send(self._policy.reference, self._gravity, self._stamp)
+                    if self._move_trace is not None and not self._closing:
+                        self._move_trace.path_send(monotonic(), self._motion, read_due)
                     if read_due and self._move_trace is not None and not self._closing and self._ready:
                         self._move_trace.observe(self._previous_q, self._policy.reference, self._xyz,
                                                  self._rotation, self._velocity, self._motor_velocity)
-                self._stop.wait(max(0, 1 / self._bus.rate - (monotonic() - tick)))
+                self._stop.wait(max(0, send_period - (monotonic() - tick)))
         except Exception as exc:
             with self._changed:
                 self._fault, self._running = str(exc), False

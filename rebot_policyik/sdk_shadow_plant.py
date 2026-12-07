@@ -10,6 +10,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from rebot_policyik_sdk import PolicyIK
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
 from rebot_policyik_sdk.policy import JOINTS
 from rebot_policyik_sdk.servo_io import ZERO_FEEDBACK_TOLERANCE_DEG
 import mujoco
@@ -90,9 +91,9 @@ class MemoryMotor:
         pass
 
 
-def replay(samples, actor, *, j2_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG,
+def replay(samples, actor, *, config_path=DEFAULT_CONFIG, j2_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG,
            j3_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG):
-    arm = PolicyIK(actor_path=actor, j2_zero_tolerance_deg=j2_zero_tolerance_deg,
+    arm = PolicyIK(actor_path=actor, config_path=config_path, j2_zero_tolerance_deg=j2_zero_tolerance_deg,
                    j3_zero_tolerance_deg=j3_zero_tolerance_deg)
     policy = arm._policy
     readings = np.asarray([r["q_rad"] for r in samples])
@@ -121,7 +122,8 @@ def replay(samples, actor, *, j2_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG,
     fault = None
     arm._bus.channel = "shadow-" + uuid4().hex
     with patch("rebot_policyik_sdk.rs_bus.Controller") as bus:
-        bus.return_value.add_robstride_motor.side_effect = lambda i, host, model: plant.handles[i-1]
+        handles = {j.motor_id: motor for j, motor in zip(arm._bus.joints, plant.handles)}
+        bus.return_value.add_robstride_motor.side_effect = lambda i, host, model: handles[i]
         try:
             arm.start()
             goal = np.asarray(arm.get_position()) + [0, 0, .005]
@@ -146,9 +148,9 @@ def replay(samples, actor, *, j2_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG,
 
 
 if __name__ == "__main__":
-    source, actor, output = map(Path, sys.argv[1:])
+    source, actor, output, config_path = map(Path, sys.argv[1:])
     capture = json.loads(source.read_text())
-    result = replay(capture["live_shadow"], actor,
+    result = replay(capture["live_shadow"], actor, config_path=config_path,
                     j2_zero_tolerance_deg=capture.get("j2_zero_tolerance_deg", ZERO_FEEDBACK_TOLERANCE_DEG),
                     j3_zero_tolerance_deg=capture.get("j3_zero_tolerance_deg", ZERO_FEEDBACK_TOLERANCE_DEG))
     output.write_text(json.dumps(result, allow_nan=False))

@@ -13,6 +13,7 @@ from .workspace import workspace_excludes
 
 
 FINE_REGION = .006  # metres, also applied to the weighted rotation error
+FINE_RESPONSE_TIME = .25  # seconds over which to apply a measured task-space residual
 ORIENTATION_TOLERANCE = np.deg2rad(1.)
 ARRIVAL_SPEED = .025  # rad/s per joint for measured arrival
 WAYPOINT_TOLERANCE = .002  # rad per joint
@@ -132,6 +133,7 @@ class JointSegment:
         self.parking = parking
         self.position_tolerance = HOME_TOLERANCE if parking else waypoint_tolerance
         self.duration = segment_duration(reference, self.target, speed, homing or parking)
+        self.pace = 1.
         self.peak_velocity = 1.875 * (self.target - self.start) / self.duration
         self.reference = self.start
         self.elapsed = 0.
@@ -139,26 +141,35 @@ class JointSegment:
         self.settled_since = None
         self.done = False
 
-    def advance(self, interval, stamp, q, velocity):
-        dt = min(interval, CONTROL_DT, self.duration - self.elapsed)
+    def pace_from_feedback(self, q):
+        # Spread the remaining lead over the next feedback window. Keep the
+        # per-send bound below as well, including when fresh samples are late.
+        self.pace = reference_fraction(q, self.reference, self.peak_velocity * (2 * CONTROL_DT))
+
+    def advance_reference(self, interval, q):
+        dt = min(interval * self.pace, CONTROL_DT, self.duration - self.elapsed)
         # A single time scale keeps the quintic on the verified six-axis edge.
         dt *= reference_fraction(q, self.reference, self.peak_velocity * dt)
         self.elapsed = min(self.duration, self.elapsed + dt)
         remaining = 1. - self.elapsed / self.duration
         scale = remaining**3 * (10. - 15. * remaining + 6. * remaining**2)
+        self.reference = self.target + (self.start - self.target) * scale
+        return self.reference
+
+    def advance(self, interval, stamp, q, velocity):
+        self.advance_reference(interval, q)
         at_target = np.all((self.target - self.position_tolerance <= q) &
                            (q <= self.target + self.position_tolerance))
         self.max_axis_speed = np.max(np.abs(velocity))
         at_rest = self.max_axis_speed <= self.rest_speed
         if interval > 2 * CONTROL_DT:
             self.settled_since = None
-        if remaining == 0 and at_target and at_rest:
+        if self.elapsed >= self.duration and at_target and at_rest:
             if self.settled_since is None:
                 self.settled_since = stamp
             self.done = stamp - self.settled_since >= (.2 if self.parking else CONTROL_DT)
         else:
             self.settled_since = None
-        self.reference = self.target + (self.start - self.target) * scale
         return self.reference
 
 
@@ -193,6 +204,16 @@ class PlannedMotion:
                                     parking=last and self.goal is None, homing=self.goal is None,
                                     rest_speed=HANDOFF_SPEED if handoff else ARRIVAL_SPEED,
                                     waypoint_tolerance=HANDOFF_JOINT_TOLERANCE if handoff else WAYPOINT_TOLERANCE)
+
+    @property
+    def traversing(self):
+        return not self.fine and self.segment.elapsed < self.segment.duration
+
+    def stream_path(self, interval, q, velocity):
+        """Send-side sampling of the planned edge. Only fresh feedback can finish a waypoint."""
+        candidate = self.segment.advance_reference(interval, q)
+        self.geometry.check_step(q, self.policy.reference, candidate, velocity)
+        self.policy.reference = candidate
 
     @property
     def holding_zero(self):
@@ -267,17 +288,27 @@ class PlannedMotion:
             self.policy_evaluations += 1
             candidate = policy.reference
             policy.reference = previous  # Stage the policy output until the guard accepts it.
+            dt = min(CONTROL_DT, interval)
+            bound = fine_speed * dt
+            step = candidate - previous
+            if not np.isfinite(step).all() or np.max(np.abs(step)) > bound + 1e-12:
+                raise RefinementStalled("PolicyIK proposal exceeds the fine-control step limit")
+            guard.guard.tcp_at(q)
+            jac = guard.guard.task_jacobian(angular is not None)
             if angular is not None:
-                # Preserve the learned translational step while correcting its
-                # predicted rotation using the measured gripper_end Jacobian.
-                guard.guard.tcp_at(q)
-                jac = guard.guard.task_jacobian(True)
-                step = candidate - previous
+                # Preserve the learned translational step while correcting its predicted rotation.
                 residual = np.r_[np.zeros(3), .25 * ROTATION_WEIGHT * angular - jac[3:] @ step]
                 step += jac.T @ np.linalg.solve(jac @ jac.T + .01**2 * np.eye(6), residual)
-                bound = fine_speed * min(CONTROL_DT, interval)
-                step /= max(1., np.max(np.abs(step)) / bound)
-                candidate = np.clip(previous + step, guard.command_low, guard.command_high)
+            # The encoder residual includes motion the drives have yet to follow.
+            # Bound the predicted translation and rotation of each new correction.
+            task_step = jac @ step
+            share = dt / FINE_RESPONSE_TIME
+            scale = max(1., np.max(np.abs(step)) / bound,
+                        np.linalg.norm(task_step[:3]) / (share * max(distance, tolerance)))
+            if angular is not None:
+                scale = max(scale, np.linalg.norm(task_step[3:]) /
+                            (share * ROTATION_WEIGHT * max(angle, ORIENTATION_TOLERANCE)))
+            candidate = np.clip(previous + step / scale, guard.command_low, guard.command_high)
             self._check_fine_reference(candidate)
             step = candidate - previous
             fraction = reference_fraction(q, previous, step)

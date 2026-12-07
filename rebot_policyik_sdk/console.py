@@ -23,6 +23,9 @@ def print_motion_report(report):
                       f"位置差分最大速度 {report['max_axis_speed_deg_s']:.2f}°/s")
     print(f"结束阶段：{stage}，本次目标耗时 {report['elapsed_s']:.2f} s，编码器估算 TCP 最大位移 {report['tcp_peak_mm']:.2f} mm。", flush=True)
     print(f"本次目标的 PPO 精调推理次数 {report['policy_evaluations']}", flush=True)
+    if report.get("path_feedback_frames"):
+        print(f"路径跟踪降速 {report['tracking_limited_frames']}/{report['path_feedback_frames']} 个反馈周期，"
+              f"路径发送最大间隔 {report['max_path_send_gap_ms']:.2f} ms。", flush=True)
     if report.get("goal_hold_interruptions"):
         counts = "，".join(f"{reason} {count} 帧" for reason, count in report["goal_hold_interruptions"].items())
         print(f"末端到位判定未通过的反馈：{counts}", flush=True)

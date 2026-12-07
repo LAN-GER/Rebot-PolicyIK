@@ -53,8 +53,8 @@ class PositionConsole(unittest.TestCase):
 
     def test_forwards_j3_zero_tolerance(self):
         with patch.object(sys, "stdin", StringIO("q\n")), redirect_stdout(self.output):
-            self.assertEqual(self.main(["--j3-zero-tolerance-deg", "0.10"]), 0)
-        self.make_arm.assert_called_once_with(j2_zero_tolerance_deg=.05, j3_zero_tolerance_deg=.10)
+            self.assertEqual(self.main(["--config", "arm.yaml", "--j3-zero-tolerance-deg", "0.10"]), 0)
+        self.make_arm.assert_called_once_with(config_path="arm.yaml", j2_zero_tolerance_deg=.05, j3_zero_tolerance_deg=.10)
 
     def test_pose_timeout_reports_the_snapshot_before_recovery(self):
         example = Path(__file__).resolve().parents[1] / "examples/7_arm_policyik_control.py"

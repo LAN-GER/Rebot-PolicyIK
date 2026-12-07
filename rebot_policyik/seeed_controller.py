@@ -4,7 +4,8 @@ from time import monotonic
 
 import numpy as np
 
-from rebot_policyik_sdk.policy import JOINTS, RS_CONFIG, JointPolicy, six
+from rebot_policyik_sdk.hardware_config import JOINTS, RS_CONFIG
+from rebot_policyik_sdk.policy import JointPolicy, six
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED
 
 
@@ -17,8 +18,8 @@ class SeeedPolicyIK(JointPolicy):
     remains responsible for drive status, verified gravity hold and its transport watchdog.
     """
 
-    def __init__(self, actor_path, latest, holding_reference, hold, *, clock=monotonic):
-        super().__init__(actor_path)
+    def __init__(self, actor_path, latest, holding_reference, hold, *, clock=monotonic, config=None):
+        super().__init__(actor_path, config=config)
         self.latest, self.hold, self.clock = latest, hold, clock
         self.reference = six(holding_reference)
         self.start_xyz = None

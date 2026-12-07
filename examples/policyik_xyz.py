@@ -5,6 +5,7 @@ import select
 import sys
 
 from rebot_policyik_sdk import MotionRejected, PolicyIK
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
 from rebot_policyik_sdk.console import print_motion_report, run_console
 from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 
@@ -34,6 +35,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("xyz", nargs="*", type=float, metavar="M", help="optional first absolute X Y Z (m)")
     parser.add_argument("--up-5mm", action="store_true", help="use measured XYZ plus 5 mm along base +Z as the first target")
+    parser.add_argument("--config", default=DEFAULT_CONFIG, help="真机 YAML 配置文件")
     add_zero_tolerance_arguments(parser)
     parser.add_argument("--timeout", type=float, help="seconds per target (default: 4 for the initial 5 mm lift, otherwise 15)")
     args = parser.parse_args(argv)
@@ -74,7 +76,7 @@ def main(argv=None):
             first_lift = False
             timeout = args.timeout if args.timeout is not None else 15.
         print("正在将 J1–J6 回到 0°，到位后自动失能。", flush=True)
-    arm = PolicyIK(j2_zero_tolerance_deg=args.j2_zero_tolerance_deg,
+    arm = PolicyIK(config_path=args.config, j2_zero_tolerance_deg=args.j2_zero_tolerance_deg,
                    j3_zero_tolerance_deg=args.j3_zero_tolerance_deg)
     return run_console(arm, interact)
 

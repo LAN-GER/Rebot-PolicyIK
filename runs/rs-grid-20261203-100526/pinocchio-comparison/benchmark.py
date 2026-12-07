@@ -4,7 +4,7 @@
     pin_site=/home/lan/miniforge3/envs/lerobot/lib/python3.12/site-packages/cmeel.prefix/lib/python3.12/site-packages
     PYTHONPATH="$PWD:$pin_site" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python \
         "$run/pinocchio-comparison/benchmark.py" --weights "$run/policy.zip" \
-        --urdf ../reBotArm_control_py/urdf/00-arm-rs_asm-v3/urdf/00-arm-rs_asm-v3.urdf \
+        --urdf rebot_policyik_sdk/config/b601_rs.urdf \
         --output /tmp/rebot-paired-results.json
 """
 import argparse

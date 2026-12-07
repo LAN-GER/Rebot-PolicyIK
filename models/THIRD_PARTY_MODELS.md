@@ -21,3 +21,15 @@ its original mesh frame. For each finger part it includes both extremes of
 the slide travel before taking the hull, covering all intermediate openings
 of the empty gripper. The six arm frames, floor and collision exclusions
 come from rs_arm.xml and reach.xml.
+
+The hardware SDK's `config/b601_rs.urdf` preserves the link inertias, joint
+limits and frames of the Seeed B601-RS model used on the workstation
+(`00-arm-rs_asm-v3.urdf`, revision `5ba28acef46237eb6a7560658bbc43b06cf8a259`).
+The MIT gains and motor addresses in the SDK's `config/rebotarm_rs.yaml`
+were matched to that revision's six arm motors.
+
+The Pinocchio simulation comparison uses `models/b601_rs_comparison.urdf`
+from Seeed revision `131dcf2c252802be54903e3f14c3222e16ce4125` and a
+project implementation of that revision's position-only solver. Both URDFs
+omit visual materials and mesh geometry. MuJoCo owns collision and rendering.
+Source repository: [Seeed reBotArm control](https://github.com/Seeed-Projects/reBotArm_control_py).

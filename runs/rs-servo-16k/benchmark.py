@@ -82,10 +82,10 @@ def main():
     torch.set_num_threads(1)
     weights = RUN / "policy.zip"
     ppo = PPO.load(weights, device="cpu")
-    prior = json.loads((PRIOR / "paired-results.json").read_text())
-    urdf = RUN.parents[1] / prior["urdf"]
-    assert hashlib.sha256(urdf.read_bytes()).hexdigest() == prior["urdf_sha256"]
-    gains = {k:prior["chosen"][k] for k in ("kp","kd")}
+    urdf = RUN.parents[1] / "rebot_policyik_sdk/config/b601_rs.urdf"
+    model_digest = hashlib.sha256(urdf.read_bytes()).hexdigest()
+    assert model_digest == "3a7f1ec9bf286771e81539fff9d0b207a3229390735c58c3241af050e019bb7f"
+    gains = dict(kp=0.35, kd=1.5)  # Gains selected in the original paired run.
     pin = baseline.PinPositionIK(urdf)
     policy_env = ReachEnv(**ppo.reach_task)
     pin_env = ReachEnv(**dict(ppo.reach_task, servo_feedback=False, precision=False))
@@ -118,7 +118,7 @@ def main():
                       and actor[t]["p95_settle_s"] < reference[t]["p95_settle_s"] for t in ("1","0.1")))
     report = dict(split=args.split, passed=passed, summaries=summaries, pin_gains=gains,
                   dt_s=CONTROL_DT, tail_steps=FINAL_WINDOW, policy_steps=ppo.num_timesteps,
-                  policy_sha256=hashlib.sha256(weights.read_bytes()).hexdigest(), urdf_sha256=prior["urdf_sha256"],
+                  policy_sha256=hashlib.sha256(weights.read_bytes()).hexdigest(), urdf_sha256=model_digest,
                   episodes=episodes)
     (RUN / f"{args.split}-paired.json").write_text(json.dumps(report, allow_nan=False))
     print(json.dumps(dict(split=args.split, passed=passed, summaries=summaries), indent=2))

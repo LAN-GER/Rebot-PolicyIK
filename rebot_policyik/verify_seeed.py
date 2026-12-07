@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, load_config
 from .servo_io import CONTROL_DT
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,8 +61,7 @@ def export_actor(weights, output):
     env.close()
 
 
-def sdk_worker(actor_path, capture_path):
-    from reBotArm_control_py.actuator.rebotarm import JointGroup, load_cfg
+def sdk_worker(actor_path, capture_path, config_path):
     from .seeed_controller import JOINTS, RS_CONFIG, SeeedPolicyIK
     import torch
 
@@ -74,10 +74,18 @@ def sdk_worker(actor_path, capture_path):
         def send_mit(self, pos, vel, kp, kd, tau):
             self.packet = (pos, vel, kp, kd, tau)
 
-    cfg = load_cfg(RS_CONFIG)
+    cfg = load_config(config_path)
     motors = {name: RecordingMotor() for name in JOINTS}
-    group = JointGroup("arm", cfg["groups"]["arm"]["joints"], cfg["joints"], motors, {})
-    arm = SimpleNamespace(arm=group, hardware_yaml=RS_CONFIG, arm_control_mode=cfg["arm_control_mode"])
+
+    class RecordingGroup:
+        joint_names = JOINTS
+        mode = "mit"
+
+        def send_mit(self, pos, vel, tau):
+            for joint, p, v, effort in zip(cfg.joints, pos, vel, tau):
+                motors[joint.name].send_mit(p, v, joint.kp, joint.kd, effort)
+
+    arm = SimpleNamespace(arm=RecordingGroup(), hardware_yaml=RS_CONFIG, arm_control_mode="mit")
     rows = json.loads(capture_path.read_text())["live_shadow"]
     if not rows:
         raise ValueError("Capture has no encoder samples")
@@ -86,7 +94,7 @@ def sdk_worker(actor_path, capture_path):
     holds = []
     def make_control():
         return SeeedPolicyIK(actor_path, lambda: sample, sample[1],
-                             lambda arm, dt, reason: holds.append(reason), clock=lambda: now)
+                             lambda arm, dt, reason: holds.append(reason), clock=lambda: now, config=cfg)
 
     control = make_control()
     rejected = {name: 0 for name in JOINTS}
@@ -116,7 +124,7 @@ def sdk_worker(actor_path, capture_path):
         last_sample = (now, q)
         for motor in motors.values():
             motor.packet = None
-        control(arm, 1 / cfg["rate"])
+        control(arm, 1 / cfg.rate)
         sent = [m.packet is not None for m in motors.values()]
         if any(sent) and (not all(sent) or any(rejected.values()) or control.fault or control.finished):
             raise RuntimeError("Unexpected MIT output during encoder replay")
@@ -131,7 +139,7 @@ def sdk_worker(actor_path, capture_path):
                       feedback_min_deg=float(np.rad2deg(control.feedback_low[i])),
                       reference_min_deg=float(np.rad2deg(control.low[i])))
                  for i, count in enumerate(below_zero) if count]
-    print(json.dumps(dict(rate=cfg["rate"], recorded_frames=len(rows), rejected=rejected,
+    print(json.dumps(dict(rate=cfg.rate, recorded_frames=len(rows), rejected=rejected,
                           outside_joint_details=details, last_q=q.tolist(),
                           tolerated_zero_readings=tolerated,
                           plant_start=np.clip(q, control.low, control.high).tolist(),
@@ -144,7 +152,7 @@ def sdk_worker(actor_path, capture_path):
             control = make_control()
         for m in motors.values():
             m.packet = None
-        control(arm, 1 / cfg["rate"])
+        control(arm, 1 / cfg.rate)
         print(json.dumps(dict(packets=[m.packet for m in motors.values()], fault=control.fault,
                               finished=control.finished, updates=control.updates),
                          allow_nan=False), flush=True)
@@ -237,10 +245,10 @@ def simulate(worker, from_capture):
     return setup, trace, fault
 
 
-def run_rehearsal(capture, actor, sdk, sdk_python, *, from_capture):
-    child_env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(ROOT), str(sdk.resolve())]))
+def run_rehearsal(capture, actor, config, sdk_python, *, from_capture):
+    child_env = dict(os.environ, PYTHONPATH=str(ROOT))
     cmd = [str(sdk_python), "-m", "rebot_policyik.verify_seeed", "--worker", str(actor.resolve()),
-           "--capture", str(capture.resolve())]
+           "--capture", str(capture.resolve()), "--config", str(config.resolve())]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=child_env) as worker:
         try:
             result = simulate(worker, from_capture)
@@ -267,18 +275,18 @@ def main():
     parser.add_argument("--weights", type=Path, default=RUN / "policy.zip")
     parser.add_argument("--capture", type=Path, default=RUN / "first-hardware-shadow.json")
     parser.add_argument("--from-capture", action="store_true", help="Use the last measured pose and enforce limits on every captured frame")
-    parser.add_argument("--sdk", type=Path, default=ROOT.parent / "reBotArm_control_py")
-    parser.add_argument("--sdk-python", type=Path, default=ROOT.parent / "Rebot-Arm-B601-Visual-Grasping/sdk/hardware-env/bin/python")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--sdk-python", type=Path, default=ROOT / ".venv-hardware/bin/python")
     parser.add_argument("--save-actor", type=Path, help="Keep the verified TorchScript actor for the SDK runtime")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
-        sdk_worker(args.worker, args.capture)
+        sdk_worker(args.worker, args.capture, args.config)
         return
     with TemporaryDirectory() as tmp:
         actor = Path(tmp) / "actor.pt"
         export_actor(args.weights, actor)
-        setup, trace, fault = run_rehearsal(args.capture, actor, args.sdk, args.sdk_python,
+        setup, trace, fault = run_rehearsal(args.capture, actor, args.config, args.sdk_python,
                                             from_capture=args.from_capture)
         print(f"编码器回放 {setup['recorded_frames']} 帧，各轴越界帧数 {setup['rejected']}。"
               f"内存电机收到 {setup['proposals']} 组回放指令。")

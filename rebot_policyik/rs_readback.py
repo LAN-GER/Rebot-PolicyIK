@@ -1,34 +1,27 @@
-"""Read fresh RS position registers with Seeed's hardware Python, writing JSON lines only."""
+"""Read fresh RS position registers with the project hardware configuration, writing JSON lines only."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
-import sys
 import time
 
 from motorbridge import Controller
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, load_config
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("sdk", type=Path)
+    p.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     p.add_argument("--samples", type=int, required=True)
     args = p.parse_args()
-    sys.path.insert(0, str(args.sdk.resolve()))
-    from reBotArm_control_py.actuator.rebotarm import load_cfg
-    cfg = load_cfg("rebotarm_rs.yaml")
-    names = cfg["groups"]["arm"]["joints"]
-    by_name = {joint.name: joint for joint in cfg["joints"]}
-    joints = [by_name[n] for n in names]
-    if names != [f"joint{i}" for i in range(1, 7)] or any(j.vendor != "robstride" for j in joints):
-        raise ValueError("Expected six ordered RobStride arm joints in the selected Seeed config")
+    cfg = load_config(args.config)
 
     controllers, motors = [], []
     try:
         # Independent handles let the six position-register queries run concurrently.
-        for j in joints:
-            bus = Controller(cfg["channel"])
+        for j in cfg.joints:
+            bus = Controller(cfg.channel)
             controllers.append(bus)
             motors.append(bus.add_robstride_motor(j.motor_id, j.feedback_id, j.model))
         with ThreadPoolExecutor(max_workers=6) as readers:

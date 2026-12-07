@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 
 import numpy as np
@@ -219,7 +218,7 @@ def evaluate(pair, output):
             break
     if output:
         with output.open("x") as f:
-            json.dump(dict(seeed_revision="131dcf2c252802be54903e3f14c3222e16ce4125",
+            json.dump(dict(baseline="local implementation of Seeed position IK", seeed_revision="131dcf2c252802be54903e3f14c3222e16ce4125",
                            tolerance_mm=pair.tolerance_mm, horizon_steps=pair.horizon,
                            required_samples=pair.samples, control_dt=CONTROL_DT,
                            gravity_feedforward=True, model="models/reach.xml",
@@ -233,7 +232,7 @@ def evaluate(pair, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--weights", type=Path, default=WEIGHTS)
-    parser.add_argument("--urdf", type=Path, help="RS URDF (default: pinned Seeed source)")
+    parser.add_argument("--urdf", type=Path, help="RS URDF (default: project comparison model)")
     parser.add_argument("--seed", type=int, default=91000)
     parser.add_argument("--episodes", type=int, help="number of goals (live default: continue until closed)")
     parser.add_argument("--goal", type=float, nargs=3, action="append", metavar=("X", "Y", "Z"),
@@ -256,10 +255,8 @@ def main():
         parser.error("use --output with --headless and --video separately")
     if args.output and args.output.exists():
         parser.error(f"output already exists: {args.output}")
-    if not os.getenv("POLICYIK_SEEED_ROOT"):
-        parser.error("请使用 ./compare-ik.sh 加载固定版本的 Seeed 源码")
     if args.urdf is None:
-        args.urdf = Path(os.environ["POLICYIK_SEEED_ROOT"]) / "urdf/RS/urdf/ReBot_Arm_RS.urdf"
+        args.urdf = ROOT / "models/b601_rs_comparison.urdf"
     if (args.episodes is not None and args.episodes < 1) or args.seed < 0 or not np.isfinite(args.speed) or args.speed <= 0:
         parser.error("episodes and speed must be positive, seed nonnegative")
     for file in (args.weights, args.urdf):

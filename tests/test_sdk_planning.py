@@ -1,7 +1,8 @@
 """Offline tests of the hardware geometry, reference gate and SDK lifecycle."""
 
+from collections import deque
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -25,6 +26,107 @@ class HardwarePaths(unittest.TestCase):
         self.bus.return_value.add_robstride_motor.side_effect = lambda i, host, model: self.motors[i - 1]
         self.arm._bus.channel = "planned-test-" + uuid4().hex
         self.addCleanup(self.arm.end, home=False)
+
+    def test_bus_streams_bounded_path_steps_between_feedback_frames(self):
+        arm = self.arm
+        arm.start()
+        target = self.q.copy()
+        target[0] += .03
+        goal = arm._policy.fk(target)[0]
+        send = arm._bus.send
+        samples = []
+        delayed = False
+        bound = arm._speed / arm._bus.rate
+
+        def record(ref, gravity, stamp):
+            nonlocal delayed
+            send(ref, gravity, stamp)
+            if arm._motion is not None and arm._motion.traversing:
+                samples.append((stamp, ref.copy()))
+                if not delayed and ref[0] > self.q[0] + .012:
+                    delayed = True
+                    sleep(.010)  # Missing several sends must not cause a catch-up step.
+
+        with patch.object(arm._bus, "send", side_effect=record), patch.object(
+                arm._geometry, "plan", return_value=([self.q.copy(), target], target)):
+            self.assertTrue(arm.move_to_ik(*goal, timeout=5.))
+        self.assertTrue(delayed)
+        stamps = np.array([stamp for stamp, _ in samples])
+        refs = np.array([ref for _, ref in samples])
+        steps = np.diff(refs, axis=0)
+        self.assertLessEqual(np.abs(steps).max(), bound + 1e-12)
+        self.assertGreater(np.count_nonzero((np.diff(stamps) == 0) & (steps[:, 0] > bound / 2)), 15)
+        np.testing.assert_allclose(steps[:, 1:], 0., atol=1e-12)
+
+    def test_rejected_interior_send_cancels_before_it_reaches_the_bus(self):
+        arm = self.arm
+        arm.start()
+        target = self.q.copy()
+        target[0] += .03
+        check = arm._geometry.check_step
+        limit = self.q[0] + .005
+        sent = []
+        send = arm._bus.send
+
+        def checked(q, previous, candidate, velocity):
+            if arm._goal is not None and candidate[0] > limit:
+                raise MotionRejected("interpolated step blocked")
+            check(q, previous, candidate, velocity)
+
+        def record(ref, gravity, stamp):
+            send(ref, gravity, stamp)
+            sent.append(ref[0])
+
+        with patch.object(arm._geometry, "plan", return_value=([self.q.copy(), target], target)), patch.object(
+                arm._geometry, "check_step", side_effect=checked), patch.object(arm._bus, "send", side_effect=record):
+            with self.assertRaisesRegex(MotionRejected, "interpolated step blocked"):
+                arm.move_to_ik(*arm._policy.fk(target)[0])
+            held = arm._policy.reference.copy()
+            sleep(.08)
+            np.testing.assert_array_equal(held, arm._policy.reference)
+        self.assertGreater(max(sent), self.q[0])
+        self.assertLessEqual(max(sent), limit)
+        self.assertFalse(any(m.disabled for m in self.motors))
+
+    def test_delayed_joint_tracking_keeps_measured_tcp_inside_fine_region(self):
+        # A short approach with independently lagging motor positions can
+        # overshoot the fine region even with small, collision-free references.
+        g, p = self.arm._geometry, self.arm._policy
+        goal, rotation = np.array([.3, 0., .5]), np.eye(3)
+        _, start = g.plan(np.zeros(6), goal - [0., 0., .012], .001, rotation=rotation)
+        path, _ = g.plan(start, goal, .001, rotation=rotation)
+        p.reset(start)
+        m = PlannedMotion(g, p, path, np.deg2rad(20.), goal, rotation, fine_speed=np.deg2rad(15.))
+        dt = .002
+        q, measured, dq = start.copy(), start.copy(), np.zeros(6)
+        delay = deque([start.copy()] * 21, maxlen=21)  # 40 ms of command delay
+        bias = np.deg2rad([.45, -.3, -.28, -.35, .05, 0])
+        last, next_read = -CONTROL_DT, 0.
+        slowed = False
+        for i in range(2500):
+            t = i * dt
+            if t >= next_read:
+                next_read += CONTROL_DT
+                velocity = (q - measured) / (t - last)
+                measured, last = q.copy(), t
+                xyz, rot, _ = p.fk(q)
+                if m.traversing:
+                    m.segment.pace_from_feedback(q)
+                    slowed |= m.segment.pace < 1.
+                else:
+                    m.advance(CONTROL_DT, t, q, velocity, xyz, rot, .001)
+            if m.done:
+                break
+            if m.traversing:
+                m.stream_path(dt, measured, velocity)
+            load = bias * np.sin(np.minimum(np.abs(p.reference), np.pi / 2))
+            delay.append(np.clip(p.reference + load, p.low, p.high))
+            dq += dt * (100. * (delay[0] - q) - 6. * dq)
+            q += dt * dq
+        self.assertTrue(slowed)
+        self.assertGreater(m.policy_evaluations, 0)
+        self.assertTrue(m.done)
+        self.assertLessEqual(np.linalg.norm(p.fk(q)[0] - goal), .001)
 
     def test_sweep_from_negative_feedback_checks_intermediate_geometry(self):
         geometry = self.arm._geometry

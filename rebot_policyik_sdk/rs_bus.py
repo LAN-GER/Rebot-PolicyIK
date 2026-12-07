@@ -1,26 +1,21 @@
-"""Six-axis SocketCAN transport using Seeed's RS configuration and MotorBridge."""
+"""Six-axis SocketCAN transport using the project's RS configuration and MotorBridge."""
 
 import socket
 from time import monotonic
 
 import numpy as np
 from motorbridge import Controller, Mode
-from reBotArm_control_py.actuator.rebotarm import load_cfg
+from .hardware_config import load_config
 
-from .policy import JOINTS, RS_CONFIG, six
+from .policy import six
 from .servo_io import CONTROL_DT
 
 
 class RSBus:
-    def __init__(self):
-        cfg = load_cfg(RS_CONFIG)
-        by_name = {j.name: j for j in cfg["joints"]}
-        self.joints = [by_name[n] for n in JOINTS]
-        if (cfg["groups"]["arm"]["joints"] != JOINTS or cfg["arm_control_mode"] != "mit"
-                or len({j.motor_id for j in self.joints}) != 6
-                or any(j.vendor != "robstride" for j in self.joints)):
-            raise ValueError("Expected Seeed's six-joint B601-RS MIT configuration")
-        self.channel, self.rate = cfg["channel"], float(cfg["rate"])
+    def __init__(self, config=None):
+        config = load_config() if config is None else config
+        self.joints = config.joints
+        self.channel, self.rate = config.channel, config.rate
         self.bus = self.claim = None
         self.motors, self.enabled = [], []
         self.sequences = None

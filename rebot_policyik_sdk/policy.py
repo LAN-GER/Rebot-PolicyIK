@@ -1,22 +1,14 @@
 """RS model, deterministic policy inference and joint-reference integration."""
 
 import json
-from pathlib import Path
 
 import numpy as np
-import yaml
-# In the workstation's SDK environment, Pinocchio loads the matching C++ runtime.
-import reBotArm_control_py
-from reBotArm_control_py.dynamics import compute_generalized_gravity
-from reBotArm_control_py.kinematics import compute_fk, load_robot_model, pad_q_for_model
+import pinocchio as pin
 import torch
 
+from .hardware_config import JOINTS, load_config
 from .servo_io import (APPROACH_TOLERANCE, CONTROL_DT, J2_ZERO_TOLERANCES_DEG, J3_ZERO_TOLERANCES_DEG,
                        ZERO_FEEDBACK_TOLERANCE_DEG, observation, reference_step_limit)
-
-
-JOINTS = [f"joint{i}" for i in range(1, 7)]
-RS_CONFIG = "rebotarm_rs.yaml"
 
 
 def six(values):
@@ -27,7 +19,7 @@ def six(values):
 
 
 class JointPolicy:
-    def __init__(self, actor_path, *, j2_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG,
+    def __init__(self, actor_path, *, config=None, j2_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG,
                  j3_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG):
         if j2_zero_tolerance_deg not in J2_ZERO_TOLERANCES_DEG:
             raise ValueError(f"j2_zero_tolerance_deg must be one of {J2_ZERO_TOLERANCES_DEG}")
@@ -37,10 +29,9 @@ class JointPolicy:
         self.actor = torch.jit.load(str(actor_path), map_location="cpu", _extra_files=metadata).eval()
         setup = json.loads(metadata["rs.json"])
         self.train_low, self.train_high = six(setup["low"]), six(setup["high"])
-        sdk = Path(reBotArm_control_py.__file__).resolve().parents[1]
-        cfg = yaml.safe_load((sdk / "config" / RS_CONFIG).read_text())
-        self.model = load_robot_model(cfg["urdf_path"])
-        self.frame = cfg["end_effector_frame"]
+        config = load_config() if config is None else config
+        self.model = pin.buildModelFromUrdf(str(config.urdf))
+        self.frame = config.frame
         names = [name for name in self.model.names if name in JOINTS]
         if names != JOINTS or self.frame != "gripper_end" or not self.model.existFrame(self.frame):
             raise ValueError("Unexpected RS arm joint order or TCP frame")
@@ -72,7 +63,16 @@ class JointPolicy:
                 self.actor(torch.zeros(1, 44))
 
     def fk(self, q):
-        return compute_fk(self.model, pad_q_for_model(self.model, q, 6), self.frame)
+        data = self.model.createData()
+        pin.framesForwardKinematics(self.model, data, self.model_q(q))
+        pose = data.oMf[self.model.getFrameId(self.frame)]
+        return pose.translation.copy(), pose.rotation.copy(), pose.homogeneous.copy()
+
+    def model_q(self, q):
+        # Passive gripper joints use the zero configuration of the RS model.
+        padded = np.zeros(self.model.nq)
+        padded[:6] = q
+        return padded
 
     def feedback_violations(self, q):
         q = six(q)
@@ -114,8 +114,7 @@ class JointPolicy:
         self.previous_velocity = velocity.copy()
 
     def gravity(self, q):
-        padded = pad_q_for_model(self.model, q, 6)
-        gravity = six(compute_generalized_gravity(self.model, padded, self.data)[:6])
+        gravity = six(pin.computeGeneralizedGravity(self.model, self.data, self.model_q(q))[:6])
         if np.any(np.abs(gravity) > self.model.effortLimit[:6]):
             raise ValueError("Gravity feedforward exceeds the RS URDF torque limit")
         return gravity

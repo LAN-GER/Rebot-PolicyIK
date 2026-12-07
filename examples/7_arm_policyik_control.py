@@ -6,6 +6,7 @@ import select
 import sys
 
 from rebot_policyik_sdk import MotionRejected, PolicyIK
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
 from rebot_policyik_sdk.console import print_motion_report, run_console
 from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 
@@ -71,6 +72,7 @@ def main(argv=None):
     parser.add_argument("--timeout", type=float, default=60., help="每个位姿目标的最长等待时间（秒）")
     parser.add_argument("--max-joint-speed-deg-s", type=float, default=MAX_JOINT_SPEED_DEG_S,
                         metavar="DEG/S", help="位姿移动时每轴参考速度上限（度/秒，默认 %(default)g）")
+    parser.add_argument("--config", default=DEFAULT_CONFIG, help="真机 YAML 配置文件")
     add_zero_tolerance_arguments(parser)
     args = parser.parse_args(argv)
     if not isfinite(args.timeout) or args.timeout <= 0.:
@@ -80,7 +82,7 @@ def main(argv=None):
     fine_home_deg_s = min(args.max_joint_speed_deg_s, FINE_AND_HOME_SPEED_DEG_S)
     print(f"每轴参考速度上限：沿规划路径移动 {args.max_joint_speed_deg_s:g}°/s，"
           f"末端精调和回零 {fine_home_deg_s:g}°/s。", flush=True)
-    arm = PolicyIK(max_joint_speed=radians(args.max_joint_speed_deg_s),
+    arm = PolicyIK(config_path=args.config, max_joint_speed=radians(args.max_joint_speed_deg_s),
                    max_fine_speed=radians(fine_home_deg_s), max_home_speed=radians(fine_home_deg_s),
                    j2_zero_tolerance_deg=args.j2_zero_tolerance_deg,
                    j3_zero_tolerance_deg=args.j3_zero_tolerance_deg)
