@@ -21,7 +21,7 @@
 hardware_yaml: rebotarm_dm.yaml
 ```
 
-两款机械臂的仿真模型、PPO 训练权重和真机推理权重分别在 [models/rs/](../models/rs/) 和 [models/dm/](../models/dm/)。RS 的 STL 在 `models/rs/meshes/`，DM 的碰撞网格内嵌在 `models/dm/dm_arm.xml`。
+两款机械臂的仿真模型、PPO 训练权重和真机推理权重分别在 [models/rs/](../models/rs/) 和 [models/dm/](../models/dm/)。两款机械臂的官方 STL 分别存放在各自的 `meshes/` 下，DM 规划用的凸包内嵌在 `dm_arm.xml` 中。
 
 实时预览 Seeed IK 与 PolicyIK 的 DM 对比可运行 `./compare-ik.sh --config rebotarm_dm.yaml --interactive`。
 
@@ -330,13 +330,13 @@ uv run --frozen python -m rebot_policyik.evaluate runs/rs/policy.zip \
 
 ### 同窗口对比 Seeed 官方纯位置 IK 与 PolicyIK
 
-在桌面终端运行下列命令。左侧使用仓库内固定的 RS 对比 URDF 和本项目复现的 Seeed 纯位置求解算法，右侧默认使用 RRT-Connect 和 PolicyIK 精调。输入一行基座系绝对 XYZ（米），两侧从各自当前姿态走向同一个目标。首个目标从相同的六轴姿态开始，连续换点保留关节角、速度和伺服参考。输入 `q` 关闭对比窗口，遇到接触可在窗口按 R 重置两侧。[Seeed 官方纯位置示例](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/example/sim/ik_sim.py#L40-L47)
+在桌面终端运行下列命令。左侧使用所选型号配置中的 URDF 和本项目复现的 Seeed 纯位置求解算法，右侧默认使用 RRT-Connect 和 PolicyIK 精调。输入一行基座系绝对 XYZ（米），两侧从各自当前姿态走向同一个目标。首个目标从相同的六轴姿态开始，连续换点保留关节角、速度和伺服参考。输入 `q` 关闭对比窗口，遇到接触可在窗口按 R 重置两侧。[Seeed 官方纯位置示例](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/example/sim/ik_sim.py#L40-L47)
 
 ```bash
 ./compare-ik.sh --interactive
 ```
 
-Seeed 每个目标从当前实测仿真关节角求解一次，再用求出的关节角驱动伺服。两侧使用同一 MuJoCo 模型、关节增量上限、PD 增益、力矩上限和重力前馈，每个物理子步检查接触。两边关节范围取 RS URDF 和 MuJoCo 限位的交集，PolicyIK 的观测沿用训练时的归一化。终端的 `ik_failed` 表示对比求解器未收敛，`timeout` 表示仿真运动超时，`contact` 会列出发生接触的部件。报告把求解残差与 MuJoCo 中实际夹爪误差分开记录。
+Seeed 每个目标从当前实测仿真关节角求解一次，再用求出的关节角驱动伺服。两侧使用同一 MuJoCo 模型、关节增量上限、PD 增益、力矩上限和重力前馈，每个物理子步检查接触。两边关节范围取策略范围、所选 URDF 与 MuJoCo 限位的交集，PolicyIK 的观测沿用训练时的归一化。终端的 `ik_failed` 表示对比求解器未收敛，`timeout` 表示仿真运动超时，`contact` 会列出发生接触的部件。报告把求解残差与 MuJoCo 中实际夹爪误差分开记录。
 
 以下命令复现连续目标测试，混合控制每个目标最多 30 秒，两侧要求误差连续 7 个控制采样点在 1 mm 以内。加 `--controller policy` 可复测原纯策略及其 15 秒连续目标时限。报告包含规划段数、直连检查结果、首次交接误差及实际采用的 PolicyIK 精调步数。去掉 `--headless` 可实时观看。
 

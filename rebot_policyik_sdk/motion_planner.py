@@ -57,8 +57,9 @@ class JointPlanner:
 
     def measured_edge_valid(self, start, end):
         """Check the sweep from feedback (already validated) to a legal command."""
-        if not self.in_bounds(end):
-            return False
+        return self.in_bounds(end) and self.collision_free_edge(start, end)
+
+    def collision_free_edge(self, start, end):
         count = max(1, int(np.ceil(np.linalg.norm(end - start) / EDGE_RESOLUTION)))
         for i in range(count + 1):
             self.probe.qpos[self.env.q_idx] = start + (end - start) * (i / count)

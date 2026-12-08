@@ -48,6 +48,20 @@ The read-only preflight samples all six encoders and rehearses a 5 mm lift on si
 - **Inspect the arm.** `state` shows the six joint angles. `end_state` shows the tool pose. After a recoverable rejection the terminal reports the reason and the arm holds while waiting for another goal.
 - **Exit.** Enter `q` to plan the return to park. The drives disable after settling. If parking is blocked and a hold can be maintained, clear the path and enter `q` to retry. Support the arm before entering `disable` to disable manually.
 
+### Hand guiding with gravity compensation
+
+Example 9 computes the joint gravity torques `g(q)` from the six measured angles and sends them as MIT feedforward. Feedback and gravity torques update at 30 Hz. Both profiles send MIT commands at 500 Hz by default. Support the unloaded arm at startup. After taking over at the measured pose, the controller blends from holding gains to compliant gains over 0.5 s. The joint references then follow the arm as you guide it by hand. Compensation depends on the model and load. Support the arm and keep its path clear. [Example code](examples/9_gravity_compensation.py) · [Seeed reference implementation](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/gravity_compensation.py)
+
+```bash
+.venv-hardware/bin/python examples/9_gravity_compensation.py
+```
+
+Enter `tau` to show the six model feedforward torques in N·m, `hold` to hold the current posture, or `guide` to resume hand guiding. With the arm still and the return path clear, enter `q` to park the selected arm at a reference speed of up to 15°/s per joint and disable after settling. RS and DM each read `gravity_compensation` from their device profile. Regular IK uses the configured motion gains for each joint.
+
+Hand guiding and stationary hold use the measured joint angles directly. On `q`, the controller plans the return within the URDF joint ranges. If the measured pose is outside the homing range, the controller holds it and reports the reason.
+
+If a feedback sequence repeats briefly or a software error occurs during guiding or homing, the controller holds the current posture when all six readings remain valid and a safe hold command can be sent. The terminal displays the reason. Enter `guide` to resume paused guiding or `q` to retry paused homing. If feedback expires, a drive faults, or the controller cannot safely sustain the hold, it requests drive disable.
+
 ### Migrate an existing Seeed example 7 application
 
 Activate the application's Python environment and run `python -m pip install -e ./rebot_policyik_sdk` from this repository's root. Change the import prefix from `reBotArm_control_py` to `rebot_policyik_sdk` in the six-axis IK script.

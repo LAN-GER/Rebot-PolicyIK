@@ -18,7 +18,7 @@ version = {attr = "rebot_policyik_sdk.__version__"}
 
 [tool.setuptools.package-data]
 rebot_policyik_sdk = [
-    "config/*.yaml",
+    "config/*.yaml", "models/*/meshes/*/*.stl", "models/*/meshes/*/*.STL",
     "models/rs/b601_rs.pt", "models/rs/b601_rs.urdf", "models/rs/rs_collision.xml",
     "models/dm/b601_dm.pt", "models/dm/b601_dm.urdf", "models/dm/dm_arm.xml",
 ]

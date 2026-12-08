@@ -11,6 +11,10 @@ from .policy import six
 from .servo_io import CONTROL_DT
 
 
+class DriveFeedbackFault(RuntimeError):
+    """The observed drive state cannot be used for a powered hold."""
+
+
 class RSBus:
     def __init__(self, config=None):
         config = load_config() if config is None else config
@@ -91,7 +95,7 @@ class RSBus:
             snap = m.get_state_snapshot()
             state = m.get_state()  # motorbridge 0.6 snapshots omit the decoded fault bits.
             if state is not None and state.fault_code:
-                raise RuntimeError(f"{j.name} fault {state.fault_code}")
+                raise DriveFeedbackFault(f"{j.name} fault {state.fault_code}")
             if snap is None or state is None or not 0 <= snap.feedback_age_s <= 2 * CONTROL_DT:
                 if after is not None:
                     continue  # During the handoff the first streamed frame can still be in flight.
@@ -101,7 +105,7 @@ class RSBus:
                 continue
             if self.sequences is not None:
                 if snap.feedback_sequence < self.sequences[i]:
-                    raise RuntimeError(f"Feedback sequence went backwards on {j.name}")
+                    raise DriveFeedbackFault(f"Feedback sequence went backwards on {j.name}")
                 if snap.feedback_sequence == self.sequences[i]:
                     self.repeated_joint = j.name
                     sample_time = min(sample_time, self.sample_times[i])
@@ -111,7 +115,7 @@ class RSBus:
             if self.config.arm == "dm":
                 expected_status = int(m in self.enabled)
                 if snap.state.status_code != expected_status:
-                    raise RuntimeError(f"{j.name} DM status {snap.state.status_code}, expected {expected_status}")
+                    raise DriveFeedbackFault(f"{j.name} DM status {snap.state.status_code}, expected {expected_status}")
             times.append(sample_time)
             stamp = min(stamp, sample_time)
             positions.append(snap.state.pos)
@@ -126,11 +130,16 @@ class RSBus:
         motor_velocity = np.asarray(velocities, dtype=float)
         return stamp, six(positions), motor_velocity if np.isfinite(motor_velocity).all() else None
 
-    def send(self, reference, gravity, stamp):
+    def send(self, reference, gravity, stamp, *, guide_blend=0.):
         # Same per-axis MIT packet as Seeed JointGroup; propagate individual send errors.
         for m, j, p, tau in zip(self.enabled, self.joints, reference, gravity):
             self.require_fresh(stamp, f"Before MIT output to {j.name}")
-            m.send_mit(float(p), 0., j.kp, j.kd, float(tau))
+            kp, kd = j.kp, j.kd
+            if guide_blend:
+                guide = self.config.gravity_compensation
+                kp += guide_blend * (guide.kp - kp)
+                kd += guide_blend * (guide.kd - kd)
+            m.send_mit(float(p), 0., kp, kd, float(tau))
 
     def close(self):
         errors = []

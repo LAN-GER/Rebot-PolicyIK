@@ -60,8 +60,13 @@ class HardwareGeometry:
         joints = [self.model.joint(f"joint{i}") for i in range(1, 7)]
         self.q_idx = np.array([j.qposadr[0] for j in joints])
         self.v_idx = np.array([j.dofadr[0] for j in joints])
-        self.command_low = np.maximum(policy.low, [j.range[0] for j in joints])
-        self.command_high = np.minimum(policy.high, [j.range[1] for j in joints])
+        self.model_low = np.maximum(policy.model.lowerPositionLimit[:6], [j.range[0] for j in joints])
+        self.model_high = np.minimum(policy.model.upperPositionLimit[:6], [j.range[1] for j in joints])
+        self.ik_low = np.maximum(policy.low, self.model_low)
+        self.ik_high = np.minimum(policy.high, self.model_high)
+        self.home_feedback_low = self.model_low - (policy.low - policy.feedback_low)
+        self.command_low, self.command_high = self.ik_low.copy(), self.ik_high.copy()
+        self.hand_guiding = False
         if np.any(self.command_low >= self.command_high):
             raise ValueError("Incompatible SDK and collision model limits")
         self.planner = JointPlanner(self)
@@ -75,11 +80,32 @@ class HardwareGeometry:
                     or np.max(np.abs(self.guard.tcp.xmat.reshape(3, 3) - rotation)) > 1e-5):
                 raise ValueError("Collision model and Seeed TCP frames disagree")
 
+    def set_hand_guiding(self, enabled):
+        # Both planner instances share these arrays. Change only between requests.
+        self.hand_guiding = enabled
+        self.command_low[:] = self.model_low if enabled else self.ik_low
+        self.command_high[:] = self.model_high if enabled else self.ik_high
+
     def check_hold(self, q, reference):
-        if not self.guard.measured_edge_valid(q, reference):
+        check = self.guard.collision_free_edge if self.hand_guiding else self.guard.measured_edge_valid
+        if not check(q, reference):
             raise RuntimeError("Measured pose or holding reference violates the collision model")
 
+    def check_guided_step(self, measured, previous, target, velocity):
+        check = self.guard.collision_free_edge
+        coast = measured + CONTROL_DT * velocity
+        if not (check(measured, target) and check(previous, target)
+                and check(measured, coast) and check(coast, target)):
+            raise MotionRejected("Hand-guiding reference or velocity projection violates the collision model")
+
     def check_step(self, measured, previous, target, velocity):
+        if self.hand_guiding and not self.guard.in_bounds(previous):
+            # Enter the home path smoothly from a calibrated negative zero reading.
+            if (np.any(previous < self.home_feedback_low) or np.any(previous > self.model_high)
+                    or np.any(target < np.minimum(previous, self.model_low)) or np.any(target > self.model_high)):
+                raise MotionRejected("Homing reference outside model limits")
+            self.check_guided_step(measured, previous, target, velocity)
+            return
         guard = self.guard
         q = np.clip(measured, self.command_low, self.command_high)
         coast = np.clip(q + CONTROL_DT * velocity, self.command_low, self.command_high)

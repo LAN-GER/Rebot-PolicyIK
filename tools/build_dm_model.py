@@ -40,6 +40,8 @@ def build(mesh_dir):
     ET.SubElement(model, "compiler", angle="radian")
     ET.SubElement(model, "option", timestep=str(1 / 300), integrator="implicitfast")
     assets = ET.SubElement(model, "asset")
+    for material in robot.findall("material"):
+        ET.SubElement(assets, "material", name=material.get("name"), rgba=material.find("color").get("rgba"))
     world = ET.SubElement(model, "worldbody")
     ET.SubElement(world, "geom", name="floor", type="plane", size="1 1 .02", rgba=".35 .37 .39 1")
     ET.SubElement(world, "light", pos="0.2 -0.4 1.5", dir="0 0 -1")
@@ -76,6 +78,16 @@ def build(mesh_dir):
             ET.SubElement(body, "inertial", pos=inertial.find("origin").get("xyz"),
                           mass=inertial.find("mass").get("value"),
                           fullinertia=" ".join(inertia.get(k) for k in ("ixx", "iyy", "izz", "ixy", "ixz", "iyz")))
+        for visual in link.findall("visual"):
+            mesh_file = visual.find("geometry/mesh").get("filename")
+            mesh_name = Path(mesh_file).stem
+            ET.SubElement(assets, "mesh", name=mesh_name, file=mesh_file)
+            origin = visual.find("origin")
+            if origin.get("rpy") != "0 0 0":
+                raise ValueError(f"Expected link-frame visual mesh for {name}")
+            ET.SubElement(body, "geom", type="mesh", mesh=mesh_name, pos=origin.get("xyz"),
+                          material=visual.find("material").get("name"), group="1",
+                          contype="0", conaffinity="0", mass="0")
         collision = link.find("collision")
         origin = collision.find("origin")
         if origin.get("rpy") != "0 0 0":
@@ -91,7 +103,8 @@ def build(mesh_dir):
                 points = points[ConvexHull(points).vertices]
             part = f"{name}_{index}"
             ET.SubElement(assets, "mesh", name=part, vertex=" ".join(format(x, ".9g") for x in points.ravel()))
-            ET.SubElement(body, "geom", name=part, type="mesh", mesh=part, pos=origin.get("xyz"), mass="0")
+            ET.SubElement(body, "geom", name=part, type="mesh", mesh=part, pos=origin.get("xyz"), mass="0",
+                          group="3", rgba="0 0 0 0")
     contact = ET.SubElement(model, "contact")
     ET.SubElement(contact, "exclude", body1="base_link", body2="link1")
     ET.SubElement(bodies["end_link"], "site", name="tcp", size=".003", rgba="1 0 0 1")
@@ -101,5 +114,5 @@ def build(mesh_dir):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mesh_dir", type=Path)
+    parser.add_argument("mesh_dir", type=Path, nargs="?", default=ROOT / "models/dm/meshes/collision")
     build(parser.parse_args().mesh_dir)

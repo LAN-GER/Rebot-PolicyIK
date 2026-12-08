@@ -21,7 +21,7 @@ Training, interactive simulation, IK comparison, encoder preflight and hardware 
 hardware_yaml: rebotarm_dm.yaml
 ```
 
-Each arm has its own URDF, MuJoCo model, PPO checkpoint and inference actor. RS meshes are in `models/rs/meshes/`. DM embeds its collision meshes in `dm_arm.xml`. [RS assets](../models/rs/) · [DM assets](../models/dm/)
+Each arm has its own URDF, MuJoCo model, PPO checkpoint and inference actor. Each arm’s `meshes/` directory contains the official STL files. DM embeds its planning hulls in `dm_arm.xml`. [RS assets](../models/rs/) · [DM assets](../models/dm/)
 
 Run `./compare-ik.sh --config rebotarm_dm.yaml --interactive` for a live DM comparison.
 

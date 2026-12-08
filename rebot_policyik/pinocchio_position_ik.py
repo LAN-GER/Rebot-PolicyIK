@@ -37,8 +37,8 @@ class PinocchioPositionIK:
 
     def align_limits(self, environments):
         env = environments[0]
-        low = np.maximum(env.low, self.model.lowerPositionLimit[:self.count])
-        high = np.minimum(env.high, self.model.upperPositionLimit[:self.count])
+        low = np.maximum(env.command_low, self.model.lowerPositionLimit[:self.count])
+        high = np.minimum(env.command_high, self.model.upperPositionLimit[:self.count])
         if np.any(low >= high):
             raise ValueError("No common joint range for the Seeed and MuJoCo models")
         self.model.lowerPositionLimit[:self.count] = low

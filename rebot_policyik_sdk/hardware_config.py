@@ -25,6 +25,13 @@ class MotorConfig:
 
 
 @dataclass(frozen=True)
+class GravityCompensationConfig:
+    kp: float
+    kd: float
+    transition_s: float
+
+
+@dataclass(frozen=True)
 class HardwareConfig:
     arm: str
     channel: str
@@ -33,6 +40,7 @@ class HardwareConfig:
     frame: str
     joints: tuple[MotorConfig, ...]
     home_deg: tuple[float, ...]
+    gravity_compensation: GravityCompensationConfig | None = None
 
     @property
     def actor(self):
@@ -83,4 +91,9 @@ def load_config(path=DEFAULT_CONFIG):
     home = tuple(float(v) for v in raw.get("home_deg", [0.] * 6))
     if len(home) != 6 or any(not isfinite(v) or abs(v) > (2. if arm == "dm" else 0.) for v in home):
         raise ValueError("Expected six bounded parking angles (RS zero, DM within ±2 degrees)")
-    return HardwareConfig(arm, raw["channel"], rate, urdf, raw["end_effector_frame"], motors, home)
+    guide = None
+    if "gravity_compensation" in raw:
+        guide = GravityCompensationConfig(**raw["gravity_compensation"])
+        if not all(isfinite(v) and v > 0 for v in (guide.kp, guide.kd, guide.transition_s)):
+            raise ValueError("Gravity compensation gains and transition_s must be finite and positive")
+    return HardwareConfig(arm, raw["channel"], rate, urdf, raw["end_effector_frame"], motors, home, guide)

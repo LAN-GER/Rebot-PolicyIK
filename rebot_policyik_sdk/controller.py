@@ -7,12 +7,12 @@ from time import monotonic
 import numpy as np
 
 from .hardware_config import DEFAULT_CONFIG, load_config
-from .policy import JOINTS, JointPolicy
+from .policy import JOINTS, JointPolicy, six
 import pinocchio as pin
 from .motion import (HardwareGeometry, HOME_REST_SPEED, HOME_SETTLE_TIMEOUT, HOME_TOLERANCE,
                      MotionRejected, PlannedMotion, WAYPOINT_TOLERANCE)
 from .motion_planner import rotation_error
-from .rs_bus import DMBus, RSBus
+from .rs_bus import DMBus, DriveFeedbackFault, RSBus
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
 
 
@@ -99,6 +99,7 @@ class PolicyIK:
 
     XYZ and tolerance are in base-frame metres. Normal exit homes the six joints
     to their configured parking reference before disabling the drives.
+    With hand_guiding=True, take over at the measured angles for manual guiding.
     Supply a supported arm at startup/shutdown and exclusive access to its CAN bus.
     """
 
@@ -107,11 +108,14 @@ class PolicyIK:
     def __init__(self, *, actor_path=None, config_path=DEFAULT_CONFIG, max_joint_speed=FIRST_TRIAL_SPEED,
                  max_fine_speed=FIRST_TRIAL_SPEED, max_home_speed=FIRST_TRIAL_SPEED,
                  j2_zero_tolerance_deg=DEFAULT_J2_ZERO_DEG,
-                 j3_zero_tolerance_deg=DEFAULT_J3_ZERO_DEG):
+                 j3_zero_tolerance_deg=DEFAULT_J3_ZERO_DEG, hand_guiding=False):
         for name, value in (("max_joint_speed", max_joint_speed), ("max_fine_speed", max_fine_speed),
                             ("max_home_speed", max_home_speed)):
             if not np.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive (rad/s)")
+        if not isinstance(hand_guiding, (bool, np.bool_)):
+            raise TypeError("hand_guiding must be a boolean")
+        self._start_for_guiding = hand_guiding
         self._speed = max_joint_speed
         self._fine_speed = min(max_joint_speed, max_fine_speed)
         self._home_speed = min(max_joint_speed, max_home_speed)
@@ -136,6 +140,8 @@ class PolicyIK:
         self._request = Lock()
         self._xyz = None
         self._move_trace = None
+        self._guide_origin = None
+        self._guide_blend = 0.
         self._hold_epoch = 0
         self._hold_reason = self._hold_notice = None
         self._session = 0
@@ -156,6 +162,8 @@ class PolicyIK:
             self._stop.clear()
             with self._changed:
                 self._session += 1
+                self._geometry.set_hand_guiding(self._start_for_guiding)
+                self._guide_origin = None
                 self._hold_reason = self._hold_notice = None
                 self._homed_and_disabled = False
                 self._fault = self._goal = self._xyz = self._home = None
@@ -179,12 +187,12 @@ class PolicyIK:
     def _take_over(self):
         with ThreadPoolExecutor(max_workers=len(JOINTS)) as readers:
             _, q = self._bus.measured_start(readers, "Before MIT mode")
-            self._policy.reset(q)  # Validate and seed a reference before any mode or enable write.
+            self._reset_at_measurement(q)  # Validate and seed a reference before any mode or enable write.
             self._geometry.check_hold(q, self._policy.reference)
             self._bus.mode_mit()
             stamp, q = self._bus.measured_start(readers, "After MIT mode")
             self._check_takeover_pose(q)
-            self._policy.reset(q)
+            self._reset_at_measurement(q)
             self._geometry.check_hold(q, self._policy.reference)
             # Keep the same hold targets throughout activation. After each blocking
             # acknowledgement, check the actual arm before sending to the enabled prefix.
@@ -199,8 +207,16 @@ class PolicyIK:
         self._axis_stamps = np.full(6, stamp)
         self._velocity = np.zeros(6)
 
+    def _reset_at_measurement(self, q):
+        if self._geometry.hand_guiding:
+            self._policy.reference = six(q)
+            self._policy.reset_history()
+        else:
+            self._policy.reset(q)
+
     def _check_takeover_pose(self, q):
-        self._policy.check_feedback_limits(q)
+        if not self._geometry.hand_guiding:
+            self._policy.check_feedback_limits(q)
         error = np.abs(self._policy.reference - q)
         if error.max() > 0.04:
             axis = int(error.argmax())
@@ -232,6 +248,49 @@ class PolicyIK:
         self._require_feedback()
         if self._xyz is None:
             raise MotionRejected(self._hold_reason or "末端位姿不可用")
+
+    def set_hand_guiding(self, enabled: bool):
+        """Follow measured joints with compliant gains, or hold the measured pose."""
+        if not isinstance(enabled, (bool, np.bool_)):
+            raise TypeError("enabled must be a boolean")
+        with self._changed:
+            self._check_can_move()
+            if self._request.locked():
+                raise MotionRejected("运动进行中 / Motion is active")
+            self._require_pose()
+            if self._bus.repeated_joint:
+                raise MotionRejected("等待完整的六轴反馈")
+            if enabled and self.hardware_config.gravity_compensation is None:
+                raise MotionRejected("配置缺少 gravity_compensation / Missing hand-guiding profile")
+            if enabled == (self._guide_origin is not None):
+                return
+            previous_mode = self._geometry.hand_guiding
+            if enabled:
+                self._geometry.set_hand_guiding(True)
+            try:
+                self._hold_measured()
+            except Exception:
+                self._geometry.set_hand_guiding(previous_mode)
+                raise
+            self._guide_origin = self._policy.reference.copy() if enabled else None
+            self._guide_started = monotonic()
+            self._guide_blend = 0.
+            self._hold_reason = self._hold_notice = None
+
+    def get_gravity_torques(self):
+        """Six model feedforward torques (N·m) from the latest valid feedback."""
+        with self._changed:
+            self._require_feedback()
+            return self._gravity.copy()
+
+    def _follow_measured(self, stamp, q):
+        duration = self.hardware_config.gravity_compensation.transition_s
+        t = np.clip((stamp - self._guide_started) / duration, 0., 1.)
+        blend = t * t * (3. - 2. * t)
+        reference = (1. - blend) * self._guide_origin + blend * q
+        self._geometry.check_guided_step(q, self._policy.reference, reference, self._velocity)
+        self._policy.reference = reference
+        self._guide_blend = blend
 
     def get_joint_positions(self):
         """Measured J1–J6 in radians."""
@@ -273,6 +332,8 @@ class PolicyIK:
         try:
             with self._changed:
                 self._check_can_move()
+                if self._guide_origin is not None:
+                    raise MotionRejected("请先停止拖动 / End hand guiding before moving")
                 session = self._session
             try:
                 rotation = None
@@ -316,6 +377,12 @@ class PolicyIK:
                     raise RuntimeError("PolicyIK session ended")
                 if self._bus.repeated_joint or self._xyz is None:
                     raise MotionRejected(self._hold_reason or "等待完整的六轴反馈")
+                if self._geometry.hand_guiding:
+                    self._policy.check_feedback_limits(self._previous_q)
+                    ref = self._policy.reference
+                    if np.any(ref < self._geometry.ik_low) or np.any(ref > self._geometry.ik_high):
+                        raise MotionRejected("拖动到 IK 范围内再运动 / Guide inside IK limits before moving")
+                    self._geometry.set_hand_guiding(False)
                 epoch = self._hold_epoch
                 measured = self._previous_q.copy()
                 reference = self._policy.reference.copy()
@@ -389,7 +456,7 @@ class PolicyIK:
             path = [join_reference, *path[1:]]
         return PlannedMotion(self._geometry, self._policy, path, speed, goal, rotation, fine_speed=self._fine_speed)
 
-    def _feedback_tick(self, after):
+    def _read_joints(self, after=None):
         sample = self._bus.feedback(after=after)
         if sample is None:
             return
@@ -399,7 +466,8 @@ class PolicyIK:
         self._bus.require_fresh(stamp, "Encoder feedback")
         if not repeated and elapsed <= 0:
             raise RuntimeError("Invalid arm feedback timestamp")
-        self._policy.check_feedback_limits(q)
+        if not self._geometry.hand_guiding:
+            self._policy.check_feedback_limits(q)
         # Each encoder has its own acquisition time. A cached axis contributes no
         # new difference, while the other five can still update the coast check.
         axis_stamps = np.asarray(self._bus.sample_times)
@@ -410,8 +478,20 @@ class PolicyIK:
         self._axis_stamps = axis_stamps
         self._velocity = velocity
         self._previous_q, self._stamp = q, stamp
+        return elapsed
+
+    def _feedback_tick(self, after):
+        elapsed = self._read_joints(after)
+        if elapsed is None:
+            return
+        q, stamp = self._previous_q, self._stamp
+        repeated = self._bus.repeated_joint
         try:
+            if self._geometry.hand_guiding and self._home is not None:
+                self._check_guided_home_start(q)
             self._gravity = self._policy.gravity(q)
+            if self._guide_origin is not None and not repeated:
+                self._follow_measured(stamp, q)
             self._geometry.check_hold(q, self._policy.reference)
             self._xyz, self._rotation, _ = self._policy.fk(q)
         except Exception as exc:
@@ -425,22 +505,35 @@ class PolicyIK:
         self._ready = True
         self._changed.notify_all()
 
-    def _pause_motion(self, reason):
-        # Called under the servo lock. On the first fault capture a stationary
-        # reference. Revalidate it on repeats without following encoder drift.
+    def _send_hold(self):
+        # Capture one stationary reference, then keep it fixed across subsequent faults.
+        if self._hold_reason is None:
+            self._hold_measured()
+        else:
+            previous = self._policy.reference
+            try:
+                self._check_stationary_step(previous, previous)
+            except MotionRejected:
+                self._hold_measured()
+        self._geometry.check_hold(self._previous_q, self._policy.reference)
+        self._gravity = self._policy.gravity(self._previous_q)
+        self._guide_origin = None
+        self._bus.send(self._policy.reference, self._gravity, self._stamp)
+
+    def _pause_motion(self, reason, *, refresh=False):
         message = str(reason) or type(reason).__name__
         try:
-            if self._hold_reason is None:
-                self._hold_measured()
-            else:
-                previous = self._policy.reference
+            if not refresh:
                 try:
-                    self._geometry.check_step(self._previous_q, previous, previous, self._velocity)
-                except MotionRejected:
-                    self._hold_measured()
-            self._geometry.check_hold(self._previous_q, self._policy.reference)
-            self._gravity = self._policy.gravity(self._previous_q)
-            self._bus.send(self._policy.reference, self._gravity, self._stamp)
+                    self._send_hold()
+                except Exception:
+                    refresh = True
+            if refresh:
+                # A delayed calculation or partial send may have left the arm elsewhere.
+                # Re-read all drives before a single verified stationary send.
+                if self._read_joints() is None:
+                    raise RuntimeError("Missing six-axis feedback")
+                self._send_hold()
         except Exception as hold_error:
             raise ControlFault(f"{message}；无法维持六轴保持。{hold_error}") from hold_error
         if self._hold_reason != message:
@@ -491,6 +584,22 @@ class PolicyIK:
             self._goal, self._reached = None, True
             self._changed.notify_all()
 
+    def _send_tick(self, last_send, send_period, read_due, epoch):
+        now = monotonic()
+        self._try_advance(min(now - last_send, send_period), now, sending=True)
+        if self._hold_epoch == epoch:  # Entering hold already sent its verified reference.
+            if self._guide_origin is None:
+                self._bus.send(self._policy.reference, self._gravity, self._stamp)
+            else:
+                self._bus.send(self._policy.reference, self._gravity, self._stamp,
+                               guide_blend=self._guide_blend)
+        if self._move_trace is not None and not self._closing:
+            self._move_trace.path_send(monotonic(), self._motion, read_due)
+            if read_due and self._ready and self._xyz is not None:
+                self._move_trace.observe(self._previous_q, self._policy.reference, self._xyz,
+                                         self._rotation, self._velocity, self._motor_velocity)
+        return now
+
     def _loop(self):
         try:
             # Only report ready on streamed feedback newer than the register handoff.
@@ -503,29 +612,27 @@ class PolicyIK:
                         break
                     epoch = self._hold_epoch
                     read_due = tick >= next_read
+                    try:
+                        if read_due:
+                            self._feedback_tick(None if self._ready else handoff)
+                        last_send = self._send_tick(last_send, send_period, read_due, epoch)
+                    except (ControlFault, DriveFeedbackFault):
+                        raise
+                    except Exception as exc:
+                        if not self._ready:
+                            raise  # Six-axis streaming takeover is not confirmed yet.
+                        self._move_trace = self._xyz = None
+                        self._pause_motion(exc, refresh=True)
+                        last_send = monotonic()
+                        next_read = tick
+                        read_due = True
                     if read_due:
-                        self._feedback_tick(None if self._ready else handoff)
                         if self._bus.repeated_joint:
                             next_read = tick + send_period
                         elif self._ready:
                             next_read += CONTROL_DT
                             if next_read <= tick:
                                 next_read = tick + CONTROL_DT
-                    now = monotonic()
-                    # A delayed send never catches up by jumping several reference steps.
-                    self._try_advance(min(now - last_send, send_period), now, sending=True)
-                    last_send = now
-                    if self._hold_epoch == epoch:  # Entering hold already sent its verified reference.
-                        self._bus.send(self._policy.reference, self._gravity, self._stamp)
-                    if self._move_trace is not None and not self._closing:
-                        try:
-                            self._move_trace.path_send(monotonic(), self._motion, read_due)
-                            if read_due and self._ready and self._xyz is not None:
-                                self._move_trace.observe(self._previous_q, self._policy.reference, self._xyz,
-                                                         self._rotation, self._velocity, self._motor_velocity)
-                        except Exception as exc:
-                            self._move_trace = None
-                            self._pause_motion(exc)
                 self._stop.wait(max(0, send_period - (monotonic() - tick)))
         except Exception as exc:
             with self._changed:
@@ -597,10 +704,18 @@ class PolicyIK:
         self._check_running()
         self._bus.require_fresh(self._stamp, "Before holding measured joints")
         q = self._previous_q
-        hold = np.clip(q, self._geometry.command_low, self._geometry.command_high)
+        hold = q.copy() if self._geometry.hand_guiding else np.clip(q, self._geometry.command_low, self._geometry.command_high)
         # The previous waypoint may still be ahead of the arm when motion fails.
-        self._geometry.check_step(q, self._policy.reference, hold, self._velocity)
+        self._check_stationary_step(self._policy.reference, hold)
         self._policy.reference = hold
+
+    def _check_stationary_step(self, previous, target):
+        check = self._geometry.check_guided_step if self._geometry.hand_guiding else self._geometry.check_step
+        check(self._previous_q, previous, target, self._velocity)
+
+    def _check_guided_home_start(self, q):
+        if np.any(q < self._geometry.home_feedback_low) or np.any(q > self._geometry.model_high):
+            raise MotionRejected("当前姿态超出回零规划范围 / Pose outside homing limits")
 
     def _finish_and_report(self):
         self._finish()
@@ -614,6 +729,11 @@ class PolicyIK:
             self._require_feedback()
             if self._bus.repeated_joint or self._xyz is None:
                 raise MotionRejected(self._hold_reason or "等待完整的六轴反馈")
+            if self._guide_origin is not None:
+                self._hold_measured()
+                self._guide_origin = None
+            if self._geometry.hand_guiding:
+                self._check_guided_home_start(self._previous_q)
             epoch = self._hold_epoch
             measured = self._previous_q.copy()
         route, _ = self._geometry.plan(measured, None, 0.)
@@ -624,6 +744,8 @@ class PolicyIK:
             if self._hold_epoch != epoch:
                 raise MotionRejected(self._hold_reason or "回零规划期间进入保持")
             self._hold_reason = self._hold_notice = None
+            if self._geometry.hand_guiding:
+                self._check_guided_home_start(self._previous_q)
             path = self._install_path(route, self._home_speed, None)
             self._home = path
             self._changed.notify_all()
@@ -663,7 +785,7 @@ class PolicyIK:
             with self._changed:
                 if self._running and not self._stop.is_set():
                     try:
-                        self._pause_motion(exc)
+                        self._pause_motion(exc, refresh=True)
                     except ControlFault as fault:
                         self._fault = str(fault)
                         self._stop.set()

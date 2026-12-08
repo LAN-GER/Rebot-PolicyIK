@@ -48,6 +48,20 @@ python3.10 -m venv .venv-hardware
 - **查看状态**　`state` 显示六个关节角，`end_state` 显示末端位姿。可恢复的目标错误会显示原因，机械臂保持位置，等待下一次输入。
 - **退出**　`q` 规划回零，确认稳定后失能。若回零受阻且仍能保持，清空路径后输入 `q` 重试。支撑好机械臂后可输入 `disable` 手动失能。
 
+### 手动拖动与重力补偿
+
+示例 9 用当前六轴编码器角度计算重力前馈力矩 `g(q)`，通过 MIT 模式发送给电机。反馈与力矩计算为 30 Hz，两款配置默认以 500 Hz 发送 MIT 指令。启动时托住空载机械臂。在当前姿态接管后，程序用 0.5 秒从保持增益过渡到柔顺增益，随后关节参考跟随手动拖动。补偿精度取决于模型和负载，拖动时请托住机械臂并留出净空。[示例代码](examples/9_gravity_compensation.py) · [Seeed 参考实现](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/gravity_compensation.py)
+
+```bash
+.venv-hardware/bin/python examples/9_gravity_compensation.py
+```
+
+输入 `tau` 查看 J1–J6 的模型重力力矩（N·m），`hold` 固定当前位置，`guide` 恢复拖动。停稳并清空回程路径后输入 `q`，控制器按所选型号规划回零，每轴参考速度上限为 15°/s，确认停稳到位后失能。RS 和 DM 分别读取各自配置的 `gravity_compensation` 参数，普通 IK 运动继续使用各轴的运动增益。
+
+手动拖动和原位保持直接使用实测关节角。输入 `q` 时，控制器按 URDF 的关节范围规划回零。若当前位置超出回零范围，控制器保持当前位置并提示原因。
+
+拖动或回零期间若反馈序号偶尔重复，或程序出错，只要六轴反馈仍有效且能安全发送保持指令，机械臂就锁定当前姿态，终端显示原因。拖动暂停后可输入 `guide` 恢复，回零暂停后可输入 `q` 重试。若反馈持续过期、驱动报告故障或保持指令无法安全执行，控制器会请求失能。
+
 ### 已使用 Seeed 示例 7 的工程
 
 激活原工程的 Python 环境，在本仓库根目录执行 `python -m pip install -e ./rebot_policyik_sdk`。将六轴 IK 脚本中这两处导入的前缀从 `reBotArm_control_py` 换为 `rebot_policyik_sdk`。

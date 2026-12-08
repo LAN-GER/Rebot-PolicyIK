@@ -91,8 +91,15 @@ class ReachEnv(gym.Env):
             # The effective ctrl includes tau_gravity / kp. Joint reference limits
             # and the actuator's physical force limits still apply.
             self.model.actuator_ctrllimited[self.servos] = False
-        self.low, self.high = np.array([j.range for j in joints]).T
-        self.command_low, self.command_high = self.low, self.high
+        physical_low, physical_high = np.array([j.range for j in joints]).T
+        # The bundled RS PPO actor was trained with these observation scales.
+        if arm == "rs":
+            self.low = np.deg2rad([-145, 0, 0, -80, -90, -90])
+            self.high = np.deg2rad([145, 170, 200, 90, 90, 90])
+        else:
+            self.low, self.high = physical_low, physical_high
+        self.command_low = np.maximum(self.low, physical_low)
+        self.command_high = np.minimum(self.high, physical_high)
         self.start = self._start(self.nominal_deg if start_deg is None else start_deg)
         self.fixed_goal = None if goal_xyz is None else _vector(goal_xyz, 3, "goal_xyz")
         self.tolerance = tolerance
@@ -108,15 +115,18 @@ class ReachEnv(gym.Env):
 
     def _start(self, degrees):
         q = np.deg2rad(_vector(degrees, 6, "start_deg"))
-        if np.any(q < self.low - 1e-9) or np.any(q > self.high + 1e-9):
+        if np.any(q < self.command_low - 1e-9) or np.any(q > self.command_high + 1e-9):
             raise ValueError("start_deg exceeds the selected arm joint limits")
-        return np.clip(q, self.low, self.high)
+        return np.clip(q, self.command_low, self.command_high)
 
     def _sample_goal(self):
         # FK is used solely at reset. Discard the sampled joint solution.
         for _ in range(100):
             degrees = self.nominal_deg + self.np_random.uniform(-1, 1, 6) * GOAL_SPREAD_DEG
-            self.data.qpos[self.q_idx] = np.deg2rad(degrees)
+            q = np.deg2rad(degrees)
+            if np.any(q < self.command_low) or np.any(q > self.command_high):
+                continue
+            self.data.qpos[self.q_idx] = q
             mujoco.mj_forward(self.model, self.data)
             if self.data.ncon == 0 and self.tcp.xpos[2] > 0.05:
                 return self.tcp.xpos.copy()

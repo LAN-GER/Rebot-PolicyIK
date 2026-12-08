@@ -265,7 +265,7 @@ def main():
     if args.output and args.output.exists():
         parser.error(f"输出文件已存在 / output already exists: {args.output}")
     if args.urdf is None:
-        args.urdf = config.urdf if config.arm == "dm" else ROOT / "models/rs/b601_rs_comparison.urdf"
+        args.urdf = config.urdf
     if (args.episodes is not None and args.episodes < 1) or args.seed < 0 or not np.isfinite(args.speed) or args.speed <= 0:
         parser.error("目标数和倍率须为正，种子须非负 / episodes and speed must be positive, seed nonnegative")
     for file in (args.weights, args.urdf):

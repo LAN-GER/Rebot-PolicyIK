@@ -45,3 +45,35 @@ class PackagedCollisionModel(unittest.TestCase):
                     self.assertTrue(np.all(original <= bounds[name] + 1e-6), name)
                 else:
                     np.testing.assert_allclose(bounds[name], original, atol=1e-6, rtol=0, err_msg=name)
+
+    def test_urdf_and_simulation_share_frames_gravity_and_joint_limits(self):
+        import mujoco
+        import pinocchio as pin
+        from rebot_policyik_sdk.hardware_config import load_config
+
+        for arm in ("rs", "dm"):
+            with self.subTest(arm=arm):
+                config = load_config(f"rebotarm_{arm}.yaml")
+                urdf = config.urdf.resolve()
+                robot = pin.buildModelFromUrdf(str(urdf))
+                kin = robot.createData()
+                scene = urdf.with_name("reach.xml" if arm == "rs" else "dm_arm.xml")
+                model = mujoco.MjModel.from_xml_path(str(scene))
+                data = mujoco.MjData(model)
+                for kind in (pin.GeometryType.VISUAL, pin.GeometryType.COLLISION):
+                    geometry = pin.buildGeomFromUrdf(robot, str(urdf), kind, package_dirs=[str(urdf.parent)])
+                    self.assertTrue(all(Path(obj.meshPath).is_file() for obj in geometry.geometryObjects))
+                    self.assertGreaterEqual(len(geometry.geometryObjects), 10)
+                limits = model.jnt_range[:6].T
+                np.testing.assert_allclose(limits, [robot.lowerPositionLimit[:6], robot.upperPositionLimit[:6]])
+                for fraction in (.0, .25, .75):
+                    q = pin.neutral(robot)
+                    q[:6] = (1 - fraction) * limits[0] + fraction * limits[1]
+                    data.qpos[:6] = q[:6]
+                    mujoco.mj_forward(model, data)
+                    pin.framesForwardKinematics(robot, kin, q)
+                    frame = kin.oMf[robot.getFrameId(config.frame)]
+                    np.testing.assert_allclose(data.site("tcp").xpos, frame.translation, atol=1e-9)
+                    np.testing.assert_allclose(data.site("tcp").xmat.reshape(3, 3), frame.rotation, atol=1e-9)
+                    gravity = pin.computeGeneralizedGravity(robot, kin, q)
+                    np.testing.assert_allclose(data.qfrc_bias[:6], gravity[:6], atol=1e-6)
