@@ -1,0 +1,27 @@
+"""Six-axis RebotArm interface for the PolicyIK hardware controller."""
+
+from math import radians
+from pathlib import Path
+from types import SimpleNamespace
+
+from .controller import PolicyIK
+from .hardware_config import DEFAULT_CONFIG, RS_CONFIG
+
+
+class RebotArm:
+    """One B601-RS control session. Construction does not open the CAN bus."""
+
+    has_gripper = False
+    arm_control_mode = "mit"
+
+    def __init__(self, hw_yaml=None, **policy_options):
+        config = DEFAULT_CONFIG if hw_yaml is None or hw_yaml == RS_CONFIG else Path(hw_yaml)
+        policy_options.setdefault("max_joint_speed", radians(20))
+        policy_options.setdefault("max_fine_speed", radians(15))
+        policy_options.setdefault("max_home_speed", radians(15))
+        self.policy = PolicyIK(config_path=config, **policy_options)
+        self.arm = SimpleNamespace(num_joints=6)
+
+    def get_state(self, request_feedback=True):
+        """Return copies of (q, dq, torque) from the streamed six-axis feedback."""
+        return self.policy.get_joint_state()

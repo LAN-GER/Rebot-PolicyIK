@@ -78,7 +78,7 @@ class RSBus:
     def feedback(self, *, after=None):
         self.bus.poll_feedback_once()
         stamp = monotonic()
-        positions, velocities, sequences = [], [], []
+        positions, velocities, torques, sequences = [], [], [], []
         for m, j in zip(self.motors, self.joints):
             sampled_at = monotonic()
             snap = m.get_state_snapshot()
@@ -92,11 +92,13 @@ class RSBus:
             stamp = min(stamp, sampled_at - snap.feedback_age_s)
             positions.append(snap.state.pos)
             velocities.append(getattr(snap.state, "vel", None))
+            torques.append(getattr(snap.state, "torq", np.nan))
             sequences.append(snap.feedback_sequence)
         if after is not None and (len(positions) != len(self.joints) or stamp <= after):
             return None
         if self.sequences is not None and any(a <= b for a, b in zip(sequences, self.sequences)):
             raise RuntimeError("Not all six RS feedback sequences advanced")
+        self.torques = np.asarray(torques, dtype=float)
         self.sequences = sequences
         motor_velocity = np.asarray(velocities, dtype=float)
         return stamp, six(positions), motor_velocity if np.isfinite(motor_velocity).all() else None

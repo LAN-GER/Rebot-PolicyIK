@@ -23,7 +23,7 @@ from test_policyik_sdk import Motor
 class PoseConsoleSpeed(unittest.TestCase):
     def test_joint_speed_units_and_limit_before_connecting(self):
         example = Path(__file__).resolve().parents[1] / "examples/7_arm_policyik_control.py"
-        with patch("rebot_policyik_sdk.PolicyIK") as make_arm:
+        with patch("rebot_policyik_sdk.actuator.PolicyIK") as make_arm:
             main = run_path(str(example))["main"]
             for args, degrees in (([], 20.), (["--max-joint-speed-deg-s", "4"], 4.)):
                 with self.subTest(degrees=degrees), patch.object(sys, "stdin", StringIO("q\n")), redirect_stdout(StringIO()):
@@ -60,8 +60,10 @@ class PositionConsole(unittest.TestCase):
 
     def test_pose_timeout_reports_the_snapshot_before_recovery(self):
         example = Path(__file__).resolve().parents[1] / "examples/7_arm_policyik_control.py"
-        with patch("rebot_policyik_sdk.PolicyIK", return_value=self.arm):
-            main = run_path(str(example))["main"]
+        main = run_path(str(example))["main"]
+        make_pose_arm = patch("rebot_policyik_sdk.actuator.PolicyIK", return_value=self.arm)
+        make_pose_arm.start()
+        self.addCleanup(make_pose_arm.stop)
         for motor in self.motors:
             def snapshot(read=motor.get_state_snapshot):
                 sample = read()

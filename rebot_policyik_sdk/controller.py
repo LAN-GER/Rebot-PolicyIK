@@ -218,6 +218,13 @@ class PolicyIK:
             self._require_feedback()
             return tuple(self._previous_q.tolist())
 
+    def get_joint_state(self):
+        """Latest angles, velocities and measured torques in radians, rad/s and Nm."""
+        with self._changed:
+            self._require_feedback()
+            velocity = self._velocity if self._motor_velocity is None else self._motor_velocity
+            return self._previous_q.copy(), velocity.copy(), self._bus.torques.copy()
+
     def get_pose(self):
         """Measured gripper_end (x, y, z, roll, pitch, yaw), in metres/radians."""
         with self._changed:

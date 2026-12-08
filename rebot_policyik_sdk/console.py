@@ -89,11 +89,18 @@ def _resolve_hold(arm, error):
 
 
 def run_console(arm, interact):
+    def session():
+        with arm:
+            return interact(arm)
+    return run_console_session(arm, session)
+
+
+def run_console_session(arm, session):
+    """Keep the operator recovery prompt available when a session cannot home."""
     status = 0
     try:
         try:
-            with arm:
-                status = interact(arm) or 0
+            status = session() or 0
         except HomeHoldingError as exc:
             status = 1
             _resolve_hold(arm, exc)

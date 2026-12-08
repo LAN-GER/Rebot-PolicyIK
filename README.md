@@ -4,6 +4,8 @@
 
 ## 快速开始
 
+已有工程使用 Seeed 官方示例 7 控制 B601-RS 的六个关节？直接看[从 Seeed 示例 7 切换到 PolicyIK](#从-seeed-示例-7-切换到-policyik)。
+
 在 Linux x86-64 上安装 uv 后，从仓库根目录创建 Python 3.12 仿真环境。预训练权重随仓库提供，可以直接运行交互仿真。
 
 ```bash
@@ -19,7 +21,7 @@ uv run --frozen python -m rebot_policyik.sim_xyz
 
 ### 真机交互行为（SDK 0.5.0）
 
-`examples/7_arm_policyik_control.py` 输入三个数时采用零 RPY，输入六个数时采用指定姿态。只关心位置、允许夹爪自由转向时，运行 `examples/policyik_xyz.py`。同一个 XYZ 在两种姿态要求下可能得到不同的规划结果。
+`examples/7_arm_policyik_control.py` 输入三个数时保持当前末端姿态，输入六个数时采用指定姿态。只关心位置、允许夹爪自由转向时，运行 `examples/policyik_xyz.py`。同一个 XYZ 在两种姿态要求下可能得到不同的规划结果。
 
 - **目标被拒绝**：例如固定姿态下找不到无碰撞终点，终端输出原因，继续发送上一条保持指令，可以直接输入新目标。
 - **运动途中超时或出错**：控制器取消目标，在可验证的位置保持，终端继续等待输入。已走过的路段不会自动反向执行。
@@ -41,6 +43,29 @@ uv run --frozen python -m rebot_policyik.sim_xyz
 伺服按已检查的路点运动，末段在距目标约 3 mm 处减速，让 PolicyIK 闭环精调。规划和精调的每条关节指令都会在独立的动力学状态中提前跑一个控制周期，逐个物理子步检查限位和接触。精调偏离局部范围或停滞时，允许再规划一次、更靠近目标后交接。到位并稳定后保持关节位置。规划或复查失败会在终端显示原因，等待下一个坐标。单臂窗口输入 `q` 时，回零也使用 RRT-Connect。真机 SDK 共用 RRT-Connect 规划器，并根据编码器反馈逐步复查实际下发的 MIT 参考。
 
 `0 0 0.3` 会在工作空间检查处被拒绝，同一高度可试 `0.20 0 0.30`。要看需要中间路点的实例，可在双臂对比窗口依次输入 `-0.169 -0.311 0.072` 和 `-0.258 0.106 0.046`。[绕行实测记录](runs/rrt-connect/detour.json)
+
+## 从 Seeed 示例 7 切换到 PolicyIK
+
+1. **在原工程的 Python 环境里安装一次。** 激活平时运行 Seeed 工程的虚拟环境，执行下面的命令。路径指向本机的 PolicyIK 仓库，换机器时改成实际路径。如果原工程已经使用本项目装好 SDK 0.6.0 的 `.venv-hardware/bin/python`，直接从第 2 步开始。
+
+   ```bash
+   python -m pip install -e /home/lan/code/rebot-PolicyIK/rebot_policyik_sdk
+   ```
+
+2. **在原工程的示例 7 控制脚本里改导入名。** 用编辑器的当前文件替换（`Ctrl+H`），把导入行中的 `reBotArm_control_py` 换成 `rebot_policyik_sdk`。`RebotArm` 和 `RebotArmEndPose` 两处都要换；原来用到 `joint_to_pose` 时也换同一前缀。如果导入分散在多个文件，只改这条六轴 IK 调用链上的对应导入行。
+
+   ```diff
+   -from reBotArm_control_py.actuator import RebotArm
+   -from reBotArm_control_py.controllers import RebotArmEndPose
+   +from rebot_policyik_sdk.actuator import RebotArm
+   +from rebot_policyik_sdk.controllers import RebotArmEndPose
+   ```
+
+**然后照常运行原工程的启动命令。** 原来的 `ctrl.start()`、`ctrl.move_to_ik(...)` 和 `ctrl.end()` 可以原样使用，运动由 RRT-Connect 规划路径，PolicyIK 负责末端精调。[本项目对应的示例 7](examples/7_arm_ik_control.py)
+
+`RebotArmEndPose.move_to_ik(x, y, z, roll=0, pitch=0, yaw=0)` 使用基座系位姿。交互示例只输入 XYZ 时会读取当前 RPY 并显式传入。成功返回 `True`，超时或可恢复的拒绝返回 `False`，原因见 `ctrl.last_error`。驱动和回零故障继续以异常报告。正常退出执行规划回零并确认到位后失能。自行集成时需处理 `HomeHoldingError`：回零受阻时保持有力，排除障碍后可再次调用 `ctrl.end()`。项目自带的交互示例已接入重试提示。原有 `PolicyIK.move_to_ik(x,y,z)` 保留自由姿态的纯位置语义。
+
+兼容范围为 B601-RS 六轴 MIT 模式的示例 7。夹爪电机由其他应用控制，`arm.has_gripper` 为 `False`。示例 8 的轨迹接口和其他驱动模式不在此兼容层内。状态从同一个控制循环读取，位置、速度、力矩分别使用 rad、rad/s、N·m；缺失的力矩以 NaN 表示。[官方示例 7](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/example/7_arm_ik_control.py)
 
 ## 用 Python 调用 PolicyIK 控制 B601-RS
 
@@ -113,7 +138,7 @@ SDK 0.4.12 在运动中按每帧编码器反馈调整路径推进速度。关节
 
 位姿示例沿规划路径移动时，每轴参考速度上限为 **20°/s**。末端精调和退出回零时，每轴上限为 **15°/s**。进入位姿容差后，精调自动减速以稳定到位。传入 `--max-joint-speed-deg-s 5` 会将三个阶段都限制在 5°/s。直接调用 SDK 时可用 `PolicyIK(max_joint_speed=math.radians(20), max_fine_speed=math.radians(15), max_home_speed=math.radians(15))` 配置同样的速度。
 
-输入 `x y z roll pitch yaw`，位置是基座坐标系中的米，姿态是弧度，采用 Seeed 的 RPY 约定。输入 `x y z` 时，目标姿态取 `0 0 0`。控制点为官方 RS 模型的 `gripper_end`。输入 `state` 查看六个关节角，`end_state` 查看当前 XYZ 和 RPY。可复制当前的六个数作为第一次输入；到位后保持，等待下一目标。
+输入 `x y z roll pitch yaw`，位置是基座坐标系中的米，姿态是弧度，采用 Seeed 的 RPY 约定。输入 `x y z` 时，目标姿态取输入时的实测 RPY。控制点为官方 RS 模型的 `gripper_end`。输入 `state` 查看六个关节角，`end_state` 查看当前 XYZ 和 RPY。可复制当前的六个数作为第一次输入；到位后保持，等待下一目标。
 
 SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)`。规划器按完整位姿求候选关节角并用 RRT-Connect 检查路径。末段的 PPO 提供位置修正，雅可比反馈补偿旋转误差。默认要求位置误差不超过 1 mm、旋转误差不超过 1°。到位确认使用上文的编码器位置窗口。示例给每个目标 60 秒，可用 `--timeout` 设置。输入 `q`、`quit`、`exit`，或在交互时按 Ctrl+D 或 Ctrl+C，都会执行安全回零。仅在成功回零并失能后打印完成。回零受阻且六轴可保持时，终端持续保持有力，输入 `q` 重试回零；支撑好后可输入 `disable` 手动失能。
 

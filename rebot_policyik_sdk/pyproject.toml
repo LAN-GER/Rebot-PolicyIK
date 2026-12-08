@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rebot-policyik-sdk"
-version = "0.5.0"
+version = "0.6.0"
 description = "PolicyIK position and pose control for the Seeed reBot B601-RS"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "PyYAML>=6", "pin>=3.9,<4", "torch>=2.9.1,<3", "motorbridge>=0.6,<1", "mujoco==3.8.1", "ompl==2.0.1"]
