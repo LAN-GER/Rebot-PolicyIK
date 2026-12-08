@@ -1,4 +1,4 @@
-"""Position-only PolicyIK callback for the owner's Seeed B601-RS MIT loop."""
+"""Position-only PolicyIK callback for a B601-RS MIT upward-motion trial."""
 
 from time import monotonic
 
@@ -9,7 +9,7 @@ from rebot_policyik_sdk.policy import JointPolicy, six
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED
 
 
-class SeeedPolicyIK(JointPolicy):
+class RSMITTrial(JointPolicy):
     """One base +Z 5 mm trial, for an already holding arm with a single control owner.
 
     latest() supplies (monotonic measurement time, q_rad, dq_rad_s) from the owner.

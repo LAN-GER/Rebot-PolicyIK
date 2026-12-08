@@ -1,6 +1,8 @@
-"""User-facing PolicyIK control for the Seeed reBot B601-RS."""
+"""User-facing PolicyIK control for the reBot B601-RS and B601-DM."""
 
-__all__ = ["PolicyIK", "MotionRejected", "HomeHoldingError", "ControlFault"]
+__version__ = "0.6.0"
+
+__all__ = ["PolicyIK", "MotionRejected", "HomeHoldingError", "PositionHoldingError", "ControlFault"]
 
 
 def __getattr__(name):

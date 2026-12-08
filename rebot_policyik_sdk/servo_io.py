@@ -19,7 +19,7 @@ def add_zero_tolerance_arguments(parser):
                                     (3, DEFAULT_J3_ZERO_DEG, J3_ZERO_TOLERANCES_DEG)):
         parser.add_argument(f"--j{joint}-zero-tolerance-deg", type=float, choices=choices,
                             default=default,
-                            help=f"J{joint} 零位反馈容差（度，默认 %(default)g），请对照机械零位标记")
+                            help=f"RS J{joint} 零位反馈容差 / Zero feedback tolerance (°, %(default)g). 核对零位标记 / Check zero marks.")
 
 
 def reference_step_limit(error_m):

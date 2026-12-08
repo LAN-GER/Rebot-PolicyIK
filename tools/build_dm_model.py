@@ -1,0 +1,105 @@
+"""Build the shared DM training/planning MJCF from Seeed's URDF and collision meshes."""
+import argparse
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+import numpy as np
+import yaml
+from scipy.spatial import ConvexHull
+from scipy.spatial.transform import Rotation
+
+from build_sdk_collision import ROOT, hull_vertices
+
+
+def collision_parts(path, depth):
+    if depth == 0:
+        return [hull_vertices(path)]
+    facets = np.dtype([("normal", "<f4", 3), ("points", "<f4", (3, 3)), ("attr", "<u2")])
+    parts = [np.fromfile(path, dtype=facets, offset=84)["points"]]
+    for _ in range(depth):
+        groups = []
+        for triangles in parts:
+            centers = triangles.mean(axis=1)
+            axis = np.ptp(centers, axis=0).argmax()
+            order = centers[:, axis].argsort()
+            groups.extend(triangles[indices] for indices in np.array_split(order, 2))
+        parts = groups
+    hulls = []
+    for triangles in parts:
+        points = np.unique(triangles.reshape(-1, 3), axis=0)
+        hulls.append(points[ConvexHull(points).vertices])
+    return hulls
+
+
+def build(mesh_dir):
+    config_dir = ROOT / "config"
+    profile = yaml.safe_load((config_dir / "rebotarm_dm.yaml").read_text())
+    gains = {motor["name"]: motor for motor in profile["joints"]}
+    robot = ET.parse(config_dir / profile["urdf"]).getroot()
+    model = ET.Element("mujoco", model="B601-DM")
+    ET.SubElement(model, "compiler", angle="radian")
+    ET.SubElement(model, "option", timestep=str(1 / 300), integrator="implicitfast")
+    assets = ET.SubElement(model, "asset")
+    world = ET.SubElement(model, "worldbody")
+    ET.SubElement(world, "geom", name="floor", type="plane", size="1 1 .02", rgba=".35 .37 .39 1")
+    ET.SubElement(world, "light", pos="0.2 -0.4 1.5", dir="0 0 -1")
+    marker = ET.SubElement(world, "body", name="goal", mocap="true")
+    ET.SubElement(marker, "site", name="target", size=".012", rgba="0 .8 .3 .7")
+    actuators = ET.SubElement(model, "actuator")
+    bodies = {}
+    links = {link.get("name"): link for link in robot.findall("link")}
+    parents = {j.find("child").get("link"): j for j in robot.findall("joint")}
+    for name, link in links.items():
+        joint = parents.get(name)
+        parent = world if joint is None else bodies[joint.find("parent").get("link")]
+        body = bodies[name] = ET.SubElement(parent, "body", name=name)
+        if joint is not None:
+            origin = joint.find("origin")
+            body.set("pos", origin.get("xyz"))
+            angles = [float(v) for v in origin.get("rpy").split()]
+            quat = Rotation.from_euler("xyz", angles).as_quat()[[3, 0, 1, 2]]
+            body.set("quat", " ".join(map(str, quat)))
+            if joint.get("type") == "revolute":
+                axis, limit = joint.find("axis"), joint.find("limit")
+                j = joint.get("name")
+                ET.SubElement(body, "joint", name=j, axis=axis.get("xyz"), damping=".5",
+                              range=f"{limit.get('lower')} {limit.get('upper')}")
+                kp, kd = gains[j]["kp"], gains[j]["kd"]
+                effort = limit.get("effort")
+                ET.SubElement(actuators, "position", name=j+"_servo", joint=j, kp=str(kp), kv=str(kd),
+                              forcerange=f"-{effort} {effort}")
+        inertial = link.find("inertial")
+        if inertial is not None:
+            if inertial.find("origin").get("rpy") != "0 0 0":
+                raise ValueError(f"Expected link-frame inertia for {name}")
+            inertia = inertial.find("inertia")
+            ET.SubElement(body, "inertial", pos=inertial.find("origin").get("xyz"),
+                          mass=inertial.find("mass").get("value"),
+                          fullinertia=" ".join(inertia.get(k) for k in ("ixx", "iyy", "izz", "ixy", "ixz", "iyz")))
+        collision = link.find("collision")
+        origin = collision.find("origin")
+        if origin.get("rpy") != "0 0 0":
+            raise ValueError(f"Expected link-frame collision mesh for {name}")
+        mesh = Path(collision.find("geometry/mesh").get("filename")).name
+        depth = 4 if name.startswith("link") else 0
+        for index, points in enumerate(collision_parts(mesh_dir / mesh, depth)):
+            if joint is not None and joint.get("type") == "prismatic":
+                # Sweep each passive finger through its entire allowed travel.
+                axis = np.fromstring(joint.find("axis").get("xyz"), sep=" ")
+                limits = joint.find("limit")
+                points = np.vstack([points + float(limits.get(bound)) * axis for bound in ("lower", "upper")])
+                points = points[ConvexHull(points).vertices]
+            part = f"{name}_{index}"
+            ET.SubElement(assets, "mesh", name=part, vertex=" ".join(format(x, ".9g") for x in points.ravel()))
+            ET.SubElement(body, "geom", name=part, type="mesh", mesh=part, pos=origin.get("xyz"), mass="0")
+    contact = ET.SubElement(model, "contact")
+    ET.SubElement(contact, "exclude", body1="base_link", body2="link1")
+    ET.SubElement(bodies["end_link"], "site", name="tcp", size=".003", rgba="1 0 0 1")
+    ET.indent(model)
+    ET.ElementTree(model).write(ROOT / "models/dm/dm_arm.xml", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mesh_dir", type=Path)
+    build(parser.parse_args().mesh_dir)

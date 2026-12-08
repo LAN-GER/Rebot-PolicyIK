@@ -6,7 +6,7 @@ from .motion import MotionRejected
 class RebotArmEndPose:
     def __init__(self, rebotarm, *, arm_control_mode=None, use_gravity_ff=True, timeout=60.):
         if arm_control_mode not in (None, "mit") or not use_gravity_ff:
-            raise ValueError("The PolicyIK RS controller requires MIT with gravity feedforward")
+            raise ValueError("The PolicyIK controller requires MIT with gravity feedforward")
         self.rebotarm = rebotarm
         self.timeout = timeout
         self.last_error = None
@@ -24,8 +24,10 @@ class RebotArmEndPose:
     def __enter__(self):
         return self
 
-    def __exit__(self, *args):
-        self.end()
+    def __exit__(self, exc_type, exc, tb):
+        if self._started:
+            self.rebotarm.policy.__exit__(exc_type, exc, tb)
+            self._started = False
 
     def move_to_ik(self, x, y, z, roll=0., pitch=0., yaw=0., *, diagnostics=None):
         self.last_error = None

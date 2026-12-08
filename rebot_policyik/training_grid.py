@@ -36,7 +36,7 @@ class TrainingGrid(WindowViewer):
             return True
 
         title = ("MuJoCo | PolicyIK | XYZ simulation" if training_step is None
-                 else f"B601-RS | {len(infos)} arms | PPO step {training_step:,}")
+                 else f"B601 | {len(infos)} arms | PPO step {training_step:,}")
         glfw.set_window_title(self.window, title)
         mujoco.mjr_rectangle(mujoco.MjrRect(0, 0, width, height), 0.12, 0.14, 0.15, 1)
         for index, info in enumerate(infos):

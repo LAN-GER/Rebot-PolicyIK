@@ -1,0 +1,2 @@
+# 共用选型入口。切换 B601-DM 时改为 rebotarm_dm.yaml。 / Set rebotarm_dm.yaml for DM.
+hardware_yaml: rebotarm_rs.yaml

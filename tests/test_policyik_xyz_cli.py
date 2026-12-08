@@ -14,15 +14,26 @@ from uuid import uuid4
 
 import numpy as np
 
-from rebot_policyik_sdk import PolicyIK
+from rebot_policyik_sdk import PolicyIK, __version__
 from rebot_policyik_sdk.console import run_console
 from rebot_policyik_sdk.motion import MotionRejected
 from test_policyik_sdk import Motor
 
 
 class PoseConsoleSpeed(unittest.TestCase):
+    def test_version_skips_hardware_initialization(self):
+        example = Path(__file__).resolve().parents[1] / "examples/7_arm_ik_control.py"
+        output = StringIO()
+        with patch("rebot_policyik_sdk.actuator.PolicyIK") as make_arm:
+            main = run_path(str(example))["main"]
+            with redirect_stdout(output), self.assertRaises(SystemExit) as end:
+                main(["--version"])
+            self.assertEqual(end.exception.code, 0)
+            self.assertIn(f"版本/Version · SDK {__version__}", output.getvalue())
+            make_arm.assert_not_called()
+
     def test_joint_speed_units_and_limit_before_connecting(self):
-        example = Path(__file__).resolve().parents[1] / "examples/7_arm_policyik_control.py"
+        example = Path(__file__).resolve().parents[1] / "examples/7_arm_ik_control.py"
         with patch("rebot_policyik_sdk.actuator.PolicyIK") as make_arm:
             main = run_path(str(example))["main"]
             for args, degrees in (([], 20.), (["--max-joint-speed-deg-s", "4"], 4.)):
@@ -41,7 +52,7 @@ class PoseConsoleSpeed(unittest.TestCase):
 
 class PositionConsole(unittest.TestCase):
     def setUp(self):
-        self.arm = PolicyIK()
+        self.arm = PolicyIK(config_path="rebotarm_rs.yaml")
         self.arm._bus.channel = f"console-{uuid4().hex}"
         angles = np.deg2rad([1., 1.5, 1., -.7, .4, 1.7])
         self.motors = [Motor(angle) for angle in angles]
@@ -59,7 +70,7 @@ class PositionConsole(unittest.TestCase):
         self.make_arm.assert_called_once_with(config_path="arm.yaml", j2_zero_tolerance_deg=.2, j3_zero_tolerance_deg=.10)
 
     def test_pose_timeout_reports_the_snapshot_before_recovery(self):
-        example = Path(__file__).resolve().parents[1] / "examples/7_arm_policyik_control.py"
+        example = Path(__file__).resolve().parents[1] / "examples/7_arm_ik_control.py"
         main = run_path(str(example))["main"]
         make_pose_arm = patch("rebot_policyik_sdk.actuator.PolicyIK", return_value=self.arm)
         make_pose_arm.start()
@@ -78,7 +89,7 @@ class PositionConsole(unittest.TestCase):
             return result
         with patch.object(self.arm, "move_to_pose", capture), redirect_stdout(self.output):
             with patch.object(sys, "stdin", StringIO("0.3 0.3 0.3\nstate\nq\n")):
-                self.assertEqual(main(["--timeout", ".5"]), 0)
+                self.assertEqual(main(["--timeout", ".5", "--details"]), 0)
         self.assertTrue(self.arm.homed_and_disabled)
         report, = reports
         error = np.linalg.norm(np.asarray(report["measured_xyz_m"]) - [.3, .3, .3]) * 1000
@@ -113,13 +124,15 @@ class PositionConsole(unittest.TestCase):
             self.assertEqual(self.main(["--up-5mm"]), 0)
         self.assertEqual(self.output.getvalue().count("Reached"), 2)
         self.assertIn("三个有限数值", self.output.getvalue())
+        self.assertIn("目标超过最大臂展", self.output.getvalue())
         self.assertIn("maximum geometric reach", self.output.getvalue())
+        self.assertNotIn("驱动帧速度", self.output.getvalue())
         self.assertTrue(all(m.disabled and m.reference == 0. for m in self.motors))
         self.assertLessEqual(max(abs(m.pos) for m in self.motors), np.deg2rad(.5))
 
     def test_initial_absolute_target_timeout_accepts_next_goal(self):
         with patch.object(sys, "stdin", StringIO("0.30 0 0.22\nq\n")), redirect_stdout(self.output):
-            result = self.main(["0.30", "-0.01", "0.23", "--timeout", "0.001"])
+            result = self.main(["0.30", "-0.01", "0.23", "--timeout", "0.001", "--details"])
         self.assertEqual(result, 0)
         self.assertEqual(self.output.getvalue().count("Timed out"), 2)
         self.assertEqual(self.output.getvalue().count("结束阶段：规划"), 2)
@@ -146,6 +159,22 @@ class PositionConsole(unittest.TestCase):
                     self.assertEqual(self.main([]), 1)
                 self.assertIn("stale feedback from joint1", self.output.getvalue())
         self.assertTrue(all(m.disabled for m in self.motors))
+
+    def test_application_error_shows_cause_and_waits_for_operator_before_homing(self):
+        def broken_display(arm):
+            raise RuntimeError("display unavailable")
+
+        def operator():
+            self.assertFalse(any(m.disabled for m in self.motors))
+            self.assertIn("display unavailable", self.output.getvalue())
+            self.assertIn("会话暂停", self.output.getvalue())
+            return "q\n"
+
+        with redirect_stdout(self.output), patch.object(sys, "stdin", StringIO()) as stream:
+            with patch.object(stream, "readline", operator), patch("rebot_policyik_sdk.console.select.select",
+                                                                  return_value=([1], [], [])):
+                self.assertEqual(run_console(self.arm, broken_display), 1)
+        self.assertTrue(self.arm.homed_and_disabled)
 
     def exercise_blocked_home(self, operator_command):
         plan = self.arm._geometry.plan

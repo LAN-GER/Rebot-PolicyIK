@@ -1,337 +1,76 @@
 # Rebot-PolicyIK
 
-用 MuJoCo 和 PPO 训练 reBot B601-RS，并通过 Python SDK 控制六轴真机。运动时，RRT-Connect 在关节空间规划整臂路径，PolicyIK 在目标附近闭环精调。训练任务跟踪基座系绝对 XYZ；真机 SDK 另提供带 RPY 的位姿接口，控制点为 Seeed 模型的 `gripper_end`。
+简体中文 · [English](README.en.md)
 
-## 快速开始
+Rebot-PolicyIK 为 reBot B601-RS 和 B601-DM 提供六轴逆运动学控制。输入基座系目标位置或位姿，RRT-Connect 为整条机械臂规划避碰路径，PolicyIK 在目标附近根据关节反馈精调。仓库附带两款机械臂各自的 PPO 权重，可以直接在 MuJoCo 中试用。
 
-已有工程使用 Seeed 官方示例 7 控制 B601-RS 的六个关节？直接看[从 Seeed 示例 7 切换到 PolicyIK](#从-seeed-示例-7-切换到-policyik)。
+**版本**　训练与仿真 0.1.0 · 真机 SDK 0.6.0
 
-在 Linux x86-64 上安装 uv 后，从仓库根目录创建 Python 3.12 仿真环境。预训练权重随仓库提供，可以直接运行交互仿真。
+## 在仿真中输入第一个目标
+
+在 Linux x86-64 图形桌面安装 uv 后，从仓库根目录运行以下命令。
 
 ```bash
-git clone https://github.com/LAN-GER/Rebot-PolicyIK.git
-cd Rebot-PolicyIK
 uv sync --frozen --python 3.12
-uv run --frozen python -m rebot_policyik.sim_xyz
-```
-
-- 在同一窗口观看四台机械臂并行训练，见[边训练边看](#边训练边看)。
-- 在仿真里并排比较官方 IK 和混合控制，见[实时对比](#同窗口对比-seeed-官方纯位置-ik-与-policyik)。
-- 在真机上连续输入 XYZ 或 XYZ + RPY，见[安装 SDK](#用-python-调用-policyik-控制-b601-rs)和[位姿交互示例](#按官方示例输入末端位姿)。
-
-### 真机交互行为（SDK 0.5.0）
-
-`examples/7_arm_policyik_control.py` 输入三个数时保持当前末端姿态，输入六个数时采用指定姿态。只关心位置、允许夹爪自由转向时，运行 `examples/policyik_xyz.py`。同一个 XYZ 在两种姿态要求下可能得到不同的规划结果。
-
-- **目标被拒绝**：例如固定姿态下找不到无碰撞终点，终端输出原因，继续发送上一条保持指令，可以直接输入新目标。
-- **运动途中超时或出错**：控制器取消目标，在可验证的位置保持，终端继续等待输入。已走过的路段不会自动反向执行。
-- **退出**：输入 `q` 后规划回零。六轴编码器全部进入 ±2° 且低速稳定后失能。回零受阻时，只要仍能保持，终端允许重试。
-- **驱动或通信故障**：如果无法验证或维持位置，控制循环报告故障并尝试失能。
-
-## 在仿真窗口里输入位置
-
-在图形桌面的终端里运行下列命令。仿真从当前六轴关节姿态运行 OMPL 2.0.1 的 RRT-Connect，接近目标后由项目自带的 PolicyIK 权重做末端精调。启动时会显示夹爪中心坐标并等待输入。绿色圆点表示目标，红色圆点表示夹爪中心。
-
-```bash
 .venv/bin/python -m rebot_policyik.sim_xyz
 ```
 
-在同一个终端输入基座系绝对 `X Y Z`，单位为米。例如先输入 `0.48 -0.04 0.38` 并回车，看到“已到位”后再输入 `0.46 0.03 0.36`。等待输入期间仿真继续运行并保持位置。输入 `q` 并回车，模拟机械臂回到六轴零位后关闭窗口。
+默认加载 RS。在启动窗口的终端里输入 `0.48 -0.04 0.38` 并回车，这三个数是基座系的绝对 XYZ，单位为米。到位后可以继续输入下一组坐标。输入 `q`，模拟机械臂回到停放位后退出。
 
-每次输入目标后，程序先用 MuJoCo 的 TCP 雅可比求解多组候选关节姿态，按关节行程和限位余量选取终点。RRT-Connect 在六轴关节空间搜索完整路径，再删去可安全直连的中间路点。规划器用当前夹爪开度、机械臂碰撞网格和地面检查路径，沿边采样的关节空间步长不超过 0.5°，每个碰撞几何体增加 0.75 mm 余量。检测范围遵循 MJCF 的碰撞过滤和排除对。场景之外的实物需要先建模。[OMPL 状态与路径检查](https://ompl.kavrakilab.org/stateValidation.html)
+**切换机械臂**时，编辑根目录下的 [config/rebotarm.yaml](config/rebotarm.yaml)，把 `hardware_yaml` 设为 `rebotarm_rs.yaml` 或 `rebotarm_dm.yaml`，然后重启程序。仿真、训练和真机示例共用这个选项。单次运行也可用 `--config rebotarm_dm.yaml` 指定型号。
 
-伺服按已检查的路点运动，末段在距目标约 3 mm 处减速，让 PolicyIK 闭环精调。规划和精调的每条关节指令都会在独立的动力学状态中提前跑一个控制周期，逐个物理子步检查限位和接触。精调偏离局部范围或停滞时，允许再规划一次、更靠近目标后交接。到位并稳定后保持关节位置。规划或复查失败会在终端显示原因，等待下一个坐标。单臂窗口输入 `q` 时，回零也使用 RRT-Connect。真机 SDK 共用 RRT-Connect 规划器，并根据编码器反馈逐步复查实际下发的 MIT 参考。
+## 实时对比两种 IK
 
-`0 0 0.3` 会在工作空间检查处被拒绝，同一高度可试 `0.20 0 0.30`。要看需要中间路点的实例，可在双臂对比窗口依次输入 `-0.169 -0.311 0.072` 和 `-0.258 0.106 0.046`。[绕行实测记录](runs/rrt-connect/detour.json)
+```bash
+./compare-ik.sh --interactive
+```
 
-## 从 Seeed 示例 7 切换到 PolicyIK
+在终端输入一个 XYZ，窗口左侧使用 Pinocchio 纯位置 IK，右侧使用 RRT-Connect + PolicyIK。连续输入目标可以观察两条路径和末端误差。此命令需要 Python 3.12 可导入的 Pinocchio。若已装在另一个兼容环境，可将 `PINOCCHIO_SITE` 指向包含 `pinocchio/` 的 site-packages 目录。
 
-1. **在原工程的 Python 环境里安装一次。** 激活平时运行 Seeed 工程的虚拟环境，执行下面的命令。路径指向本机的 PolicyIK 仓库，换机器时改成实际路径。如果原工程已经使用本项目装好 SDK 0.6.0 的 `.venv-hardware/bin/python`，直接从第 2 步开始。
+## 在真机上使用
 
-   ```bash
-   python -m pip install -e /home/lan/code/rebot-PolicyIK/rebot_policyik_sdk
-   ```
-
-2. **在原工程的示例 7 控制脚本里改导入名。** 用编辑器的当前文件替换（`Ctrl+H`），把导入行中的 `reBotArm_control_py` 换成 `rebot_policyik_sdk`。`RebotArm` 和 `RebotArmEndPose` 两处都要换；原来用到 `joint_to_pose` 时也换同一前缀。如果导入分散在多个文件，只改这条六轴 IK 调用链上的对应导入行。
-
-   ```diff
-   -from reBotArm_control_py.actuator import RebotArm
-   -from reBotArm_control_py.controllers import RebotArmEndPose
-   +from rebot_policyik_sdk.actuator import RebotArm
-   +from rebot_policyik_sdk.controllers import RebotArmEndPose
-   ```
-
-**然后照常运行原工程的启动命令。** 原来的 `ctrl.start()`、`ctrl.move_to_ik(...)` 和 `ctrl.end()` 可以原样使用，运动由 RRT-Connect 规划路径，PolicyIK 负责末端精调。[本项目对应的示例 7](examples/7_arm_ik_control.py)
-
-`RebotArmEndPose.move_to_ik(x, y, z, roll=0, pitch=0, yaw=0)` 使用基座系位姿。交互示例只输入 XYZ 时会读取当前 RPY 并显式传入。成功返回 `True`，超时或可恢复的拒绝返回 `False`，原因见 `ctrl.last_error`。驱动和回零故障继续以异常报告。正常退出执行规划回零并确认到位后失能。自行集成时需处理 `HomeHoldingError`：回零受阻时保持有力，排除障碍后可再次调用 `ctrl.end()`。项目自带的交互示例已接入重试提示。原有 `PolicyIK.move_to_ik(x,y,z)` 保留自由姿态的纯位置语义。
-
-兼容范围为 B601-RS 六轴 MIT 模式的示例 7。夹爪电机由其他应用控制，`arm.has_gripper` 为 `False`。示例 8 的轨迹接口和其他驱动模式不在此兼容层内。状态从同一个控制循环读取，位置、速度、力矩分别使用 rad、rad/s、N·m；缺失的力矩以 NaN 表示。[官方示例 7](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/example/7_arm_ik_control.py)
-
-## 用 Python 调用 PolicyIK 控制 B601-RS
-
-`PolicyIK` 提供与 Seeed 示例相似的启停和目标接口，包内附本项目的六轴 PPO 权重。目标是基座坐标系下夹爪中心的绝对 XYZ，单位为米。SDK 从实测六轴姿态规划至目标附近，再以约 30 Hz 运行 PolicyIK 做末端精调。底层按项目内的 RS 配置发送 MIT 位置、速度、增益和重力前馈。夹爪由原应用单独控制。[Seeed 官方 IK 示例](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/example/7_arm_ik_control.py)
-
-移动和正常回零均在关节空间规划。执行每段时检查实测构型、上一参考、新参考和按测得速度外推一个控制周期的路径。模型包含底座、连杆、夹爪和基座坐标系地面，按仿真 MJCF 的碰撞过滤与装配排除对工作。SDK 用空载手指全开合行程的凸包处理独立控制的夹爪。外部障碍、工件和加装工具需现场留净空。路径沿边按至多 0.5° 的关节空间距离采样，每个碰撞几何体增加 0.75 mm 余量；真机定位误差由编码器估计。
-
-真机 SDK 0.5.0 自带六轴配置、运动学和动力学 URDF、碰撞模型及 PPO 权重。MotorBridge 提供 SocketCAN 电机驱动，Pinocchio 计算正运动学和重力补偿。可在本仓库根目录用独立的 Python 3.10 环境安装。已有 `.venv-hardware` 时直接运行最后一行。
+从仓库根目录安装 SDK。RS 默认使用 SocketCAN 的 `can0`，DM 默认使用串口 `/dev/ttyACM0`。连接前核对型号与通道，并为运动和回零留出净空。DM 当前已通过仿真和模拟驱动验证，实机验证仍待完成。[RS 配置](config/rebotarm_rs.yaml) · [DM 配置](config/rebotarm_dm.yaml)
 
 ```bash
 python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
 ```
 
-**真机参数**在 [rebotarm_rs.yaml](rebot_policyik_sdk/config/rebotarm_rs.yaml)。`channel` 为 SocketCAN 接口，`rate` 为 MIT 发送频率（默认 500 Hz），`joints` 按 J1–J6 列出电机型号、CAN ID 和每轴的 `kp`、`kd`。反馈和 PPO 更新为 30 Hz。可编辑安装后，修改 YAML 并重新启动程序即可生效。两种真机示例和影子验证都支持 `--config 文件路径`，Python 接口使用 `PolicyIK(config_path=...)`。配置里的 URDF 相对 YAML 所在目录解析。
-
-```python
-from rebot_policyik_sdk import MotionRejected, PolicyIK
-
-# 在六轴由本程序独占且机械臂有支撑时运行。
-with PolicyIK() as arm:
-    x, y, z = arm.get_position()
-    for dz in (0.005, 0.0):
-        try:
-            reached = arm.move_to_ik(x, y, z + dz, timeout=15)
-        except MotionRejected as exc:
-            print(f"目标未完成，保持位置。{exc}")
-            continue
-        print("已到位" if reached else "超时，保持位置", arm.get_position())
-# 离开 with 会请求回零并失能。
-```
-
-- `start()` 打开 RS 配置指定的 CAN 通道，读取六轴实测角并初始化保持参考。J2、J3 默认分别容许零位反馈低至 −0.2° 和 −2°。用 `PolicyIK(j2_zero_tolerance_deg=0.10, j3_zero_tolerance_deg=2.0)` 可为本次会话分别选择 −0.10° 和 −2° 的反馈下限。J3 在 0° 到 +2° 之间的读数按实际角度处理。两轴的负反馈在所选容差内时，首次 MIT 位置参考取 0°。后续位置指令同样受训练模型与 Seeed URDF 的共同限位约束，末端位置和重力前馈使用原始反馈角度。进入 `with` 会调用此方法。连接期间应由本程序独占六轴控制权。
-- 启动时六轴并行读取编码器，依次使能。每轴确认使能后，程序重新采集六轴位置、核对与保持参考的偏差、更新重力前馈，再向已使能的轴发送保持指令。每次下发使用的姿态须在 66.7 ms 内。六轴均取得接管后的实时反馈，`start()` 才返回。日志中的 `physical_setpoints_sent` 统计影子预检阶段，实机启动可在设置 XYZ 目标之前发送保持指令。
-- `move_to_ik(x, y, z, *, tolerance=0.001, timeout=15.0)` 阻塞等待，超时包含求解、规划与实际运动。每段按速度上限运行，长距离换点可显式指定更长的 `timeout`。规划在调用方线程运行，电机线程继续发送保持参考。目标被拒绝时继续发送原保持指令。运动中出错时取消当前目标，转为经检查的位置保持并抛出 `MotionRejected`。两个交互示例会显示原因并等待下一次输入。编码器估算的末端位置进入容差后保持参考，持续判稳 0.20 秒后返回 `True`。超时后保持位置并返回 `False`。到位误差由编码器和官方正运动学估计。调用者负责选择可达目标并保证运动空间净空。当前策略跟踪 XYZ，末端方向自由。
-- `get_position()` 返回最新有效反馈对应的 `(x, y, z)`。反馈超时、关节越界、驱动或发送故障会中止控制并报告异常。
-- `end()` 或正常离开 `with` 时，以六轴实测角为起点，沿 RRT-Connect 检查过的关节路径回到零位。回零采用 Seeed 的五次最小跃度曲线，每段时长按最大关节角差的两倍除以速度上限计算。如果保持指令与规划起点有微小差别，会先平滑衔接两个参考，然后进入回程。回零每轴速度上限由 `max_home_speed` 指定，默认 0.05 rad/s，同时受 `max_joint_speed` 限制。最后保持零位参考，给反馈单独留出 3 秒。当 J1–J6 的实测角度各自在 −2° 至 +2° 之间（含边界），且各轴实测速度的绝对值均不超过 0.05 rad/s，连续满足 0.2 秒后，程序确认回零并失能。回程需要净空，零位需要有支撑。[Seeed 官方 safe_home 实现](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/rebotarm_endpose_controller.py#L175-L227)
-- `end(home=False)` 可直接失能。退出 `with`（包括未捕获的应用异常）或在示例按下 Ctrl+C 时，只要六轴仍可控就先回零。回程无路、被拒或超时且可验证保持时，SDK 抛出 `HomeHoldingError`，继续发送经检查的保持指令和重力补偿，拒绝新运动。排除障碍后调用 `arm.end()` 重试，支撑好后可显式调用 `arm.end(home=False)` 手动失能。硬件急停、驱动故障、反馈或发送中断、无可验证保持姿态时无法保证回零；软件停止运动并尽力关闭驱动。
-- `PolicyIK(actor_path=..., max_joint_speed=...)` 可替换同格式模型或设置关节参考速度上限。默认使用包内 TorchScript 模型及每轴 0.05 rad/s。
-
-从项目根目录启动[连续位置控制示例](examples/policyik_xyz.py)。它会显示当前夹爪中心的 XYZ，并保持姿态等待输入。
-
-```bash
-.venv-hardware/bin/python examples/policyik_xyz.py
-```
-
-启动后终端显示 `RRT-Connect + PolicyIK`。每行输入三个用空格分隔的基座系绝对坐标，单位为米。到位后机械臂保持位置，可继续输入下一组坐标。超时会报告原因并保持当前位置，继续等待输入。每个目标结束时会显示执行阶段、六轴已发送位置参考与编码器角度相对本次起点的最大变化，以及编码器估算的 TCP 最大位移。等待路点稳定时还会显示关节误差和速度。程序按 30 Hz 反馈采样统计，SDK 调用者可通过 `move_to_ik(..., diagnostics=report)` 将同一组数据写入字典。可在启动命令末尾加三个坐标作为首个目标，也可加 `--up-5mm` 先从当前位置上移 5 mm。两种方式到位后都进入同一个输入提示。
-
-确认回零路径畅通、零位有支撑后，输入 `q` 并回车，六轴将回到关节零位再失能。输入结束（Ctrl+D）也会正常回零退出，空行继续等待。Ctrl+C 也会请求回零。
-
-### 按官方示例输入末端位姿
-
-从项目根目录启动位姿示例。默认零位反馈容差为 J2 0.2°、J3 2°，两轴指令下限均为 0°。输入 `q` 后，六轴沿规划路径回到 0° 参考位置，各轴实测角度在 ±2° 内且低速稳定后自动失能。
-
-```bash
-.venv-hardware/bin/python examples/7_arm_policyik_control.py
-```
-
-运行中单帧跟踪误差超过 0.04 rad 不触发失能。控制器根据编码器反馈限制新参考沿误差增大方向的推进量，落后时减速或等待追上。逐轴使能时仍核对接管姿态。
-
-真机 SDK 将最后路点规划到距目标约四分之一位置容差处（上限 0.3 mm），在默认 1 mm 容差下约为 0.25 mm。执行完最后一段规划轨迹后，六轴编码器与最后路点的偏差各自不超过 **2°**，并满足低速稳定条件时，交给 PolicyIK。精调逐步检查末端的局部运动范围和整臂碰撞。
-
-最后路点交接使用六轴编码器位置差分，各轴速度上限为 4°/s。最后路点参考已发完或进入精调后，实测末端到达目标容差（位姿指令默认 1 mm、1°）且各轴参考与反馈偏差在 2° 以内，控制器就保持当前指令。连续 0.20 秒反馈新鲜、位姿在容差内且各轴编码器位置跨度不超过 0.10°，即确认到位。驱动帧速度保留在诊断输出中。退出回零继续使用独立的关节零位和静止判定。
-
-位姿目标超时后，终端会显示该指令结束时的执行阶段、本次目标累计 PPO 精调推理次数、路点进度、编码器估算的末端 XYZ、位置与姿态误差、关节跟踪差和速度。数据在目标动作结束时采集。
-
-从 SDK 0.4.11 起，沿规划路径运动和回零时，每次发送 MIT 指令都在当前关节路径段上重新计算五次曲线的位置参考，并用最近有效的六轴反馈复查该步的限位和碰撞。按 RS 配置的 500 Hz 发送频率和 20°/s 路径速度上限，每次发送的关节路径增量最多约 0.04°。发送延迟时路径进度相应放慢。反馈、路点交接、到位判稳和 PPO 精调仍按 30 Hz 运行。
-
-SDK 0.4.12 在运动中按每帧编码器反馈调整路径推进速度。关节跟不上时，将剩余可用的参考提前量分摊到后续发送周期，减少在同一反馈周期内先走后停。末端精调根据当前位姿残差和雅可比估算每次修正造成的平移与旋转，限制参考累积速度。终端在目标失败时还会显示路径跟踪降速的周期数和发送间隔最大值。
-
-位姿示例沿规划路径移动时，每轴参考速度上限为 **20°/s**。末端精调和退出回零时，每轴上限为 **15°/s**。进入位姿容差后，精调自动减速以稳定到位。传入 `--max-joint-speed-deg-s 5` 会将三个阶段都限制在 5°/s。直接调用 SDK 时可用 `PolicyIK(max_joint_speed=math.radians(20), max_fine_speed=math.radians(15), max_home_speed=math.radians(15))` 配置同样的速度。
-
-输入 `x y z roll pitch yaw`，位置是基座坐标系中的米，姿态是弧度，采用 Seeed 的 RPY 约定。输入 `x y z` 时，目标姿态取输入时的实测 RPY。控制点为官方 RS 模型的 `gripper_end`。输入 `state` 查看六个关节角，`end_state` 查看当前 XYZ 和 RPY。可复制当前的六个数作为第一次输入；到位后保持，等待下一目标。
-
-SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)`。规划器按完整位姿求候选关节角并用 RRT-Connect 检查路径。末段的 PPO 提供位置修正，雅可比反馈补偿旋转误差。默认要求位置误差不超过 1 mm、旋转误差不超过 1°。到位确认使用上文的编码器位置窗口。示例给每个目标 60 秒，可用 `--timeout` 设置。输入 `q`、`quit`、`exit`，或在交互时按 Ctrl+D 或 Ctrl+C，都会执行安全回零。仅在成功回零并失能后打印完成。回零受阻且六轴可保持时，终端持续保持有力，输入 `q` 重试回零；支撑好后可输入 `disable` 手动失能。
-
-离线接口测试使用内存电机，可在 CAN 断开时执行。
-
-```bash
-.venv-hardware/bin/python -m unittest discover -s tests -v
-```
-
-安装了 `mujoco==3.8.1` 的测试环境还会通过同一公开接口执行两个连续 XYZ 目标的物理仿真。
-
-## 开始训练
-
-在本目录执行。环境使用 Python 3.12、MuJoCo 3.8.1、Stable-Baselines3 2.9.2 和 CPU 版 PyTorch 2.9.1。依赖已锁定为 Linux x86-64 版本。
-
-```bash
-uv sync --frozen --python 3.12
-uv run --frozen python -m rebot_policyik.train --steps 1000000 --out runs/rs
-```
-
-默认起点为 J1 至 J6 的 `[0, 80, 75, 0, 0, 0]` 度，初始 TCP 约为 `[0.5011, 0, 0.4048]` 米。每次重置时，在该名义姿态附近分别对六轴采样（半宽为 32、18、20、12、20、10 度），用正运动学得到目标 XYZ，并筛除接触构型和 TCP 低于 5 cm 的样本。策略只接收目标位置和状态反馈。更改起点会改变机械臂的初始构型，随机目标的采样区域仍以名义姿态为中心。
-
-若只训练一对起点和目标，可直接给出两者。以下目标距起点约 96.5 mm。
-
-```bash
-uv run --frozen python -m rebot_policyik.train \
-  --start-deg 0 80 75 0 0 0 --goal 0.472 -0.055 0.331 \
-  --steps 65536 --out runs/my-point
-```
-
-`--goal X Y Z` 使用米，手动指定时请给出机械臂可达的坐标。`--tolerance` 使用米，默认 0.01，可按任务要求调整。每次训练使用新的输出目录。PPO 按完整 rollout 更新，所以实际步数会向上取整到 `256 × --envs` 的倍数（默认四个环境）。最终权重保存在 `policy.zip`，训练期间约每 5 万步保存一次权重到 `checkpoints/`，各回合指标写入 `monitor/*.monitor.csv`。
-
-本机已训练好多目标示例权重，可在相同任务上继续训练。`--steps` 表示本次追加的步数，`--resume` 也可指向中途保存的检查点。
-
-```bash
-uv run --frozen python -m rebot_policyik.train \
-  --resume runs/multigoal-demo/policy.zip --steps 300000 --out runs/rs-continued
-```
-
-## 多核并行采样
-
-`--parallel --envs 4` 启动四个独立的 MuJoCo 采样进程。各环境使用不同的随机种子，主进程把四个环境的经验合成一批，更新同一个 PPO 策略。`--steps` 是所有环境的合计采样步数。省略 `--parallel` 时，各环境在主进程中依次执行。
-
-```bash
-uv run --frozen python -m rebot_policyik.train \
-  --resume runs/multigoal-demo/policy.zip --parallel --envs 4 \
-  --tensorboard --steps 100000 --out runs/rs-parallel
-```
-
-要边训练边看机械臂，把上面的 `--tensorboard` 换成 `--render`。四个采样进程会把各自当前的关节位置、目标和误差传给主进程，在一个窗口内同步绘制。实时播放会限制采样速度。
-
-## 边训练边看
-
-在图形桌面的终端执行下面的命令。MuJoCo 将四台机械臂排成 2×2，从左上至右下依次为 Arm 1 至 Arm 4。每格的绿色圆点是该环境的目标，左上角显示当前夹爪中心到目标的距离（mm），窗口标题显示 PPO 累计采样步数。左键拖动可同步旋转视角，滚轮可缩放，空格可暂停或继续。关闭窗口或按 Esc 会结束本次训练，并把最近完成更新的策略保存为输出目录中的 `policy.zip`。
-
-```bash
-uv run --frozen python -m rebot_policyik.train \
-  --resume runs/multigoal-demo/policy.zip --parallel --envs 4 \
-  --steps 16384 --render --out runs/rs-visual
-```
-
-要观察从零开始的学习过程，可以去掉 `--resume` 和后面的权重路径。只查看曲线时，把 `--render` 换成 `--tensorboard`，训练就能以无窗口模式运行。
-
-两种模式都会将指标写入本次输出目录的 `tensorboard/`。在项目根目录的另一终端启动一次 TensorBoard，即可在浏览器里切换不同训练记录。
-
-```bash
-uv run --frozen tensorboard --logdir runs --host 127.0.0.1 --port 6006 --reload_interval 2
-```
-
-打开 [本机 TensorBoard](http://127.0.0.1:6006/)，在 Scalars 中查看 `rollout/ep_rew_mean`（平均回报）、`rollout/success_rate`（最近最多 100 个已结束回合的成功比例）和 `reach/final_mean_error_mm`（本次 rollout 内已结束回合的末段平均误差，单位 mm）。采样曲线包含所有训练环境，每收集完一批样本更新一次，默认每批 1,024 步。
-
-## 评估
-
-评估会加载权重和训练时的任务设置，使用确定性动作。对多目标策略，以下命令在另一组随机种子上统计成功率。
-
-```bash
-uv run --frozen python -m rebot_policyik.evaluate runs/multigoal-demo/policy.zip --episodes 100 --seed 10000
-```
-
-复现固定目标示例（已生成的示例权重位于 `runs/fixed-demo/policy.zip`）。
-
-```bash
-uv run --frozen python -m rebot_policyik.evaluate runs/fixed-demo/policy.zip --episodes 1
-```
-
-可以用 `--start-deg`、`--goal` 覆盖评估任务。用 `--random-goals` 强制随机采样，例如用它检查固定目标策略的泛化。在有图形桌面的机器上，加 `--render` 可以观看机械臂向绿色目标点运动。多目标训练所得策略也可以单独测试一个点。
-
-```bash
-uv run --frozen python -m rebot_policyik.evaluate runs/rs/policy.zip \
-  --start-deg 0 80 75 0 0 0 --goal 0.472 -0.055 0.331 --episodes 1 --render
-```
-
-每回合最多 4 秒。成功要求完整运行到时限，且最后 1 秒（30 个控制步）的平均 TCP 欧氏距离不超过设定容差。在控制步末检测到模型接触时，该回合提前结束并计为失败。输出中的 `end_error_mm` 是最后一步误差，`tail_mean_mm` 是最后窗口的平均误差（提前结束时取已有样本），`success` 是按上述规则计算的结果。评估时的 `--tolerance` 只改变判定阈值。
-
-### 精稳模式
-
-给旧策略续训时加 `--precision`，训练容差切换为 1 mm。机械臂在距离目标 75 mm 以内逐渐缩小关节参考增量，并用实测关节速度做阻尼。奖励鼓励持续贴近目标，并对从 10 mm 内重新退出的动作扣分。运行时仍由 PPO 给出六轴动作。模式和容差一起保存在新权重中，后续恢复训练和评估会自动读取。
-
-```bash
-.venv/bin/python -m rebot_policyik.train \
-  --resume runs/rs-grid-20261203-100526/policy.zip --precision \
-  --envs 4 --steps 32768 --seed 8421 --out runs/my-precision
-.venv/bin/python -m rebot_policyik.evaluate runs/my-precision/policy.zip \
-  --episodes 100 --seed 20000
-```
-
-精稳模式把整整最后 1 秒的最大误差用于成功判定。`held_all_tail_steps` 是最后 30 个采样点全部在容差内且无碰撞的回合数。`reexited_10mm` 统计首次进入 10 mm 后又退出的回合，分母为曾进入的回合数。`median_settle_s` 统计最终守住 10 mm 的回合，从起点到最后一次进入该范围并保持到结束的时间中位数。要在两种模式下按同一标准比较，评估都加 `--tolerance 0.001`，看 `held_all_tail_steps`。
-
-### 0.1 mm 伺服反馈策略
-
-`--servo-feedback` 在 PPO 的动作输出层加入局部运动和伺服响应的拟合模型。标定在离线仿真中完成，分别采样关节小位移对应的 TCP 变化，以及一个控制周期后的关节速度。拟合参数随权重一起保存。130 mm 以外沿用 PPO 接近动作，130 到 60 mm 之间平滑过渡。在 60 mm 以内，PPO 调节各轴接近速度，反馈层根据当前 TCP 误差及相邻两次关节速度输出六轴参考增量。推理输入为 44 个观测量，运行时无需加载 Pinocchio 或求解雅可比。
-
-从已训练的 1 mm 策略复现本机的微调，或直接播放保存的结果：
-
-```bash
-.venv/bin/python -m rebot_policyik.train \
-  --resume runs/rs-precision-32k/policy.zip --servo-feedback \
-  --steps 16384 --envs 4 --seed 17431 --out runs/my-servo-feedback
-.venv/bin/python -m rebot_policyik.evaluate runs/rs-servo-16k/policy.zip \
-  --seed 91000 --episodes 5 --render
-```
-
-从保存的伺服反馈权重继续训练时只需 `--resume`，已有标定会自动加载。加 `--parallel --envs 4 --render` 可在同一窗口观看四个环境训练。默认验收要求在最后 30 个采样点都守住 0.1 mm。历史自写 DLS 对照脚本位于 [benchmark.py](runs/rs-servo-16k/benchmark.py)，文件开头给出了在本机复跑 Pinocchio 对照的命令。
-
-累计 248,656 步的权重在独立种子 91000–91199 上通过验收。两种方法均在 200 个目标上全程守住最后 1 秒的 0.1 mm 容差，无碰撞。进入 0.1 mm 并保持到结束的中位时间为 PolicyIK 0.77 秒、项目自写的固定参数 DLS 1.48 秒，首次进入后再退出的回合数分别为 0 和 15。这组结果来自固定起点、静止目标、无传感器噪声的仿真。[独立验收记录](runs/rs-servo-16k/holdout-paired.json) · [原目标复测](runs/rs-servo-16k/previous-paired.json)
-
-### 同窗口对比 Seeed 官方纯位置 IK 与 PolicyIK
-
-在桌面终端运行下列命令。左侧使用仓库内固定的 RS 对比 URDF 和本项目复现的 Seeed 纯位置求解算法，右侧默认使用 RRT-Connect 和 PolicyIK 精调。输入一行基座系绝对 XYZ（米），两侧从各自当前姿态走向同一个目标。首个目标从相同的六轴姿态开始，连续换点保留关节角、速度和伺服参考。输入 `q` 关闭对比窗口，遇到接触可在窗口按 R 重置两侧。[Seeed 官方纯位置示例](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/example/sim/ik_sim.py#L40-L47)
-
-```bash
-./compare-ik.sh --interactive
-```
-
-Seeed 每个目标从当前实测仿真关节角求解一次，再用求出的关节角驱动伺服。两侧使用同一 MuJoCo 模型、关节增量上限、PD 增益、力矩上限和重力前馈，每个物理子步检查接触。两边关节范围取 RS URDF 和 MuJoCo 限位的交集，PolicyIK 的观测沿用训练时的归一化。终端的 `ik_failed` 表示对比求解器未收敛，`timeout` 表示仿真运动超时，`contact` 会列出发生接触的部件。报告把求解残差与 MuJoCo 中实际夹爪误差分开记录。
-
-以下命令复现连续目标测试，混合控制每个目标最多 30 秒，两侧要求误差连续 7 个控制采样点在 1 mm 以内。加 `--controller policy` 可复测原纯策略及其 15 秒连续目标时限。报告包含规划段数、直连检查结果、首次交接误差及实际采用的 PolicyIK 精调步数。去掉 `--headless` 可实时观看。
-
-```bash
-./compare-ik.sh --headless --goal 0.46 0.03 0.36 --goal -0.1679559 -0.012525 0.3996063
-```
-
-默认的独立随机目标对照沿用原纯策略和固定起点，每回合 4 秒，最后 1 秒的所有样本都在 0.1 mm 以内且无接触才算成功。默认运行 `./compare-ik.sh` 连续显示随机目标；加 `--headless --seed 91000 --episodes 200` 可复测固定的 200 个目标，`--output 新文件.json` 保存逐点报告。[混合控制连续目标记录](runs/rrt-connect/continuous.json) · [原纯策略连续目标记录](runs/rs-servo-16k/seeed-aligned-sequence.json) · [200 个独立目标记录](runs/rs-servo-16k/seeed-aligned-holdout.json)
-
-对比模型和算法对应 Seeed 提交 `131dcf2`，从本项目本地加载。它使用项目的 Python 环境和本机 lerobot 环境中的 Pinocchio。换机器可用 `PINOCCHIO_SITE` 指定包含 `pinocchio/` 的 site-packages。
-
-### 首次真机影子验证
-
-在本机以 30 Hz 读取 J1–J6 的 mechPos 寄存器（0x7019）并计算 TCP 位置，随后在内存电机上调用已安装 SDK 的 `start()` 与 `move_to_ik()`。程序仅请求位置反馈，可在电机未使能时运行。
-
-```bash
-.venv/bin/python -m rebot_policyik.hardware_shadow --output runs/my-first-shadow.json
-```
-
-报告的 `live_shadow` 保存 120 组原始实测位置和正运动学坐标。程序逐帧使用实机 SDK 的反馈检查，`tolerated_zero_readings` 记录零位容差覆盖的帧数和最低读数。若有反馈超限，`outside_joint_details` 给出关节号、超限帧数和角度范围，程序跳过运动回放并以状态码 2 退出。仿真将末帧容差内的微小负读数建模为固定编码器偏差，模型从合法角度启动，并将同一偏差用于模拟反馈与 MIT 位置目标的坐标换算。
-
-本机两轴零位标记对齐后的只读采样中，J2 最低为 −0.07813°，J3 最低为 −0.11230°。在相同零位条件下，下面的命令先采样并回放，再试走。报告的 `j2_zero_tolerance_deg` 和 `j3_zero_tolerance_deg` 显示实际采用的反馈容差。
+先运行只读预检。它采集六轴编码器，在模拟电机上预演上移 5 mm。检查通过后，下列命令会启动真机示例。
 
 ```bash
 .venv/bin/python -m rebot_policyik.hardware_shadow \
-  --output "runs/up5-hybrid-$(date +%Y%m%d-%H%M%S).json" && \
-.venv-hardware/bin/python examples/policyik_xyz.py --up-5mm
+  --output "runs/shadow-$(date +%Y%m%d-%H%M%S).json" && \
+.venv-hardware/bin/python examples/7_arm_ik_control.py
 ```
 
-起点合格后，从最后一组实测角度在 MuJoCo 中回放基座 +Z 5 mm。内存电机接收项目真机配置的 MIT 增益和按反馈角度计算的重力前馈，关节参考变化上限为每轴 0.05 rad/s。`simulated_from_last_measurement` 保存每个伺服周期的结果。采样超时、仿真中接触、下沉超过 1 mm、上移超过 6 mm、侧偏超过 2 mm 或末秒误差超过 1 mm 均会使预检失败。真机接管和实际运动仍需现场验证。读取及 SDK 回放默认使用项目的 `.venv-hardware/bin/python`，可通过 `--reader-python` 指定解释器，通过 `--config` 指定真机 YAML。
+- **输入目标**　`x y z` 保持当前末端姿态，`x y z roll pitch yaw` 指定完整位姿。位置用米，角度用弧度。只控制位置、允许末端自由转向时，使用 [纯位置示例](examples/policyik_xyz.py)。
+- **查看状态**　`state` 显示六个关节角，`end_state` 显示末端位姿。可恢复的目标错误会显示原因，机械臂保持位置，等待下一次输入。
+- **退出**　`q` 规划回零，确认稳定后失能。若回零受阻且仍能保持，清空路径后输入 `q` 重试。支撑好机械臂后可输入 `disable` 手动失能。
 
-已保存的编码器数据可用 `hardware_shadow --from-capture` 离线复测。例如，使用上面生成的采样文件：
+### 已使用 Seeed 示例 7 的工程
+
+激活原工程的 Python 环境，在本仓库根目录执行 `python -m pip install -e ./rebot_policyik_sdk`。将六轴 IK 脚本中这两处导入的前缀从 `reBotArm_control_py` 换为 `rebot_policyik_sdk`。
+
+```python
+from rebot_policyik_sdk.actuator import RebotArm
+from rebot_policyik_sdk.controllers import RebotArmEndPose
+```
+
+使用 `RebotArm()` 会读取本项目的选型配置。若原来显式传入硬件 YAML，请改为本项目对应的配置。继续使用原有的 `ctrl.start()`、`ctrl.move_to_ik(...)` 和 `ctrl.end()`。兼容范围为示例 7 的六轴 MIT 位姿控制，夹爪由应用单独管理。[完整示例](examples/7_arm_ik_control.py)
+
+## 训练与评估
+
+以下命令用 RS 权重续训，在一个窗口查看四个并行环境，再评估本次生成的策略。训练输出目录须为新目录。
 
 ```bash
-.venv/bin/python -m rebot_policyik.hardware_shadow --from-capture runs/my-first-shadow.json --output runs/rs-hybrid-replay.json
+.venv/bin/python -m rebot_policyik.train --config rebotarm_rs.yaml \
+  --resume models/rs/b601_rs_ppo.zip --parallel --envs 4 --render \
+  --steps 16384 --out runs/rs-next
+.venv/bin/python -m rebot_policyik.evaluate runs/rs-next/policy.zip \
+  --config rebotarm_rs.yaml --episodes 32 --tolerance 0.001
 ```
 
-### 历史单策略 Seeed 回调的离线验证
+训练 DM 时，将配置换为 `rebotarm_dm.yaml`、权重换为 `models/dm/b601_dm_ppo.zip`，并为训练和评估指定对应输出路径。从零训练可省略 `--resume`。
 
-在项目目录运行以下命令。程序从 PPO 权重导出确定性策略，用本机硬件 Python 加载项目内的 RS 配置，回放上次采集的编码器记录，再从仿真训练起点做基座 +Z 5 mm 的闭环试验。SDK 的六个电机句柄均由内存记录器提供，整个命令可在 CAN 断开的情况下运行。
-
-```bash
-.venv/bin/python -m rebot_policyik.verify_seeed --capture runs/my-first-shadow.json
-```
-
-复查某份已有报告时，加 `--capture 报告路径 --from-capture` 即可按该记录的实测起点检查。此命令只读取文件。
-
-回调位于 [seeed_controller.py](rebot_policyik/seeed_controller.py)。官方示例 7 的 `move_to_ik()` 用 Pinocchio 根据 XYZ 和姿态计算关节目标。本项目的 PPO 策略根据 XYZ 和六轴反馈以 30 Hz 更新关节参考，使用项目内的 `gripper_end` 模型、按实测角度计算的重力前馈和内存电机组。SDK 按 RS 配置的 500 Hz 发送位置参考、零期望速度、配置的刚度与阻尼以及重力力矩。[官方示例 7](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/example/7_arm_ik_control.py) · [官方控制循环](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/rebotarm_endpose_controller.py)
-
-需要保留硬件 Python 可加载的策略时，可加 `--save-actor runs/rs-servo-16k/actor.pt`，输出路径须为新文件。诊断回调是 `SeeedPolicyIK(actor_path, latest, holding_reference, hold)`。由已经负责机械臂保持的控制器在自己的 SDK 循环内调用它，提供带单调时钟时间戳的六轴实测角度和速度、当前保持参考，以及接管保持的回调。当前实现只控制六轴，首次试验固定为 4 秒。参考变化限制为每轴 0.05 rad/s，试验结束、反馈超时、关节越界或轨迹越出本次试验范围时，控制权交回保持回调。本节的验证命令使用内存电机。上面的公开 `PolicyIK` 接口管理实际六轴电机的生命周期。
-
-### 本机示例结果
-
-- 多目标策略训练了 98,304 步。从默认起点测试种子 10000–10099 生成的 100 个新目标，在 10 mm 容差下成功 100 次。各回合最后 1 秒平均误差的均值为 0.78 mm。[逐回合记录](runs/multigoal-demo/eval-100.txt)
-- 固定目标策略训练了 65,536 步。对上面的单个固定目标，确定性评估从 96.5 mm 初始误差降至最后 1 秒平均 0.15 mm。相同起点和目标下，始终输出零增量的对照为 67.63 mm。
-
-## PolicyIK 的 RS 适配
-
-环境采用 PolicyIK 的累积关节参考、参考与实测关节差值、末端局部坐标系的双尺度位置误差以及随误差缩小的动作增益。奖励同时考虑距离、刷新最佳误差的进展和在容差内的停留。关节位置伺服器在重力下跟踪参考，力矩和关节参考受 RS 模型限幅。训练从随机权重开始，每个回合只跟踪一个位置目标。[PolicyIK 论文](https://arxiv.org/abs/2611.05372) · [作者的 OpenArm / Isaac Lab 实现](https://github.com/Tinaliu0123/PolicyIK)
-
-模型文件和 STL 已随项目放在 `models/`，可独立加载。现场试用中，从近零位指令 `0.3 0.3 0.3` 后，编码器正运动学报告 `0.299603 0.300020 0.299917` m，对应位置误差约 0.41 mm。此数值来自编码器估算。SDK 0.4.10 的失败后保持行为另以 MuJoCo 模拟电机验证，依次输入可达目标、被拒目标、可达目标，直至操作者输入 `q` 才回零失能。[模型说明](models/THIRD_PARTY_MODELS.md)
+[开发记录与实验结果](docs/development-notes.md) · [模型来源](models/THIRD_PARTY_MODELS.md)

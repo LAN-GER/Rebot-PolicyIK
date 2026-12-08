@@ -1,7 +1,6 @@
-"""Blocking position and pose control for the B601-RS."""
+"""Blocking position and pose control for the B601 family."""
 
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
@@ -13,7 +12,7 @@ import pinocchio as pin
 from .motion import (HardwareGeometry, HOME_REST_SPEED, HOME_SETTLE_TIMEOUT, HOME_TOLERANCE,
                      MotionRejected, PlannedMotion, WAYPOINT_TOLERANCE)
 from .motion_planner import rotation_error
-from .rs_bus import RSBus
+from .rs_bus import DMBus, RSBus
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
 
 
@@ -21,7 +20,11 @@ class ControlFault(RuntimeError):
     """Feedback, drive or transport failure that prevents continued servo control."""
 
 
-class HomeHoldingError(RuntimeError):
+class PositionHoldingError(RuntimeError):
+    """The application stopped while the servo continues holding for the operator."""
+
+
+class HomeHoldingError(PositionHoldingError):
     """Homing was not confirmed. The controller is still actively holding."""
 
 
@@ -92,10 +95,10 @@ class _MoveTrace:
 
 
 class PolicyIK:
-    """One controller owns the six RS arm motors from start() through end().
+    """One controller owns the six arm motors from start() through end().
 
     XYZ and tolerance are in base-frame metres. Normal exit homes the six joints
-    to their encoder zeros before disabling the drives.
+    to their configured parking reference before disabling the drives.
     Supply a supported arm at startup/shutdown and exclusive access to its CAN bus.
     """
 
@@ -112,12 +115,14 @@ class PolicyIK:
         self._speed = max_joint_speed
         self._fine_speed = min(max_joint_speed, max_fine_speed)
         self._home_speed = min(max_joint_speed, max_home_speed)
-        weights = Path(__file__).with_name("b601_rs.pt") if actor_path is None else actor_path
         config = load_config(config_path)
+        self.hardware_config = config
+        self.frame = config.frame
+        weights = config.actor if actor_path is None else actor_path
         self._policy = JointPolicy(weights, config=config, j2_zero_tolerance_deg=j2_zero_tolerance_deg,
                                    j3_zero_tolerance_deg=j3_zero_tolerance_deg)
         self._geometry = HardwareGeometry(self._policy)
-        self._bus = RSBus(config)
+        self._bus = DMBus(config) if config.arm == "dm" else RSBus(config)
         self._changed = Condition()
         self._lifecycle = Lock()
         self._stop = Event()
@@ -131,6 +136,8 @@ class PolicyIK:
         self._request = Lock()
         self._xyz = None
         self._move_trace = None
+        self._hold_epoch = 0
+        self._hold_reason = self._hold_notice = None
         self._session = 0
         self._homed_and_disabled = False
 
@@ -149,6 +156,7 @@ class PolicyIK:
             self._stop.clear()
             with self._changed:
                 self._session += 1
+                self._hold_reason = self._hold_notice = None
                 self._homed_and_disabled = False
                 self._fault = self._goal = self._xyz = self._home = None
                 self._ready = self._closing = False
@@ -157,11 +165,11 @@ class PolicyIK:
                 self._bus.connect()
                 self._take_over()
                 self._running = True
-                self._thread = Thread(target=self._loop, name="PolicyIK-RS", daemon=False)
+                self._thread = Thread(target=self._loop, name="PolicyIK-servo", daemon=False)
                 self._thread.start()
                 with self._changed:
                     if not self._changed.wait_for(lambda: self._ready or self._fault, timeout=2):
-                        raise RuntimeError("RS control loop did not acquire feedback")
+                        raise RuntimeError("Arm control loop did not acquire feedback")
                     self._check_running()
             except BaseException:
                 self._finish()
@@ -188,6 +196,8 @@ class PolicyIK:
                 self._gravity = self._policy.gravity(q)
                 self._bus.send(self._policy.reference, self._gravity, stamp)
         self._previous_q, self._stamp = q, stamp
+        self._axis_stamps = np.full(6, stamp)
+        self._velocity = np.zeros(6)
 
     def _check_takeover_pose(self, q):
         self._policy.check_feedback_limits(q)
@@ -207,10 +217,21 @@ class PolicyIK:
         if self._closing or self._stop.is_set():
             raise RuntimeError("PolicyIK is shutting down")
 
+    def pop_hold_notice(self):
+        """Return the latest software-hold notice once, including faults while idle."""
+        with self._changed:
+            self._check_running()
+            notice, self._hold_notice = self._hold_notice, None
+            return notice
+
     def _require_feedback(self):
         self._check_running()
-        if self._xyz is None or monotonic() - self._stamp > 2 * CONTROL_DT:
-            raise RuntimeError("No fresh TCP position")
+        self._bus.require_fresh(self._stamp, "Joint feedback")
+
+    def _require_pose(self):
+        self._require_feedback()
+        if self._xyz is None:
+            raise MotionRejected(self._hold_reason or "末端位姿不可用")
 
     def get_joint_positions(self):
         """Measured J1–J6 in radians."""
@@ -226,15 +247,15 @@ class PolicyIK:
             return self._previous_q.copy(), velocity.copy(), self._bus.torques.copy()
 
     def get_pose(self):
-        """Measured gripper_end (x, y, z, roll, pitch, yaw), in metres/radians."""
+        """Measured end-effector (x, y, z, roll, pitch, yaw), in metres/radians."""
         with self._changed:
-            self._require_feedback()
+            self._require_pose()
             return (*self._xyz.tolist(), *pin.rpy.matrixToRpy(self._rotation).tolist())
 
     def get_position(self):
         """Return the measured gripper centre (x, y, z) in base-frame metres."""
         with self._changed:
-            self._require_feedback()
+            self._require_pose()
             return tuple(self._xyz.tolist())
 
     def move_to_ik(self, x, y, z, *, tolerance=0.001, timeout=15.0, diagnostics=None):
@@ -243,7 +264,7 @@ class PolicyIK:
 
     def move_to_pose(self, x, y, z, roll=0., pitch=0., yaw=0., *, tolerance=.001,
                      timeout=15., diagnostics=None):
-        """Reach gripper_end XYZ and base-frame RPY. Angular tolerance is one degree."""
+        """Reach end-effector XYZ and base-frame RPY. Angular tolerance is one degree."""
         return self._move(x, y, z, (roll, pitch, yaw), tolerance, timeout, diagnostics)
 
     def _move(self, x, y, z, rpy, tolerance, timeout, diagnostics):
@@ -293,6 +314,9 @@ class PolicyIK:
                     raise RuntimeError("PolicyIK has not acquired feedback")
                 if session != self._session:
                     raise RuntimeError("PolicyIK session ended")
+                if self._bus.repeated_joint or self._xyz is None:
+                    raise MotionRejected(self._hold_reason or "等待完整的六轴反馈")
+                epoch = self._hold_epoch
                 measured = self._previous_q.copy()
                 reference = self._policy.reference.copy()
                 if diagnostics is not None:
@@ -309,8 +333,11 @@ class PolicyIK:
                 self._check_can_move()
                 if self._session != session:
                     raise RuntimeError("PolicyIK session ended during planning")
+                if self._hold_epoch != epoch:
+                    raise MotionRejected(self._hold_reason or "规划期间进入保持")
                 if monotonic() >= deadline:
                     return False
+                self._hold_reason = self._hold_notice = None
                 self._motion = self._install_path(path, self._speed, goal, join_reference=join_reference,
                                                   rotation=rotation)
                 if trace is not None:
@@ -329,7 +356,8 @@ class PolicyIK:
                 finally:
                     if self._session == session:
                         self._goal = self._motion = None
-                        if not self._reached and self._running and not self._closing and not self._stop.is_set():
+                        if (not self._reached and self._motion_error is None and self._running
+                                and not self._closing and not self._stop.is_set()):
                             # Stop pursuing the last moving reference under the same lock as servo output.
                             try:
                                 self._hold_measured()
@@ -366,20 +394,77 @@ class PolicyIK:
         if sample is None:
             return
         stamp, q, self._motor_velocity = sample
+        repeated = self._bus.repeated_joint
         elapsed = stamp - self._stamp
-        if elapsed <= 0 or monotonic() - stamp > 2 * CONTROL_DT:
-            raise RuntimeError("Invalid RS feedback timestamp")
+        self._bus.require_fresh(stamp, "Encoder feedback")
+        if not repeated and elapsed <= 0:
+            raise RuntimeError("Invalid arm feedback timestamp")
         self._policy.check_feedback_limits(q)
-        position, rotation, _ = self._policy.fk(q)
-        velocity = (q - self._previous_q) / elapsed
+        # Each encoder has its own acquisition time. A cached axis contributes no
+        # new difference, while the other five can still update the coast check.
+        axis_stamps = np.asarray(self._bus.sample_times)
+        intervals = axis_stamps - self._axis_stamps
+        updated = intervals > 0
+        velocity = self._velocity.copy() if self._motor_velocity is None else self._motor_velocity.copy()
+        np.divide(q - self._previous_q, intervals, out=velocity, where=updated)
+        self._axis_stamps = axis_stamps
         self._velocity = velocity
-        self._previous_q, self._stamp, self._xyz = q, stamp, position
-        self._rotation = rotation
-        self._geometry.check_hold(q, self._policy.reference)
-        self._gravity = self._policy.gravity(q)
-        self._advance_motion(elapsed, stamp, sending=False)
+        self._previous_q, self._stamp = q, stamp
+        try:
+            self._gravity = self._policy.gravity(q)
+            self._geometry.check_hold(q, self._policy.reference)
+            self._xyz, self._rotation, _ = self._policy.fk(q)
+        except Exception as exc:
+            self._xyz = None
+            self._pause_motion(exc)
+        else:
+            if repeated:
+                self._pause_motion(f"{repeated} 反馈序号重复")
+            else:
+                self._try_advance(elapsed, stamp, sending=False)
         self._ready = True
         self._changed.notify_all()
+
+    def _pause_motion(self, reason):
+        # Called under the servo lock. On the first fault capture a stationary
+        # reference. Revalidate it on repeats without following encoder drift.
+        message = str(reason) or type(reason).__name__
+        try:
+            if self._hold_reason is None:
+                self._hold_measured()
+            else:
+                previous = self._policy.reference
+                try:
+                    self._geometry.check_step(self._previous_q, previous, previous, self._velocity)
+                except MotionRejected:
+                    self._hold_measured()
+            self._geometry.check_hold(self._previous_q, self._policy.reference)
+            self._gravity = self._policy.gravity(self._previous_q)
+            self._bus.send(self._policy.reference, self._gravity, self._stamp)
+        except Exception as hold_error:
+            raise ControlFault(f"{message}；无法维持六轴保持。{hold_error}") from hold_error
+        if self._hold_reason != message:
+            self._hold_notice = message
+        self._hold_epoch += 1
+        self._hold_reason = message
+        if self._home is not None:
+            self._home_error, self._home = MotionRejected(message), None
+        if self._goal is not None:
+            self._motion_error = reason if isinstance(reason, MotionRejected) else MotionRejected(message)
+            self._goal = self._motion = None
+            self._reached = False
+        self._changed.notify_all()
+
+    def _try_advance(self, interval, stamp, *, sending):
+        if self._goal is None and self._home is None:
+            return
+        previous = self._policy.reference.copy()
+        try:
+            self._advance_motion(interval, stamp, sending=sending)
+        except Exception as exc:
+            # Never send a partially computed candidate after an actor or path error.
+            self._policy.reference = previous
+            self._pause_motion(exc)
 
     def _advance_motion(self, interval, stamp, *, sending):
         motion = self._home
@@ -397,41 +482,14 @@ class PolicyIK:
             motion.segment.pace_from_feedback(self._previous_q)
         if motion.traversing != sending or motion.done:
             return
-        try:
-            self._advance_checked(motion, interval, stamp, sending)
-        except MotionRejected as exc:
-            if motion is self._home:
-                self._home_error, self._home = exc, None
-            else:
-                self._motion_error, self._goal = exc, None
-            self._changed.notify_all()
+        if sending:
+            motion.stream_path(interval, self._previous_q, self._velocity)
         else:
-            if motion.done and motion is not self._home:
-                self._goal, self._reached = None, True
-
-    def _advance_checked(self, motion, interval, stamp, sending):
-        q, velocity = self._previous_q, self._velocity
-        previous = self._policy.reference.copy()
-        try:
-            if sending:
-                motion.stream_path(interval, q, velocity)
-            else:
-                motion.advance(interval, stamp, q, velocity, self._xyz, self._rotation,
-                               0. if motion is self._home else self._tolerance,
-                               motor_velocity=self._motor_velocity)
-        except Exception as exc:
-            # A failed actor or candidate must never leak a partially updated target to MIT.
-            self._policy.reference = previous
-            try:
-                self._geometry.check_step(q, previous, previous, velocity)
-            except MotionRejected:
-                try:
-                    self._hold_measured()
-                except Exception as hold_error:
-                    raise ControlFault(f"No verified hold after motion failure: {hold_error}") from exc
-            if isinstance(exc, MotionRejected):
-                raise
-            raise MotionRejected(f"Motion computation failed: {exc}") from exc
+            motion.advance(interval, stamp, self._previous_q, self._velocity, self._xyz, self._rotation,
+                           0. if motion is self._home else self._tolerance, motor_velocity=self._motor_velocity)
+        if motion.done and motion is not self._home:
+            self._goal, self._reached = None, True
+            self._changed.notify_all()
 
     def _loop(self):
         try:
@@ -443,27 +501,35 @@ class PolicyIK:
                 with self._changed:
                     if self._stop.is_set():
                         break
+                    epoch = self._hold_epoch
                     read_due = tick >= next_read
                     if read_due:
                         self._feedback_tick(None if self._ready else handoff)
-                        if self._ready:
+                        if self._bus.repeated_joint:
+                            next_read = tick + send_period
+                        elif self._ready:
                             next_read += CONTROL_DT
                             if next_read <= tick:
                                 next_read = tick + CONTROL_DT
                     now = monotonic()
                     # A delayed send never catches up by jumping several reference steps.
-                    self._advance_motion(min(now - last_send, send_period), now, sending=True)
+                    self._try_advance(min(now - last_send, send_period), now, sending=True)
                     last_send = now
-                    self._bus.send(self._policy.reference, self._gravity, self._stamp)
+                    if self._hold_epoch == epoch:  # Entering hold already sent its verified reference.
+                        self._bus.send(self._policy.reference, self._gravity, self._stamp)
                     if self._move_trace is not None and not self._closing:
-                        self._move_trace.path_send(monotonic(), self._motion, read_due)
-                    if read_due and self._move_trace is not None and not self._closing and self._ready:
-                        self._move_trace.observe(self._previous_q, self._policy.reference, self._xyz,
-                                                 self._rotation, self._velocity, self._motor_velocity)
+                        try:
+                            self._move_trace.path_send(monotonic(), self._motion, read_due)
+                            if read_due and self._ready and self._xyz is not None:
+                                self._move_trace.observe(self._previous_q, self._policy.reference, self._xyz,
+                                                         self._rotation, self._velocity, self._motor_velocity)
+                        except Exception as exc:
+                            self._move_trace = None
+                            self._pause_motion(exc)
                 self._stop.wait(max(0, send_period - (monotonic() - tick)))
         except Exception as exc:
             with self._changed:
-                self._fault, self._running = str(exc), False
+                self._fault, self._running = str(exc) or type(exc).__name__, False
                 self._changed.notify_all()
             self._stop.set()
         finally:
@@ -514,7 +580,7 @@ class PolicyIK:
                         try:
                             # Stop pursuing the blocked waypoint. Keep gravity compensation and
                             # a verified stationary reference at the latest measured posture.
-                            self._hold_measured()
+                            self._pause_motion(exc)
                         except Exception as hold_error:
                             self._fault = f"Cannot verify an active hold after homing failure: {hold_error}"
                             self._stop.set()
@@ -528,16 +594,13 @@ class PolicyIK:
                 self._homed_and_disabled = home
 
     def _hold_measured(self):
-        self._require_feedback()
+        self._check_running()
+        self._bus.require_fresh(self._stamp, "Before holding measured joints")
         q = self._previous_q
         hold = np.clip(q, self._geometry.command_low, self._geometry.command_high)
-        previous = self._policy.reference
-        try:
-            self._geometry.check_step(q, previous, hold, self._velocity)
-        except MotionRejected:
-            self._geometry.check_step(q, previous, previous, self._velocity)
-        else:
-            self._policy.reference = hold
+        # The previous waypoint may still be ahead of the arm when motion fails.
+        self._geometry.check_step(q, self._policy.reference, hold, self._velocity)
+        self._policy.reference = hold
 
     def _finish_and_report(self):
         self._finish()
@@ -549,12 +612,18 @@ class PolicyIK:
             if self._stop.is_set():
                 raise RuntimeError("Joint homing interrupted")
             self._require_feedback()
+            if self._bus.repeated_joint or self._xyz is None:
+                raise MotionRejected(self._hold_reason or "等待完整的六轴反馈")
+            epoch = self._hold_epoch
             measured = self._previous_q.copy()
         route, _ = self._geometry.plan(measured, None, 0.)
         with self._changed:
             self._check_running()
             if self._stop.is_set():
                 raise RuntimeError("Joint homing interrupted")
+            if self._hold_epoch != epoch:
+                raise MotionRejected(self._hold_reason or "回零规划期间进入保持")
+            self._hold_reason = self._hold_notice = None
             path = self._install_path(route, self._home_speed, None)
             self._home = path
             self._changed.notify_all()
@@ -576,7 +645,7 @@ class PolicyIK:
                 raise RuntimeError(f"Joint homing timed out ({stage}). "
                                    f"Reference J1–J6 (deg): {ref_deg}. Measured: {measured_deg}")
             self._require_feedback()
-            if (np.any(self._policy.reference != 0.) or np.max(np.abs(self._previous_q)) > HOME_TOLERANCE
+            if (not np.array_equal(self._policy.reference, self._geometry.home) or np.max(np.abs(self._previous_q)) > HOME_TOLERANCE
                     or np.max(np.abs(self._velocity)) > HOME_REST_SPEED):
                 raise RuntimeError("Home no longer confirmed by the latest encoder sample")
             self._stop.set()
@@ -590,6 +659,17 @@ class PolicyIK:
                 if exc is self._home_error:
                     return
                 raise self._home_error  # Retry only on the operator's explicit end() call.
+        if isinstance(exc, Exception) and not isinstance(exc, ControlFault):
+            with self._changed:
+                if self._running and not self._stop.is_set():
+                    try:
+                        self._pause_motion(exc)
+                    except ControlFault as fault:
+                        self._fault = str(fault)
+                        self._stop.set()
+                    else:
+                        self._closing = True
+                        raise PositionHoldingError(f"程序异常，六轴正在保持。{exc}") from exc
         try:
             self.end()
         except ControlFault as shutdown:

@@ -1,11 +1,10 @@
-"""RS model, deterministic policy inference and joint-reference integration."""
-
-import json
+"""B601 model, deterministic policy inference and joint-reference integration."""
 
 import numpy as np
 import pinocchio as pin
 import torch
 
+from .weights import load_actor
 from .hardware_config import JOINTS, load_config
 from .servo_io import (APPROACH_TOLERANCE, CONTROL_DT, J2_ZERO_TOLERANCES_DEG, J3_ZERO_TOLERANCES_DEG,
                        DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG, observation, reference_step_limit)
@@ -25,20 +24,20 @@ class JointPolicy:
             raise ValueError(f"j2_zero_tolerance_deg must be one of {J2_ZERO_TOLERANCES_DEG}")
         if j3_zero_tolerance_deg not in J3_ZERO_TOLERANCES_DEG:
             raise ValueError(f"j3_zero_tolerance_deg must be one of {J3_ZERO_TOLERANCES_DEG}")
-        metadata = {"rs.json": ""}
-        self.actor = torch.jit.load(str(actor_path), map_location="cpu", _extra_files=metadata).eval()
-        setup = json.loads(metadata["rs.json"])
-        self.train_low, self.train_high = six(setup["low"]), six(setup["high"])
         config = load_config() if config is None else config
+        self.config = config
+        self.actor, setup = load_actor(actor_path, config.arm)
+        self.train_low, self.train_high = six(setup["low"]), six(setup["high"])
         self.model = pin.buildModelFromUrdf(str(config.urdf))
         self.frame = config.frame
         names = [name for name in self.model.names if name in JOINTS]
-        if names != JOINTS or self.frame != "gripper_end" or not self.model.existFrame(self.frame):
-            raise ValueError("Unexpected RS arm joint order or TCP frame")
+        expected_frame = "end_link" if config.arm == "dm" else "gripper_end"
+        if names != JOINTS or self.frame != expected_frame or not self.model.existFrame(self.frame):
+            raise ValueError("Unexpected arm joint order or TCP frame")
         for index, name in enumerate(JOINTS):
             joint = self.model.joints[self.model.getJointId(name)]
             if (joint.idx_q, joint.idx_v, joint.nq, joint.nv) != (index, index, 1, 1):
-                raise ValueError(f"Unexpected RS model coordinates for {name}")
+                raise ValueError(f"Unexpected model coordinates for {name}")
         self.data = self.model.createData()
         tcp_frame = self.model.frames[self.model.getFrameId(self.frame)]
         # Rigid link lengths bound the radius even when all links align.
@@ -69,7 +68,7 @@ class JointPolicy:
         return pose.translation.copy(), pose.rotation.copy(), pose.homogeneous.copy()
 
     def model_q(self, q):
-        # Passive gripper joints use the zero configuration of the RS model.
+        # Passive gripper joints use the zero configuration of the URDF.
         padded = np.zeros(self.model.nq)
         padded[:6] = q
         return padded
@@ -85,7 +84,7 @@ class JointPolicy:
                 f"{JOINTS[i]} measured {np.rad2deg(q[i]):.5f} deg "
                 f"(allowed {np.rad2deg(self.feedback_low[i]):.5f} to {np.rad2deg(self.high[i]):.5f} deg)"
                 for i in np.flatnonzero(bad))
-            raise ValueError(f"Outside RS feedback limits: {joints}")
+            raise ValueError(f"Outside {self.config.arm.upper()} feedback limits: {joints}")
 
     def reset(self, reference):
         self.check_feedback_limits(reference)
@@ -116,5 +115,5 @@ class JointPolicy:
     def gravity(self, q):
         gravity = six(pin.computeGeneralizedGravity(self.model, self.data, self.model_q(q))[:6])
         if np.any(np.abs(gravity) > self.model.effortLimit[:6]):
-            raise ValueError("Gravity feedforward exceeds the RS URDF torque limit")
+            raise ValueError("Gravity feedforward exceeds the URDF torque limit")
         return gravity

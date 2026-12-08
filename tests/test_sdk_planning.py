@@ -18,7 +18,7 @@ from test_policyik_sdk import Motor
 
 class HardwarePaths(unittest.TestCase):
     def setUp(self):
-        self.arm = PolicyIK()
+        self.arm = PolicyIK(config_path="rebotarm_rs.yaml")
         self.q = np.deg2rad([1, 1.5, 1, -.7, .4, 1.7])
         self.motors = [Motor(q) for q in self.q]
         fake = patch("rebot_policyik_sdk.rs_bus.Controller")

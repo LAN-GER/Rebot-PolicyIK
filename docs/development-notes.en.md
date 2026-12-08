@@ -1,0 +1,400 @@
+# Rebot-PolicyIK development notes
+
+[Project README](../README.en.md) · [简体中文](development-notes.md)
+
+**Versions**　Training and simulation 0.1.0 · Hardware SDK 0.6.0
+
+Operator commands display Chinese and English together. Use `--details` in either hardware example for joint diagnostics or in evaluation for per-episode metrics. Preflight prints a verdict and report path. Add `--json` for a machine-readable summary on stdout. The CLI summarizes unhandled exceptions in one line. For development, set `POLICYIK_DEBUG=1` to see the traceback for such an exception. These commands only print the version.
+
+```bash
+.venv/bin/python -m rebot_policyik.train --version
+.venv-hardware/bin/python examples/7_arm_ik_control.py --version
+```
+
+Train a separate PPO policy for each reBot B601 arm in MuJoCo. On hardware, RRT-Connect plans a six-joint path and PolicyIK refines the endpoint using encoder feedback. Training targets are absolute XYZ in the base frame. The SDK also accepts roll, pitch and yaw. RS controls `gripper_end` and DM controls `end_link`.
+
+## Select RS or DM
+
+Training, interactive simulation, IK comparison, encoder preflight and hardware example 7 share [config/rebotarm.yaml](../config/rebotarm.yaml). The default is RS. To use DM, edit the selector and restart the command.
+
+```yaml
+hardware_yaml: rebotarm_dm.yaml
+```
+
+Each arm has its own URDF, MuJoCo model, PPO checkpoint and inference actor. RS meshes are in `models/rs/meshes/`. DM embeds its collision meshes in `dm_arm.xml`. [RS assets](../models/rs/) · [DM assets](../models/dm/)
+
+Run `./compare-ik.sh --config rebotarm_dm.yaml --interactive` for a live DM comparison.
+
+Switch back with `hardware_yaml: rebotarm_rs.yaml`. Use `--config rebotarm_dm.yaml` or `--config rebotarm_rs.yaml` to override one run. Each profile selects its coordinate system, joint limits, tool frame, collision geometry and weights. RS uses SocketCAN. DM uses a serial bridge at 921600 baud, by default on `/dev/ttyACM0`. Both use six MIT joint references with gravity feedforward. The application controls the gripper separately. [DM device profile](../config/rebotarm_dm.yaml)
+
+Start the interactive simulator from the repository root.
+
+```bash
+.venv/bin/python -m rebot_policyik.sim_xyz
+```
+
+The DM viewer shows convex pieces derived from the original collision meshes. Finger geometry covers the full gripper stroke.
+
+To **resume training** with four arms in one window, choose the command for your arm and a fresh output directory. The trainer checks the checkpoint against the selected arm before training.
+
+```bash
+# DM
+.venv/bin/python -m rebot_policyik.train --config rebotarm_dm.yaml --resume models/dm/b601_dm_ppo.zip --envs 4 --parallel --render --steps 16384 --out runs/dm-next
+# RS
+.venv/bin/python -m rebot_policyik.train --config rebotarm_rs.yaml --resume models/rs/b601_rs_ppo.zip --envs 4 --parallel --render --steps 16384 --out runs/rs-next
+```
+
+For a new policy, omit `--resume`. First train PPO to approach targets, then resume with `--servo-feedback` to calibrate and train the local refinement layer. A feedback run saves `policy.zip` and `b601_rs.pt` or `b601_dm.pt`. Use `PolicyIK(actor_path=..., config_path=...)` to load your own compatible actor in the SDK.
+
+Evaluate the bundled DM policy with `.venv/bin/python -m rebot_policyik.evaluate --config rebotarm_dm.yaml --episodes 32 --tolerance .001`. For RS, select its profile. The DM checkpoint contains 278,528 training steps. With seeds 10000–10031 from their respective nominal starts, both policies held the last 30 samples within 1 mm in 32/32 simulated episodes with zero contacts.
+
+To reproduce DM training, run `python -m rebot_policyik.train --config rebotarm_dm.yaml` in the simulation environment. First add `--envs 4 --steps 262144 --out runs/dm-approach`. Then run again with `--resume runs/dm-approach/policy.zip --servo-feedback --envs 4 --steps 16384 --out runs/dm-fine`.
+
+Both physical arms use the same pose example.
+
+```bash
+.venv-hardware/bin/python examples/7_arm_ik_control.py
+```
+
+**Parking.** DM targets `[0, -1, -1, 0, 0, 0]°`. Its exact zero pose falls below the model's 1.5 mm combined collision clearance. The controller checks the measured start, the parking pose and the path. Before disabling, all six measured angles must be within ±2° of zero and stable at low speed for 0.2 s. RS targets six zeros. The negative J2/J3 zero-feedback allowances apply only to RS.
+
+The DM transport and feedback have been tested with memory-backed drives and MuJoCo. Physical DM validation is pending. To read real encoders and rehearse a 5 mm lift on simulated motors, run the preflight for your profile.
+
+```bash
+.venv/bin/python -m rebot_policyik.hardware_shadow --config rebotarm_dm.yaml --output "runs/dm-shadow-$(date +%Y%m%d-%H%M%S).json"
+```
+
+## Quick start
+
+Already using the six-axis Seeed example? See [Migrating Seeed example 7](#migrating-seeed-example-7).
+
+Install uv on Linux x86-64 and create the Python 3.12 environment from the repository root. The checkout includes both pretrained policies.
+
+```bash
+git clone https://github.com/LAN-GER/Rebot-PolicyIK.git
+cd Rebot-PolicyIK
+uv sync --frozen --python 3.12
+uv run --frozen python -m rebot_policyik.sim_xyz
+```
+
+- [Watch four arms train in one window](#watch-training).
+- [Compare both controllers live](#live-comparison).
+- [Install the SDK](#hardware-sdk) and [enter poses on hardware](#interactive-hardware-poses).
+
+### Hardware session behavior
+
+Example 7 accepts three or six numbers. Three retain the measured orientation. Six set an explicit orientation. For a position target with free orientation, use `examples/policyik_xyz.py`. The requested orientation affects reachability.
+
+- **Rejected goal.** The terminal gives the reason. The controller maintains the previous hold and accepts another goal.
+- **Interrupted or timed-out move.** The controller cancels the goal and holds a verified position. Enter the next target there.
+- **Exit.** Enter `q` to plan a return to the configured parking pose. The drives disable after all axes settle within ±2° of zero.
+- **Repeated feedback sequence.** The active goal is cancelled. The joint name is reported. While feedback is fresh and a hold can be verified and sent, the controller maintains joint references and gravity compensation. New frames allow new goals. Freshness is measured from the first observation of that sequence, with a two-cycle limit of about 66.7 ms.
+- **Drive or communication fault.** If a hold cannot be verified or maintained, the controller reports the fault and attempts to disable the drives.
+
+## Enter XYZ in simulation
+
+Run in a graphical desktop terminal. A green marker indicates the goal and a red marker the tool center. OMPL 2.0.1 plans from the measured six-axis posture and PolicyIK refines the final position.
+
+```bash
+.venv/bin/python -m rebot_policyik.sim_xyz
+```
+
+Enter absolute base-frame XYZ in metres, for example `0.48 -0.04 0.38`, followed by `0.46 0.03 0.36` after arrival. Simulation continues holding between inputs. Enter `q` to park the selected model and close the window.
+
+Candidate endpoints come from the MuJoCo TCP Jacobian and are ranked by joint travel and limit margin. RRT-Connect searches joint space and shortcuts valid segments. Edges use at most 0.5° joint-space spacing and 0.75 mm padding per collision geometry. Checks respect MJCF collision filters and exclusions. Physical obstacles must be modelled to participate. [OMPL state and motion validation](https://ompl.kavrakilab.org/stateValidation.html)
+
+In simulation the path normally hands over near 3 mm from the goal. A separate dynamics state previews each command for a control cycle and checks each physics substep for contact and limits. A stalled or drifting refinement can trigger one closer approach. The arm holds after arrival or rejection. Returning home also uses the planner. On hardware the SDK checks each MIT reference against current encoder feedback.
+
+In the RS workspace, `0 0 0.3` is rejected. Try `0.20 0 0.30` at the same height. To see a detour, enter `-0.169 -0.311 0.072` followed by `-0.258 0.106 0.046` in the comparison window. [Recorded detour](../runs/rrt-connect/detour.json)
+
+## Migrating Seeed example 7
+
+1. Activate the Python environment used by your existing application. Install this SDK once, substituting your checkout path. Skip this step if the environment already has the current SDK.
+
+   ```bash
+   python -m pip install -e /home/lan/code/rebot-PolicyIK/rebot_policyik_sdk
+   ```
+
+2. In the existing six-axis IK code, change the two import prefixes below. Apply the same prefix change to `joint_to_pose` if you use it.
+
+   ```diff
+   -from reBotArm_control_py.actuator import RebotArm
+   -from reBotArm_control_py.controllers import RebotArmEndPose
+   +from rebot_policyik_sdk.actuator import RebotArm
+   +from rebot_policyik_sdk.controllers import RebotArmEndPose
+   ```
+
+Run your application's usual launch command. Existing calls to `ctrl.start()`, `ctrl.move_to_ik(...)` and `ctrl.end()` use the new planner and refinement controller. [Example 7](../examples/7_arm_ik_control.py)
+
+`RebotArmEndPose.move_to_ik(x, y, z, roll=0, pitch=0, yaw=0)` accepts a base-frame pose. The interactive script explicitly supplies the current RPY when only XYZ is entered. A successful move returns `True`. A recoverable rejection or timeout returns `False` with a reason in `ctrl.last_error`. Drive faults and blocked homing raise exceptions. If `HomeHoldingError` is raised, the arm is still holding. Clear the return path and retry `ctrl.end()`. The included examples handle this prompt. `PolicyIK.move_to_ik(x,y,z)` allows free orientation.
+
+Compatibility covers the six-axis MIT interface of example 7 on RS and DM. The gripper is separate (`arm.has_gripper == False`). Example 8 trajectories and other drive modes have separate APIs. Joint position, velocity and torque are reported in rad, rad/s and N·m. Missing torque values are NaN. [Upstream example 7](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/example/7_arm_ik_control.py)
+
+## Hardware SDK
+
+The SDK ships a PPO actor for each arm. The public position target is absolute XYZ in metres. The controller plans from measured joints, then updates local refinement at about 30 Hz. The device profile sets MIT send rate, gains and transport. Pinocchio supplies forward kinematics and gravity feedforward.
+
+Motion and homing check the full joint path, measured pose, previous and proposed references, and a one-cycle velocity projection. The collision model includes the base, links, floor and empty gripper swept over its stroke. Keep workspace fixtures, payloads and added tools clear of the planned motion. Endpoint accuracy is estimated from encoders.
+
+Install the SDK from the repository root in a Python 3.10 environment. MotorBridge supplies the motor transport. The package includes both device profiles and runtime models.
+
+```bash
+python3.10 -m venv .venv-hardware
+.venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
+```
+
+In the RS profile, `channel` selects SocketCAN, `rate` is the MIT send rate (default 500 Hz), and `joints` lists motor IDs, models and gains in J1–J6 order. Feedback and policy updates run at 30 Hz. With an editable installation, restart after editing YAML. Both hardware examples accept `--config`. In Python, use `PolicyIK(config_path=...)`. Relative URDF paths resolve from the device YAML. [RS profile](../config/rebotarm_rs.yaml)
+
+```python
+from rebot_policyik_sdk import MotionRejected, PolicyIK
+
+# Run with the arm supported and exclusive control of the six axes.
+with PolicyIK() as arm:
+    x, y, z = arm.get_position()
+    for dz in (0.005, 0.0):
+        try:
+            reached = arm.move_to_ik(x, y, z + dz, timeout=15)
+        except MotionRejected as exc:
+            print(f"Goal rejected, holding · {exc}")
+            continue
+        print("Reached" if reached else "Timed out, holding", arm.get_position())
+# Normal context exit requests homing and disable.
+```
+
+- `start()` reads the measured joints and seeds a holding reference. Default RS negative zero-feedback allowances are 0.2° for J2 and 2° for J3. A reading just below zero within that allowance seeds a 0° command. FK and gravity still use raw feedback. Commands respect model limits.
+- Startup reads the axes and enables them in sequence. After each acknowledgement it refreshes all six positions, checks them against the hold reference and updates gravity compensation. Feedback used for take-over must be fresh within 66.7 ms. Live startup can send hold commands before the first goal.
+- `move_to_ik(x, y, z, *, tolerance=0.001, timeout=15.0)` blocks for solving, planning and execution. It returns `True` after stable arrival, or `False` on timeout while holding. A recoverable motion failure raises `MotionRejected`. Planning runs in the caller while the servo loop continues holding.
+- `get_position()` returns XYZ from the latest valid feedback.
+- `end()` plans to the model's parking reference. A quintic interpolation follows each segment, with a smooth bridge from the hold reference if needed. The default direct SDK home speed is 0.05 rad/s, capped by the joint speed limit. Final feedback gets a further 3 s. All axes must remain within ±2° of zero and at or below 0.05 rad/s for 0.2 s before disabling. Provide clearance and support at park.
+- An application exception leaving an active context can raise `PositionHoldingError` while the servo loop continues holding. Catch it outside the context and keep the controller available. Blocked homing can raise `HomeHoldingError`. Retry `end()` after clearing the path, or support the arm before explicitly calling `end(home=False)`. In the supplied examples Ctrl+C requests home. When a hold becomes impossible the software attempts to disable the drives.
+- `PolicyIK(actor_path=..., max_joint_speed=...)` accepts a compatible actor and a speed limit. The direct SDK defaults to its bundled actor and 0.05 rad/s per joint.
+
+Start the [position-only example](../examples/policyik_xyz.py) to inspect the current TCP and enter consecutive goals.
+
+```bash
+.venv-hardware/bin/python examples/policyik_xyz.py
+```
+
+Enter three absolute base-frame coordinates per line. A timeout or rejection reports the reason and holds the arm. Use `--details` to see joint diagnostics or pass `diagnostics=report` to the SDK method for structured data. Supply three initial coordinates on the command line or use `--up-5mm` for a first lift along base +Z. Both continue to the interactive prompt.
+
+Enter `q` once the path is clear and the parking pose is supported. Ctrl+D also requests home. A blank line keeps waiting.
+
+### Interactive hardware poses
+
+RS defaults to 0.2° and 2° negative zero-feedback allowances on J2 and J3. Command lower limits remain 0°. At exit, all six encoders must settle within ±2° of zero before disable.
+
+```bash
+.venv-hardware/bin/python examples/7_arm_ik_control.py
+```
+
+A single 0.04 rad tracking discrepancy during motion limits reference advance. Sequential enable still checks the take-over posture.
+
+The last waypoint is normally one quarter of the requested position tolerance from the goal, capped at 0.3 mm. Handoff requires all joint deviations to be within 2° and the low-speed condition to be satisfied.
+
+Handoff uses position-difference encoder velocity, limited to 4°/s. Once the final reference has been sent or refinement has started, default arrival requires position within 1 mm, orientation within 1° for pose commands and tracking deviations within 2°. Feedback must remain fresh with no more than 0.10° encoder spread on each joint for 0.20 s.
+
+A failed pose shows the reason, stage, elapsed time and encoder-estimated error. Add `--details` for PPO update counts, joint errors and velocities.
+
+Since SDK 0.4.11 each MIT send recomputes the quintic reference and checks current limits and collision geometry. At 500 Hz and 20°/s, the nominal per-send cap is about 0.04°. A delayed send slows reference progress.
+
+Since SDK 0.4.12 path advancement responds to encoder lag each feedback cycle. Refinement bounds estimated translation and rotation to limit reference accumulation. Detailed output includes limited-cycle counts and the maximum send gap.
+
+Example 7 limits path speed to **20°/s** and refinement and homing to **15°/s** per joint. Use `--max-joint-speed-deg-s 5` to cap all three at 5°/s. In Python, the corresponding limits are in radians per second.
+
+Type `x y z [roll pitch yaw]` in metres and radians. XYZ alone keeps the current RPY. Use `state` for joint angles and `end_state` for the selected tool pose. Copying the current pose provides an initial target. Each completed goal transitions to hold.
+
+`arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)` uses pose IK for candidate endpoints, RRT-Connect for the path and PPO plus rotational Jacobian feedback for refinement. The interactive pose example gives each goal 60 s by default. Set `--timeout` to override. On blocked homing, enter `q` to retry or support the arm before entering `disable`.
+
+Run the offline SDK tests with memory-backed motors.
+
+```bash
+.venv-hardware/bin/python -m unittest discover -s tests -v
+```
+
+With MuJoCo 3.8.1 installed, the tests also execute consecutive XYZ targets through the public SDK against a physics plant.
+
+## Train PPO
+
+The simulation environment uses Python 3.12, MuJoCo 3.8.1, Stable-Baselines3 2.9.2 and CPU PyTorch 2.9.1. The lockfile targets Linux x86-64.
+
+```bash
+uv sync --frozen --python 3.12
+uv run --frozen python -m rebot_policyik.train --steps 1000000 --out runs/rs
+```
+
+The nominal RS start is `[0, 80, 75, 0, 0, 0]°`, with TCP near `[0.5011, 0, 0.4048]` m. Reachable goals are sampled by perturbing joints by up to 32°, 18°, 20°, 12°, 20° and 10°, then checking FK, contact and TCP height above 5 cm. A start override changes the initial posture. The sampling region remains around the nominal posture.
+
+To train a single start and goal, specify both. The example starts about 96.5 mm away.
+
+```bash
+uv run --frozen python -m rebot_policyik.train \
+  --start-deg 0 80 75 0 0 0 --goal 0.472 -0.055 0.331 \
+  --steps 65536 --out runs/my-point
+```
+
+Goals and tolerances use metres. The default tolerance for a new policy is 0.01 m. Choose a fresh output directory. PPO rounds up to complete batches of 256 steps per environment. Look for `policy.zip`, intermediate weights in `checkpoints/` about every 50,000 steps, and episode metrics in `monitor/*.monitor.csv`.
+
+To continue a policy, use `--resume`. `--steps` then specifies additional samples. Historical examples below assume the named checkpoints already exist.
+
+```bash
+uv run --frozen python -m rebot_policyik.train \
+  --resume runs/multigoal-demo/policy.zip --steps 300000 --out runs/rs-continued
+```
+
+## Parallel sampling
+
+With `--parallel --envs 4`, four MuJoCo processes use different seeds and feed a single PPO learner. The step count is the aggregate across environments. With in-process sampling, the environments step sequentially.
+
+```bash
+uv run --frozen python -m rebot_policyik.train \
+  --resume runs/multigoal-demo/policy.zip --parallel --envs 4 \
+  --tensorboard --steps 100000 --out runs/rs-parallel
+```
+
+Replace `--tensorboard` with `--render` to draw each worker in the same window. Real-time rendering limits throughput.
+
+## Watch training
+
+The desktop viewer lays four arms out in a 2×2 grid. Green dots are the goals. Each panel reports TCP error in mm. The title shows the sample count. Drag to rotate, scroll to zoom and press Space to pause. Closing the window or pressing Esc finishes the run and saves the latest completed update.
+
+```bash
+uv run --frozen python -m rebot_policyik.train \
+  --resume runs/multigoal-demo/policy.zip --parallel --envs 4 \
+  --steps 16384 --render --out runs/rs-visual
+```
+
+Omit `--resume` to start from random weights. Use `--tensorboard` for headless curves.
+
+Both visualization modes write to `tensorboard/` inside the run directory. In another terminal run the following command.
+
+```bash
+uv run --frozen tensorboard --logdir runs --host 127.0.0.1 --port 6006 --reload_interval 2
+```
+
+In Scalars, inspect `rollout/ep_rew_mean`, `rollout/success_rate` over up to 100 completed episodes and `reach/final_mean_error_mm` for the current rollout. Four environments produce 1,024 samples per rollout. [Local TensorBoard](http://127.0.0.1:6006/)
+
+## Evaluate
+
+Evaluation uses the checkpoint's task and deterministic actions. Use held-out seeds to measure generalization. Add `--details` to see metrics per episode.
+
+```bash
+uv run --frozen python -m rebot_policyik.evaluate runs/multigoal-demo/policy.zip --episodes 100 --seed 10000
+```
+
+To reproduce a fixed-goal run, point to its saved checkpoint.
+
+```bash
+uv run --frozen python -m rebot_policyik.evaluate runs/fixed-demo/policy.zip --episodes 1
+```
+
+Override `--start-deg` or `--goal`, force goal sampling with `--random-goals` or open a viewer with `--render`.
+
+```bash
+uv run --frozen python -m rebot_policyik.evaluate runs/rs/policy.zip \
+  --start-deg 0 80 75 0 0 0 --goal 0.472 -0.055 0.331 --episodes 1 --render
+```
+
+Each episode lasts up to 4 s. Contact ends it early as a failure. Normal mode scores mean TCP distance over the last second. Precision mode scores the maximum. Detailed output includes `end_error_mm`, `tail_mean_mm` and `success`. Evaluation tolerance changes scoring.
+
+### Precision mode
+
+Resume with `--precision` for a 1 mm training tolerance. Inside 75 mm the policy reduces reference increments and applies velocity damping. The reward favors staying near the goal and penalizes leaving the 10 mm region. The mode is stored with the checkpoint.
+
+```bash
+.venv/bin/python -m rebot_policyik.train \
+  --resume runs/rs-grid-20261203-100526/policy.zip --precision \
+  --envs 4 --steps 32768 --seed 8421 --out runs/my-precision
+.venv/bin/python -m rebot_policyik.evaluate runs/my-precision/policy.zip \
+  --episodes 100 --seed 20000
+```
+
+In detailed results, `held_all_tail_steps` counts episodes within tolerance for all final 30 samples. `reexited_10mm` counts episodes that left 10 mm after entering. `median_settle_s` measures time to final entry among episodes that settled. Use the same `--tolerance 0.001` for comparisons.
+
+### Servo-feedback policy
+
+With `--servo-feedback`, offline calibration fits local TCP motion and servo response. Beyond 130 mm the approach action dominates. From 130 to 60 mm it blends with feedback. Inside 60 mm the layer uses TCP error and recent joint velocities to compute increments. The exported actor has 44 inputs.
+
+To reproduce refinement from a trained 1 mm policy, or evaluate the bundled result, run the following commands.
+
+```bash
+.venv/bin/python -m rebot_policyik.train \
+  --resume runs/rs-precision-32k/policy.zip --servo-feedback \
+  --steps 16384 --envs 4 --seed 17431 --out runs/my-servo-feedback
+.venv/bin/python -m rebot_policyik.evaluate models/rs/b601_rs_ppo.zip \
+  --seed 91000 --episodes 5 --render
+```
+
+A servo-feedback checkpoint already contains its calibration. Resume it directly. The original RS evaluation used a 0.1 mm final-window criterion. [Historical DLS benchmark](../runs/rs-servo-16k/benchmark.py)
+
+In the archived 200-goal simulation (248,656 training steps, seeds 91000–91199), both controllers stayed within 0.1 mm over the last second. Median time to settle inside 0.1 mm was 0.77 s for PolicyIK and 1.48 s for the fixed-parameter DLS baseline. Re-exits were 0 and 15 respectively. These measurements used a fixed start, stationary goals and no sensor noise. [Held-out results](../runs/rs-servo-16k/holdout-paired.json) · [Earlier goals](../runs/rs-servo-16k/previous-paired.json)
+
+### Live comparison
+
+In a desktop terminal, type base-frame XYZ in metres. The left arm uses a local implementation of Seeed's Pinocchio position IK. For typed goals the right arm defaults to the hybrid controller. Each side keeps its own joint state, velocity and references between goals. Enter `q` to close or press R in the viewer to reset after contact.
+
+```bash
+./compare-ik.sh --interactive
+```
+
+Both sides use the same MuJoCo plant, servo limits, gains, torque limits and gravity compensation. The baseline solves once per goal from the measured pose. `ik_failed`, `timeout` and `contact` distinguish solver failure, motion timeout and physical contact in the JSON report.
+
+For consecutive goals, the hybrid controller allows up to 30 simulated seconds per goal. Both sides need 7 consecutive samples within 1 mm. Select `--controller policy` for the standalone policy and its 15 s sequence horizon. Reports include planned segments, handoff error and refinement steps.
+
+```bash
+./compare-ik.sh --headless --goal 0.46 0.03 0.36 --goal -0.1679559 -0.012525 0.3996063
+```
+
+For independent random goals the default comparison uses the standalone policy, a fixed start and a 4 s episode. The final second must remain within 0.1 mm without contact. Use `--headless --seed 91000 --episodes 200 --output new.json` to save results. [Hybrid sequence](../runs/rrt-connect/continuous.json) · [Policy sequence](../runs/rs-servo-16k/seeed-aligned-sequence.json)
+
+The comparison follows upstream revision `131dcf2`. Set `PINOCCHIO_SITE` to a compatible site-packages directory containing Pinocchio if it is installed outside the simulation environment.
+
+### Encoder preflight
+
+The preflight reads six axes at 30 Hz. On RS it reads mechPos register 0x7019. The +Z rehearsal then runs the installed SDK on memory-backed motors.
+
+```bash
+.venv/bin/python -m rebot_policyik.hardware_shadow --output runs/my-first-shadow.json
+```
+
+The report stores 120 frames in `live_shadow`. `tolerated_zero_readings` records readings inside the selected zero allowance. `outside_joint_details` identifies out-of-range joints and angles. Failed checks return exit code 2. Replay models a tolerated negative zero reading as a constant encoder offset applied to both feedback and MIT references.
+
+On a previously checked RS zero position the minimum readings were −0.07813° on J2 and −0.11230° on J3. The following command runs preflight and, only upon success, starts the physical lift example. Use it with the workspace clear and the operator ready at the arm.
+
+```bash
+.venv/bin/python -m rebot_policyik.hardware_shadow \
+  --output "runs/up5-hybrid-$(date +%Y%m%d-%H%M%S).json" && \
+.venv-hardware/bin/python examples/policyik_xyz.py --up-5mm
+```
+
+Replay starts at the final measured posture. It tests a 5 mm lift with the configured gains, gravity compensation and a per-axis limit of 0.05 rad/s. Checks cover sample timing, contact, downward excursion above 1 mm, upward travel above 6 mm, lateral motion above 2 mm and final-second error above 1 mm. Every simulated servo cycle is saved. Override the SDK interpreter with `--reader-python`.
+
+Use `--from-capture` to rehearse entirely offline. Use a new output path. For a machine-readable summary on stdout add `--json`. The complete report is always written to `--output` after evaluation.
+
+```bash
+.venv/bin/python -m rebot_policyik.hardware_shadow --from-capture runs/my-first-shadow.json --output runs/rs-hybrid-replay.json
+```
+
+### Offline RS MIT callback
+
+The RS-only diagnostic exports a deterministic actor, replays recorded encoders and moves 5 mm along base +Z in MuJoCo. All six motor handles are in-memory recorders.
+
+```bash
+.venv/bin/python -m rebot_policyik.verify_rs_mit --capture runs/my-first-shadow.json
+```
+
+Add `--from-capture` to begin at the recorded posture instead of the nominal training start.
+
+The callback updates at 30 Hz and uses RS gains at the configured MIT rate, with zero desired velocity and gravity feedforward. [RS trial callback](../rebot_policyik/rs_mit_trial.py)
+
+Save a verified actor to a new file with `--save-actor PATH`. The callback accepts `RSMITTrial(actor_path, latest, holding_reference, hold)`. The owner supplies timestamped feedback and a hold callback. The trial lasts 4 s with references capped at 0.05 rad/s per axis, then returns to the hold callback.
+
+### Historical simulation results
+
+- A 98,304-step multi-goal policy succeeded on 100/100 held-out goals at 10 mm tolerance. The mean final-second error across episodes was 0.78 mm.
+- The 65,536-step fixed-goal policy reduced a 96.5 mm start error to a final-second mean of 0.15 mm. Zero reference increments gave 67.63 mm.
+
+## RS policy design
+
+Observations include accumulated joint references, tracking error and local-frame position error at two scales. Action gain decreases near the goal. The reward accounts for distance, progress and sustained time within tolerance. Position servos track joint references under gravity and torque limits. [PolicyIK paper](https://arxiv.org/abs/2611.05372) · [Authors' implementation](https://github.com/Tinaliu0123/PolicyIK)
+
+In one RS hardware trial from near zero to `0.3 0.3 0.3`, encoder FK reported `0.299603 0.300020 0.299917` m, an estimated error of 0.41 mm. Failure-and-hold recovery was tested separately with simulated motors through a reachable goal, a rejected goal, another reachable goal and operator-requested homing. [Model provenance](../models/THIRD_PARTY_MODELS.md)

@@ -1,7 +1,6 @@
 """Plan from encoder measurements; validate each path or policy reference before MIT output."""
 
 from collections import Counter
-from pathlib import Path
 from threading import Lock
 
 import mujoco
@@ -54,7 +53,8 @@ class RefinementStalled(MotionRejected):
 
 class HardwareGeometry:
     def __init__(self, policy):
-        self.model = mujoco.MjModel.from_xml_path(str(Path(__file__).with_name("rs_collision.xml")))
+        self.home = np.deg2rad(policy.config.home_deg)
+        self.model = mujoco.MjModel.from_xml_path(str(policy.config.collision_model))
         self.data = mujoco.MjData(self.model)
         self.tcp = self.data.site("tcp")
         joints = [self.model.joint(f"joint{i}") for i in range(1, 7)]
@@ -103,8 +103,7 @@ class HardwareGeometry:
             if not planner.valid(start):
                 raise MotionRejected("Starting pose violates the collision model")
             if goal is None:
-                zero = np.zeros(6)
-                candidates = [zero] if planner.valid(zero) else []
+                candidates = [self.home] if planner.valid(self.home) else []
             elif endpoint is not None:
                 candidates = [endpoint] if planner.valid(endpoint) else []
             else:
@@ -117,7 +116,7 @@ class HardwareGeometry:
             if not path:
                 raise MotionRejected("RRT-Connect found no exact collision-free path")
             if goal is None:
-                return [start, *(path[1:] or [zero])], zero
+                return [start, *(path[1:] or [self.home])], self.home
             if endpoint is not None:
                 return [start, *(path[1:] or [path[-1]])], path[-1]
             distance = min(.0003, tolerance * .25)
@@ -166,6 +165,8 @@ class JointSegment:
         self.advance_reference(interval, q)
         at_target = np.all((self.target - self.position_tolerance <= q) &
                            (q <= self.target + self.position_tolerance))
+        if self.parking:
+            at_target = at_target and np.max(np.abs(q)) <= HOME_TOLERANCE
         self.max_axis_speed = np.max(np.abs(velocity))
         at_rest = self.max_axis_speed <= self.rest_speed
         if interval > 2 * CONTROL_DT:

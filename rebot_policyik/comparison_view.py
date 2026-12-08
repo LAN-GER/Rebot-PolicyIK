@@ -58,7 +58,7 @@ class ComparisonView:
         image = Image.new("RGB", (self.width, self.height), BACKGROUND)
         draw = ImageDraw.Draw(image)
         now = pair.step_number * CONTROL_DT
-        draw.text((20, 8), "reBot B601-RS   /   末端位置对照", font=self.fonts[21], fill=TEXT)
+        draw.text((20, 8), f"reBot B601-{pair.policy.env.arm.upper()}   /   末端位置对照", font=self.fonts[21], fill=TEXT)
         draw.text((1180, 12), f"目标 {pair.episode + 1}/{pair.episodes}     种子 {pair.seed + pair.episode}"
                   f"     仿真 {now:.2f} s     播放 {speed:g}×",
                   font=self.fonts[17], fill=MUTED, anchor="ra")
@@ -157,4 +157,4 @@ def write_video(path, pair, view, speed):
                 raise RuntimeError("FFmpeg failed to encode the comparison")
         # Publish only the complete recording, without replacing another process's file.
         path.hardlink_to(temp)
-    print(f"Saved {path}")
+    print(f"已保存 / Saved · {path}")

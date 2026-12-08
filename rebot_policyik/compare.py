@@ -1,6 +1,5 @@
-"""Watch Pinocchio and PolicyIK drive two independent, synchronized MuJoCo arms."""
+"""实时 IK 对比 / Watch Pinocchio and PolicyIK drive two independent, synchronized MuJoCo arms."""
 
-import argparse
 import json
 from pathlib import Path
 
@@ -8,13 +7,15 @@ import numpy as np
 from stable_baselines3 import PPO
 import torch
 
-from .env import CONTROL_DT, FINAL_WINDOW, HORIZON, ReachEnv
+from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, load_config
+from . import __version__
+from .env import bundled_checkpoint, scene_path, CONTROL_DT, FINAL_WINDOW, HORIZON, ReachEnv
 from .workspace import workspace_excludes
-from .hybrid import MAX_GOAL_STEPS, HybridMotion
+from .hybrid import FAILURE_MESSAGES, MAX_GOAL_STEPS, HybridMotion
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WEIGHTS = ROOT / "runs/rs-servo-16k/policy.zip"
 
 
 class Arm:
@@ -159,16 +160,16 @@ class PairedReach:
             hybrid.begin(env.goal)
             outside = hybrid.failure == "unreachable"
             if hybrid.failure and not outside:
-                print(f"RRT-Connect + PolicyIK: {hybrid.failure}", flush=True)
+                print(f"RRT-Connect + PolicyIK: {FAILURE_MESSAGES[hybrid.failure]}", flush=True)
             elif not hybrid.failure:
-                print(f"RRT-Connect 已规划 {len(hybrid.path) - 1} 段，接近目标后由 PolicyIK 精调。", flush=True)
+                print(f"RRT-Connect 路段/Segments {len(hybrid.path) - 1} · 末端精调/Refinement: PolicyIK", flush=True)
         else:
             outside = (self.goals or self.interactive) and workspace_excludes(env, env.goal, env.tolerance)
         if outside:
             for arm in self.arms:
                 arm.unreachable = True
             self.done = True
-            print(f"目标 {env.goal.tolist()} 超出当前关节限位下的工作空间，两侧保持原位。", flush=True)
+            print(f"目标不可达，两侧保持 / Unreachable, both holding · XYZ {env.goal.tolist()}", flush=True)
             return
         self.pin.ik = self.solver.solve(self.pin.env)
         self.done = all(a.rejected for a in self.arms)
@@ -187,8 +188,12 @@ class PairedReach:
                 hybrid.reject("timeout")
             for arm in self.arms:
                 row = arm.result(self.samples)
-                print(f"goal={self.episode + 1} {arm.name}: {row['status']} "
-                      f"TCP={row['final_mm']:.3f} mm contacts={arm.contacts}", flush=True)
+                labels = {"reached": "已到位 / Reached", "contact": "接触 / Contact",
+                          "ik_failed": "IK 未收敛 / IK failed", **FAILURE_MESSAGES}
+                print(f"目标/Goal {self.episode + 1} · {arm.name} · {labels[row['status']]} · "
+                      f"TCP {row['final_mm']:.3f} mm", flush=True)
+                if arm.contacts:
+                    print("接触部件/Contacts", arm.contacts, flush=True)
 
     @property
     def blocked(self):
@@ -221,62 +226,69 @@ def evaluate(pair, output):
             json.dump(dict(baseline="local implementation of Seeed position IK", seeed_revision="131dcf2c252802be54903e3f14c3222e16ce4125",
                            tolerance_mm=pair.tolerance_mm, horizon_steps=pair.horizon,
                            required_samples=pair.samples, control_dt=CONTROL_DT,
-                           gravity_feedforward=True, model="models/reach.xml",
+                           gravity_feedforward=True, model=str(scene_path(pair.policy.env.arm).relative_to(ROOT)),
                            joint_limits_deg=np.rad2deg([pair.pin.env.command_low,
                                                        pair.pin.env.command_high]).tolist(),
                            continuous=pair.sequence, seed=pair.seed, results=rows), f, indent=2)
     for arm in pair.arms:
-        print(f"{arm.name}: {sum(r[arm.name]['status'] == 'reached' for r in rows)}/{len(rows)} reached")
+        print(f"{arm.name}: {sum(r[arm.name]['status'] == 'reached' for r in rows)}/{len(rows)} 到位/reached")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--weights", type=Path, default=WEIGHTS)
-    parser.add_argument("--urdf", type=Path, help="RS URDF (default: project comparison model)")
-    parser.add_argument("--seed", type=int, default=91000)
-    parser.add_argument("--episodes", type=int, help="number of goals (live default: continue until closed)")
+    parser = CommandParser(training_version=__version__, description=__doc__)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="机械臂配置 / Arm profile YAML")
+    parser.add_argument("--weights", type=Path, help="PPO 权重 / PPO checkpoint")
+    parser.add_argument("--urdf", type=Path, help="指定对比用 URDF / override the selected comparison URDF")
+    parser.add_argument("--seed", type=int, default=91000, help="随机种子 / Random seed")
+    parser.add_argument("--episodes", type=int, help="目标数（实时默认连续运行） / number of goals (live default: continue until closed)")
     parser.add_argument("--goal", type=float, nargs=3, action="append", metavar=("X", "Y", "Z"),
-                        help="shared target in base-frame meters")
-    parser.add_argument("--speed", type=float, default=1, help="simulation time scale (default: real time)")
-    parser.add_argument("--video", type=Path, help="record an MP4 instead of opening a window")
-    parser.add_argument("--controller", choices=("hybrid", "policy"), help="right arm (typed goals default to hybrid)")
-    parser.add_argument("--interactive", action="store_true", help="type sequential absolute XYZ goals in the terminal")
-    parser.add_argument("--headless", action="store_true", help="evaluate without a window")
-    parser.add_argument("--output", type=Path, help="write a new JSON file in headless mode")
+                        help="共用基座系目标（米） / shared target in base-frame meters")
+    parser.add_argument("--speed", type=float, default=1, help="仿真时间倍率 / simulation time scale (default: real time)")
+    parser.add_argument("--video", type=Path, help="录制 MP4 / record an MP4 instead of opening a window")
+    parser.add_argument("--controller", choices=("hybrid", "policy"), help="右侧控制器 / right arm (typed goals default to hybrid)")
+    parser.add_argument("--interactive", action="store_true", help="在终端连续输入 XYZ / type sequential absolute XYZ goals in the terminal")
+    parser.add_argument("--headless", action="store_true", help="无窗口评估 / evaluate without a window")
+    parser.add_argument("--output", type=Path, help="保存新的 JSON 报告 / write a new JSON file in headless mode")
     args = parser.parse_args()
+    quiet_planner()
+    config = load_config(args.config)
+    args.weights = args.weights or bundled_checkpoint(config.arm)
     goals = args.goal or []
     if goals and not np.isfinite(goals).all():
-        parser.error("coordinates must be finite")
+        parser.error("坐标须为有限数 / coordinates must be finite")
     if args.interactive and (len(goals) > 1 or args.headless or args.video or args.episodes):
-        parser.error("--interactive accepts at most one initial --goal and then reads the terminal")
+        parser.error("交互模式最多接受一个初始目标 / --interactive accepts at most one initial --goal and then reads the terminal")
     if len(goals) > 1 and (args.video or args.episodes):
-        parser.error("repeated --goal specifies a complete live or headless sequence")
+        parser.error("多目标序列不能与 --video 或 --episodes 同用 / repeated --goal specifies a complete live or headless sequence")
     if (args.headless and args.video) or (args.output and not args.headless):
-        parser.error("use --output with --headless and --video separately")
+        parser.error("输出报告需无窗口模式，视频须单独运行 / use --output with --headless and --video separately")
     if args.output and args.output.exists():
-        parser.error(f"output already exists: {args.output}")
+        parser.error(f"输出文件已存在 / output already exists: {args.output}")
     if args.urdf is None:
-        args.urdf = ROOT / "models/b601_rs_comparison.urdf"
+        args.urdf = config.urdf if config.arm == "dm" else ROOT / "models/rs/b601_rs_comparison.urdf"
     if (args.episodes is not None and args.episodes < 1) or args.seed < 0 or not np.isfinite(args.speed) or args.speed <= 0:
-        parser.error("episodes and speed must be positive, seed nonnegative")
+        parser.error("目标数和倍率须为正，种子须非负 / episodes and speed must be positive, seed nonnegative")
     for file in (args.weights, args.urdf):
         if not file.is_file():
-            parser.error(f"file not found: {file}")
+            parser.error(f"找不到文件 / file not found: {file}")
     if args.video and args.video.exists():
-        parser.error(f"video already exists: {args.video}")
+        parser.error(f"视频文件已存在 / video already exists: {args.video}")
     try:
-        from .seeed_ik import SeeedPositionIK
+        from .pinocchio_position_ik import PinocchioPositionIK
     except ModuleNotFoundError as exc:
         if exc.name != "pinocchio":
             raise
-        parser.error("找不到 Pinocchio，请用 ./compare-ik.sh 启动，或用 PINOCCHIO_SITE 指定安装目录。")
+        parser.error("缺少 Pinocchio / Pinocchio missing · 请运行/Use ./compare-ik.sh or set PINOCCHIO_SITE")
     torch.set_num_threads(1)
     episodes = len(goals) if len(goals) > 1 else args.episodes
     if episodes is None:
         episodes = 3 if args.video else 1 if args.headless else None
     from ompl import util as ou
     ou.RNG.setSeed(max(1, args.seed))
-    pair = PairedReach(PPO.load(args.weights, device="cpu"), SeeedPositionIK(args.urdf),
+    policy = PPO.load(args.weights, device="cpu")
+    if policy.reach_task.get("arm", "rs") != config.arm:
+        parser.error("权重与配置的型号不符 / Checkpoint arm does not match the selected config")
+    pair = PairedReach(policy, PinocchioPositionIK(args.urdf, config.frame),
                        args.seed, episodes, goals, args.interactive, args.controller)
     try:
         if args.headless:
@@ -297,4 +309,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_cli(main))

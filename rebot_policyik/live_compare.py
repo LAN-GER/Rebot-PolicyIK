@@ -43,12 +43,12 @@ class LiveComparison(WindowViewer):
             self.commands = Queue()
             stream = os.fdopen(os.dup(sys.stdin.fileno()), encoding=sys.stdin.encoding or "utf-8")
             Thread(target=read_commands, args=(stream, self.commands), daemon=True).start()
-            print("当前 TCP (m)", pair.pin.env.tcp.xpos.round(5).tolist(), flush=True)
+            print("当前/Current TCP (m)", pair.pin.env.tcp.xpos.round(5).tolist(), flush=True)
             if pair.waiting:
                 self._prompt()
 
     def _prompt(self):
-        print("输入基座系绝对 X Y Z（米），q 关闭对比窗口 > ", end="", flush=True)
+        print("基座坐标/Base XYZ (m) · q 关闭/Close > ", end="", flush=True)
 
     def _input_tick(self):
         try:
@@ -62,17 +62,17 @@ class LiveComparison(WindowViewer):
             glfw.set_window_should_close(self.window, True)
             return
         if self.pair.blocked:
-            print("检测到接触。在窗口按 R 从相同起点重置，或输入 q 退出。", flush=True)
+            print("检测到接触 / Contact · R 重置/Reset · q 退出/Quit", flush=True)
         else:
             try:
                 goal = [float(v) for v in line.split()]
                 if len(goal) != 3 or not np.isfinite(goal).all():
                     raise ValueError
             except ValueError:
-                print("请输入三个有限坐标。", flush=True)
+                print("请输入三个有限坐标 / Enter 3 finite coordinates.", flush=True)
             else:
                 self.pair.retarget(goal)
-                print("目标 XYZ (m)", goal, flush=True)
+                print("目标/Target XYZ (m)", goal, flush=True)
                 return
         self._prompt()
 
@@ -84,7 +84,7 @@ class LiveComparison(WindowViewer):
         elif self.pair.interactive:
             self.pair.waiting = True
             if self.pair.blocked:
-                print("有一侧发生接触。在窗口按 R 重置，或输入 q 退出。", flush=True)
+                print("检测到接触 / Contact · R 重置/Reset · q 退出/Quit", flush=True)
             self._prompt()
         elif self._last_goal() or self.pair.blocked or (self.pair.pin.unreachable and not self.pair.sequence):
             self._paused = True

@@ -1,6 +1,6 @@
-"""Run the Seeed MIT path against memory-backed motors and a MuJoCo arm, offline."""
+"""RS 电机离线回放 / Verify the RS MIT trial with recorded encoder feedback and a MuJoCo arm."""
 
-import argparse
+from argparse import SUPPRESS
 import json
 import os
 from pathlib import Path
@@ -11,7 +11,9 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, load_config
+from rebot_policyik_sdk.cli import CommandParser, run_cli, short_reason
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, config_path, load_config
+from . import __version__
 from .servo_io import CONTROL_DT
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,13 +58,14 @@ def export_actor(weights, output):
     with torch.inference_mode():
         np.testing.assert_allclose(actor(torch.from_numpy(batch)).numpy(),
                                    ppo.predict(batch, deterministic=True)[0], atol=1e-6, rtol=0)
-    meta = dict(low=env.low.tolist(), high=env.high.tolist(), fk_checks=checks)
-    torch.jit.save(actor, str(output), _extra_files={"rs.json": json.dumps(meta)})
+    meta = dict(arm=env.arm, low=env.low.tolist(), high=env.high.tolist(), fk_checks=checks)
+    torch.jit.save(actor, str(output), _extra_files={f"{env.arm}.json": json.dumps(meta)})
     env.close()
 
 
 def sdk_worker(actor_path, capture_path, config_path):
-    from .seeed_controller import JOINTS, RS_CONFIG, SeeedPolicyIK
+    from rebot_policyik_sdk.hardware_config import JOINTS, RS_CONFIG
+    from .rs_mit_trial import RSMITTrial
     import torch
 
     torch.set_num_threads(1)
@@ -93,8 +96,8 @@ def sdk_worker(actor_path, capture_path, config_path):
     now = sample[0]
     holds = []
     def make_control():
-        return SeeedPolicyIK(actor_path, lambda: sample, sample[1],
-                             lambda arm, dt, reason: holds.append(reason), clock=lambda: now, config=cfg)
+        return RSMITTrial(actor_path, lambda: sample, sample[1],
+                          lambda arm, dt, reason: holds.append(reason), clock=lambda: now, config=cfg)
 
     control = make_control()
     rejected = {name: 0 for name in JOINTS}
@@ -247,7 +250,7 @@ def simulate(worker, from_capture):
 
 def run_rehearsal(capture, actor, config, sdk_python, *, from_capture):
     child_env = dict(os.environ, PYTHONPATH=str(ROOT))
-    cmd = [str(sdk_python), "-m", "rebot_policyik.verify_seeed", "--worker", str(actor.resolve()),
+    cmd = [str(sdk_python), "-m", "rebot_policyik.verify_rs_mit", "--worker", str(actor.resolve()),
            "--capture", str(capture.resolve()), "--config", str(config.resolve())]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=child_env) as worker:
         try:
@@ -271,15 +274,18 @@ def trajectory_checks(trace, fault, rate):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--weights", type=Path, default=RUN / "policy.zip")
-    parser.add_argument("--capture", type=Path, default=RUN / "first-hardware-shadow.json")
-    parser.add_argument("--from-capture", action="store_true", help="Use the last measured pose and enforce limits on every captured frame")
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--sdk-python", type=Path, default=ROOT / ".venv-hardware/bin/python")
-    parser.add_argument("--save-actor", type=Path, help="Keep the verified TorchScript actor for the SDK runtime")
-    parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
+    parser = CommandParser(training_version=__version__, description=__doc__)
+    parser.add_argument("--weights", type=Path, default=RUN / "policy.zip", help="PPO 权重 / PPO checkpoint")
+    parser.add_argument("--capture", type=Path, default=RUN / "first-hardware-shadow.json", help="编码器记录 / Encoder capture JSON")
+    parser.add_argument("--from-capture", action="store_true", help="从末帧姿态回放并逐帧检查限位 / Use the last measured pose and enforce limits on every captured frame")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="机械臂配置 / Arm profile YAML")
+    parser.add_argument("--sdk-python", type=Path, default=ROOT / ".venv-hardware/bin/python", help="SDK 解释器 / SDK Python")
+    parser.add_argument("--save-actor", type=Path, help="保存已验证的推理权重 / Keep the verified TorchScript actor for the SDK runtime")
+    parser.add_argument("--worker", type=Path, help=SUPPRESS)
     args = parser.parse_args()
+    args.config = config_path(args.config)
+    if load_config(args.config).arm != "rs":
+        parser.error("请选择 RS 配置 / This RS diagnostic requires the RS device profile")
     if args.worker:
         sdk_worker(args.worker, args.capture, args.config)
         return
@@ -288,20 +294,19 @@ def main():
         export_actor(args.weights, actor)
         setup, trace, fault = run_rehearsal(args.capture, actor, args.config, args.sdk_python,
                                             from_capture=args.from_capture)
-        print(f"编码器回放 {setup['recorded_frames']} 帧，各轴越界帧数 {setup['rejected']}。"
-              f"内存电机收到 {setup['proposals']} 组回放指令。")
+        print(f"编码器帧/Encoder frames {setup['recorded_frames']} · 模拟指令/Mock commands {setup['proposals']}")
         for item in setup["outside_joint_details"]:
-            print(f"J{item['joint']} 实测 {item['measured_deg']}°，允许 {item['allowed_deg']}°。")
+            print(f"J{item['joint']} 实测/Measured {item['measured_deg']}° · 允许/Allowed {item['allowed_deg']}°。")
         for item in setup["tolerated_zero_readings"]:
-            print(f"J{item['joint']} 有 {item['frames']} 帧在零位反馈容差内，"
-                  f"最低 {item['min_reading_deg']:.5f}°，关节指令下限 {item['reference_min_deg']:g}°。")
+            print(f"J{item['joint']} 零位容差内/Within zero tolerance {item['frames']} · "
+                  f"最低/Min {item['min_reading_deg']:.5f}°，参考下限/Reference min {item['reference_min_deg']:g}°。")
         if trace:
-            start = "实测起点" if args.from_capture else "训练起点"
-            print(f"仿真{start} +Z 5 mm，{len(trace)} 次六轴 MIT 输出。"
-                  f"末帧位移 {np.round(trace[-1]['xyz_displacement_mm'], 3).tolist()} mm。")
+            start = "实测起点/Measured start" if args.from_capture else "训练起点/Training start"
+            print(f"{start} · +Z 5 mm · 模拟指令/Mock commands {len(trace)} · "
+                  f"末帧位移/Final displacement {np.round(trace[-1]['xyz_displacement_mm'], 3).tolist()} mm。")
         checks = trajectory_checks(trace, fault, setup["rate"])
         if not all(checks.values()):
-            print(f"SDK 仿真未通过。{fault or checks}")
+            print("仿真失败/Replay failed ·", short_reason(fault or ", ".join(k for k, v in checks.items() if not v)))
             raise SystemExit(2)
         if args.save_actor:
             with args.save_actor.open("xb") as dest:
@@ -309,4 +314,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_cli(main))

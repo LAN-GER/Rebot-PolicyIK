@@ -1,7 +1,7 @@
-"""Six-axis SocketCAN transport using the project's RS configuration and MotorBridge."""
+"""Six-axis MotorBridge transport for RobStride SocketCAN and the Damiao serial bridge."""
 
 import socket
-from time import monotonic
+from time import monotonic, sleep
 
 import numpy as np
 from motorbridge import Controller, Mode
@@ -14,16 +14,22 @@ from .servo_io import CONTROL_DT
 class RSBus:
     def __init__(self, config=None):
         config = load_config() if config is None else config
+        self.config = config
         self.joints = config.joints
         self.channel, self.rate = config.channel, config.rate
         self.bus = self.claim = None
         self.motors, self.enabled = [], []
         self.sequences = None
+        self.repeated_joint = None
+        self.sample_times = None
 
     def connect(self):
         # Competing instances of this SDK cannot claim the same SocketCAN channel.
         self.claim = socket.socket(socket.AF_UNIX)
         self.claim.bind("\0rebot-policyik:" + self.channel)
+        self._open_motors()
+
+    def _open_motors(self):
         self.bus = Controller(self.channel)
         for j in self.joints:
             self.motors.append(self.bus.add_robstride_motor(j.motor_id, j.feedback_id, j.model))
@@ -78,8 +84,9 @@ class RSBus:
     def feedback(self, *, after=None):
         self.bus.poll_feedback_once()
         stamp = monotonic()
-        positions, velocities, torques, sequences = [], [], [], []
-        for m, j in zip(self.motors, self.joints):
+        positions, velocities, torques, sequences, times = [], [], [], [], []
+        self.repeated_joint = None
+        for i, (m, j) in enumerate(zip(self.motors, self.joints)):
             sampled_at = monotonic()
             snap = m.get_state_snapshot()
             state = m.get_state()  # motorbridge 0.6 snapshots omit the decoded fault bits.
@@ -89,15 +96,31 @@ class RSBus:
                 if after is not None:
                     continue  # During the handoff the first streamed frame can still be in flight.
                 raise RuntimeError(f"Missing or stale feedback from {j.name}")
-            stamp = min(stamp, sampled_at - snap.feedback_age_s)
+            sample_time = sampled_at - snap.feedback_age_s
+            if after is not None and sample_time <= after:
+                continue
+            if self.sequences is not None:
+                if snap.feedback_sequence < self.sequences[i]:
+                    raise RuntimeError(f"Feedback sequence went backwards on {j.name}")
+                if snap.feedback_sequence == self.sequences[i]:
+                    self.repeated_joint = j.name
+                    sample_time = min(sample_time, self.sample_times[i])
+                    if after is not None and sample_time <= after:
+                        continue
+                    self.require_fresh(sample_time, f"Repeated feedback on {j.name}")
+            if self.config.arm == "dm":
+                expected_status = int(m in self.enabled)
+                if snap.state.status_code != expected_status:
+                    raise RuntimeError(f"{j.name} DM status {snap.state.status_code}, expected {expected_status}")
+            times.append(sample_time)
+            stamp = min(stamp, sample_time)
             positions.append(snap.state.pos)
             velocities.append(getattr(snap.state, "vel", None))
             torques.append(getattr(snap.state, "torq", np.nan))
             sequences.append(snap.feedback_sequence)
         if after is not None and (len(positions) != len(self.joints) or stamp <= after):
             return None
-        if self.sequences is not None and any(a <= b for a, b in zip(sequences, self.sequences)):
-            raise RuntimeError("Not all six RS feedback sequences advanced")
+        self.sample_times = times
         self.torques = np.asarray(torques, dtype=float)
         self.sequences = sequences
         motor_velocity = np.asarray(velocities, dtype=float)
@@ -125,5 +148,28 @@ class RSBus:
         self.enabled.clear()
         self.motors.clear()
         self.bus = self.claim = self.sequences = None
+        self.sample_times = self.repeated_joint = None
         if errors:
-            raise RuntimeError("RS shutdown failed: " + ", ".join(errors))
+            raise RuntimeError(f"{self.config.arm.upper()} shutdown failed: " + ", ".join(errors))
+
+
+class DMBus(RSBus):
+    """DM serial bridge. Takeover uses timestamped DM state replies at every stage."""
+
+    def _open_motors(self):
+        self.bus = Controller.from_dm_serial(self.channel, 921600)
+        for j in self.joints:
+            self.motors.append(self.bus.add_damiao_motor(j.motor_id, j.feedback_id, j.model))
+
+    def measured_start(self, readers, stage):
+        requested = monotonic()
+        for motor in self.motors:
+            motor.request_feedback()
+        while monotonic() - requested < 2 * CONTROL_DT:
+            sample = self.feedback(after=requested)
+            if sample is not None:
+                stamp, q, _ = sample
+                self.require_fresh(stamp, stage)
+                return stamp, q
+            sleep(.001)
+        raise RuntimeError(f"{stage}: no fresh six-axis DM position feedback")

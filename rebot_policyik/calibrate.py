@@ -4,7 +4,7 @@ import mujoco
 import numpy as np
 import torch
 
-from .env import CONTROL_DT, CONTROL_SUBSTEPS, DEFAULT_START_DEG, GRIPPER_OPENING, ReachEnv
+from .env import CONTROL_DT, CONTROL_SUBSTEPS, ReachEnv
 
 
 def _features(angles):
@@ -38,9 +38,7 @@ def _motion_fit(env, center):
 def _velocity_after_step(env, q, velocity, increment):
     mujoco.mj_resetData(env.model, env.data)
     env.data.qpos[env.q_idx] = q
-    for name in ("joint7", "joint_left", "joint_right"):
-        env.data.joint(name).qpos[0] = GRIPPER_OPENING
-    env.data.actuator("joint7_servo").ctrl[0] = GRIPPER_OPENING
+    env.reset_gripper()
     env.data.qvel[env.v_idx] = velocity
     env.data.ctrl[env.servos] = q + increment
     mujoco.mj_forward(env.model, env.data)
@@ -80,13 +78,13 @@ def _response_fit(env, center):
     return coefficients
 
 
-def calibrate(servo):
-    env = ReachEnv()
+def calibrate(servo, arm="rs"):
+    env = ReachEnv(arm=arm)
     try:
         env.reset(seed=0)
         if not np.isclose(CONTROL_DT, env.model.opt.timestep * CONTROL_SUBSTEPS):
             raise ValueError("Servo calibration needs a matching control period")
-        center = np.deg2rad(DEFAULT_START_DEG)
+        center = np.deg2rad(env.nominal_deg)
         coeff = np.column_stack((_motion_fit(env, center), _response_fit(env, center)))
         scale = (env.high[:5] - env.low[:5]) / 2
         offset = (env.high[:5] + env.low[:5]) / 2 - center[:5]

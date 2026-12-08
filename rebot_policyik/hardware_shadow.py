@@ -1,6 +1,5 @@
-"""Evaluate a PolicyIK proposal from real RS encoders without issuing motor setpoints."""
+"""编码器只读预检 / Evaluate a PolicyIK proposal from real B601 encoders without issuing motor setpoints."""
 
-import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -12,20 +11,20 @@ import mujoco
 import numpy as np
 import torch
 
-from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
+from rebot_policyik_sdk.cli import CommandParser, run_cli, short_reason
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, config_path, load_config
 from rebot_policyik_sdk.servo_io import DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG, add_zero_tolerance_arguments
-from .env import CONTROL_DT, HORIZON, MODEL_PATH
-from .verify_seeed import export_actor, trajectory_checks
+from . import __version__
+from .env import CONTROL_DT, HORIZON, _model, bundled_checkpoint
+from .verify_rs_mit import export_actor, trajectory_checks
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MODEL = ROOT / "runs/rs-servo-16k/policy.zip"
-DEFAULT_ACTOR = ROOT / "rebot_policyik_sdk/b601_rs.pt"
 READER_PYTHON = ROOT / ".venv-hardware/bin/python"
 OFFSET = np.array([0., 0., .005])  # requested first trial, in base-frame metres
 
 
 def read_shadow(config, reader):
-    model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
+    model = _model(load_config(config).arm)
     data = mujoco.MjData(model)
     indices = [model.joint(f"joint{i}").qposadr[0] for i in range(1, 7)]
     samples = []
@@ -83,27 +82,35 @@ def evaluate_capture(live, config, reader, actor, *, j2_zero_tolerance_deg=DEFAU
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--weights", type=Path, default=DEFAULT_MODEL)
-    parser.add_argument("--actor", type=Path, help="TorchScript actor used by the hardware SDK")
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--reader-python", type=Path, default=READER_PYTHON)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--from-capture", type=Path, help="offline replay of an existing encoder capture")
+    parser = CommandParser(training_version=__version__, description=__doc__)
+    parser.add_argument("--weights", type=Path, help="回放用 PPO 权重 / optional PPO checkpoint to export for this replay")
+    parser.add_argument("--actor", type=Path, help="真机推理权重 / TorchScript actor used by the hardware SDK")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="机械臂配置 / Arm profile YAML")
+    parser.add_argument("--reader-python", type=Path, default=READER_PYTHON, help="硬件解释器 / Hardware Python")
+    parser.add_argument("--output", type=Path, required=True, help="新报告路径 / New report path")
+    parser.add_argument("--from-capture", type=Path, help="离线回放编码器记录 / offline replay of an existing encoder capture")
     add_zero_tolerance_arguments(parser)
+    parser.add_argument("--json", action="store_true", help="向标准输出写 JSON / Write summary JSON to stdout")
     args = parser.parse_args()
+    args.config = config_path(args.config)
+    profile = load_config(args.config)
+    if args.actor and args.weights:
+        parser.error("权重参数二选一 / Choose either --actor or --weights")
     if args.output.exists():
-        parser.error("Choose a new report path")
+        parser.error("请选择新的报告路径 / Choose a new report path")
     torch.set_num_threads(1)
     if args.from_capture:
-        live = json.loads(args.from_capture.read_text())["live_shadow"]
+        capture = json.loads(args.from_capture.read_text())
+        if capture.get("arm", "rs") != profile.arm:
+            parser.error("采样和配置的型号不符 / Encoder capture does not match the selected arm")
+        live = capture["live_shadow"]
         if len(live) != HORIZON:
-            parser.error("Expected 120 encoder samples")
+            parser.error("需要 120 帧编码器数据 / Expected 120 encoder samples")
     else:
         live = read_shadow(args.config, args.reader_python)
     with TemporaryDirectory() as tmp:
-        actor = args.actor or DEFAULT_ACTOR
-        if args.actor is None and args.weights.resolve() != DEFAULT_MODEL.resolve():
+        actor = args.actor or profile.actor
+        if args.weights is not None:
             actor = Path(tmp) / "actor.pt"
             export_actor(args.weights, actor)
         summary, simulated = evaluate_capture(live, args.config, args.reader_python, actor,
@@ -111,18 +118,45 @@ def main():
                                               j3_zero_tolerance_deg=args.j3_zero_tolerance_deg)
         actor_digest = hashlib.sha256(actor.read_bytes()).hexdigest()
     args.output.parent.mkdir(parents=True,exist_ok=True)
-    report = dict(encoder_source=str(args.from_capture) if args.from_capture else "live", timestamp=time.time(), policy_sha256=hashlib.sha256(args.weights.read_bytes()).hexdigest(),
+    weights = args.weights or (None if args.actor else bundled_checkpoint(profile.arm))
+    report = dict(arm=profile.arm, encoder_source=str(args.from_capture) if args.from_capture else "live", timestamp=time.time(), policy_sha256=hashlib.sha256(weights.read_bytes()).hexdigest() if weights and weights.is_file() else None,
                   rehearsal_actor_sha256=actor_digest,
-                  rehearsal_model="installed hybrid SDK / RRT-Connect + PolicyIK, project RS MIT config, MuJoCo plant",
+                  rehearsal_model="installed hybrid SDK / RRT-Connect + PolicyIK, project MIT config, MuJoCo plant",
                   offset_m=OFFSET.tolist(), summary=summary, live_shadow=live,
                   simulated_from_last_measurement=simulated)
     payload = json.dumps(report, allow_nan=False)
     with args.output.open("x") as out:
         out.write(payload)
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False))
+    else:
+        status = "通过/Passed" if summary["passed"] else "失败/Failed"
+        print(f"预检/Preflight {status} · 采样/Samples {len(live)} · 真机指令/Physical setpoints 0")
+        failed = [name for name, passed in summary["checks"].items() if not passed]
+        if failed:
+            labels = {
+                "joints_within_feedback_limits": "关节反馈/Joint limits",
+                "read_sweeps_within_period": "读取时长/Read time",
+                "samples_within_two_periods": "采样间隔/Sample interval",
+                "sdk_rehearsal_complete": "回放完成/Replay completion",
+                "no_model_contact": "碰撞/Contact",
+                "no_downward_excursion_over_1mm": "下沉/Downward travel",
+                "no_upward_excursion_over_6mm": "上移/Upward travel",
+                "lateral_excursion_within_2mm": "侧移/Lateral travel",
+                "final_second_within_1mm": "末段误差/Final error",
+            }
+            print("未通过/Failed ·", ", ".join(labels[name] for name in failed))
+        for axis in summary["outside_joint_details"]:
+            low, high = axis["measured_deg"]
+            allowed_low, allowed_high = axis["allowed_deg"]
+            print(f"J{axis['joint']} 实测/Measured {low:.3f}…{high:.3f}° · "
+                  f"允许/Allowed {allowed_low:.3f}…{allowed_high:.3f}°")
+        if summary["sdk_rehearsal_fault"]:
+            print("回放故障/Replay fault ·", short_reason(summary["sdk_rehearsal_fault"]))
+        print("报告/Report ·", args.output)
     if not summary["passed"]:
         raise SystemExit(2)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_cli(main))

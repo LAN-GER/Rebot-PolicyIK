@@ -17,11 +17,11 @@ class IKResult:
     iterations: int
 
 
-class SeeedPositionIK:
-    def __init__(self, urdf):
+class PinocchioPositionIK:
+    def __init__(self, urdf, frame="gripper_end"):
         self.model = pin.buildModelFromUrdf(str(Path(urdf)))
         self.data = self.model.createData()
-        self.frame = self.model.getFrameId("gripper_end")
+        self.frame = self.model.getFrameId(frame)
         self.count = 6
         chain = []
         if self.frame < self.model.nframes:
@@ -31,9 +31,9 @@ class SeeedPositionIK:
                 jid = self.model.parents[jid]
         names = [f"joint{i}" for i in range(1, 7)]
         if chain[::-1] != names or list(self.model.names[1:7]) != names:
-            raise ValueError("Expected the B601-RS six-axis chain to gripper_end")
+            raise ValueError(f"Expected the six-axis chain to {frame}")
         if any(j.nq != 1 or j.nv != 1 for j in self.model.joints[1:]):
-            raise ValueError("The RS comparison baseline requires scalar joints")
+            raise ValueError("The comparison baseline requires scalar joints")
 
     def align_limits(self, environments):
         env = environments[0]
@@ -55,7 +55,7 @@ class SeeedPositionIK:
         q[:self.count] = env.data.qpos[env.q_idx]
         pin.framesForwardKinematics(self.model, self.data, q)
         if np.linalg.norm(self.data.oMf[self.frame].translation - env.tcp.xpos) > 1e-5:
-            raise ValueError("Seeed gripper_end and MuJoCo TCP disagree at the starting pose")
+            raise ValueError("Seeed end-effector and MuJoCo TCP disagree at the starting pose")
         return self.solve_position(q, env.goal)
 
     def solve_position(self, q, goal):

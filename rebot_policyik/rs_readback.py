@@ -1,4 +1,4 @@
-"""Read fresh RS position registers with the project hardware configuration, writing JSON lines only."""
+"""Read fresh B601 joint positions with the project hardware configuration, writing JSON lines only."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import time
 
+from rebot_policyik_sdk.cli import run_cli
 from motorbridge import Controller
 from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, load_config
 
@@ -16,6 +17,22 @@ def main():
     p.add_argument("--samples", type=int, required=True)
     args = p.parse_args()
     cfg = load_config(args.config)
+
+    if cfg.arm == "dm":
+        from rebot_policyik_sdk.rs_bus import DMBus
+        bus = DMBus(cfg)
+        try:
+            bus.connect()
+            deadline = time.monotonic()
+            for _ in range(args.samples):
+                time.sleep(max(0, deadline - time.monotonic()))
+                start = time.monotonic()
+                stamp, q = bus.measured_start(None, "DM read-only capture")
+                print(json.dumps(dict(t=stamp, read_s=time.monotonic()-start, q_rad=q.tolist())), flush=True)
+                deadline = max(deadline + 1/30, time.monotonic())
+        finally:
+            bus.close()
+        return
 
     controllers, motors = [], []
     try:
@@ -45,4 +62,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_cli(main))

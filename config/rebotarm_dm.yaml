@@ -1,0 +1,14 @@
+# 达妙 MIT 串口桥（921600 波特） / Damiao MIT over the Seeed DM serial bridge (921600 baud).
+arm: dm
+channel: /dev/ttyACM0
+rate: 500
+home_deg: [0, -1, -1, 0, 0, 0]
+urdf: ../models/dm/b601_dm.urdf
+end_effector_frame: end_link
+joints:
+  - {name: joint1, motor_id: 0x01, feedback_id: 0x11, model: 4340P, kp: 120, kd: 8}
+  - {name: joint2, motor_id: 0x02, feedback_id: 0x12, model: 4340P, kp: 120, kd: 8}
+  - {name: joint3, motor_id: 0x03, feedback_id: 0x13, model: 4340P, kp: 120, kd: 8}
+  - {name: joint4, motor_id: 0x04, feedback_id: 0x14, model: "4310", kp: 18, kd: 2}
+  - {name: joint5, motor_id: 0x05, feedback_id: 0x15, model: "4310", kp: 18, kd: 2}
+  - {name: joint6, motor_id: 0x06, feedback_id: 0x16, model: "4310", kp: 18, kd: 2}

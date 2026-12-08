@@ -1,7 +1,6 @@
 """Run the installed hardware SDK against an in-memory MIT plant. No CAN transport."""
 
 import json
-from importlib.metadata import version
 from pathlib import Path
 import sys
 from time import monotonic, sleep
@@ -9,8 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from rebot_policyik_sdk import PolicyIK
-from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
+from rebot_policyik_sdk import PolicyIK, __version__
+from rebot_policyik_sdk.cli import quiet_planner, run_cli
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, load_config
 from rebot_policyik_sdk.policy import JOINTS
 from rebot_policyik_sdk.servo_io import DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
 import mujoco
@@ -18,8 +18,10 @@ import numpy as np
 
 
 class Plant:
-    def __init__(self, start, offset, rate):
-        xml = Path(__file__).resolve().parents[1] / "models/reach.xml"
+    def __init__(self, start, offset, rate, config=None):
+        xml = Path(__file__).resolve().parents[1] / "models/rs/reach.xml"
+        if config is not None and config.arm == "dm":
+            xml = config.collision_model
         self.model = m = mujoco.MjModel.from_xml_path(str(xml))
         self.data = d = mujoco.MjData(m)
         self.ids = [m.actuator(name + "_servo").id for name in JOINTS]
@@ -27,9 +29,10 @@ class Plant:
         m.opt.timestep = 1 / rate
         m.actuator_ctrllimited[self.ids] = False
         d.qpos[self.idx] = start
-        for name in ("joint7", "joint_left", "joint_right"):
-            d.joint(name).qpos[0] = .02
-        d.actuator("joint7_servo").ctrl[0] = .02
+        if config is None or config.arm == "rs":
+            for name in ("joint7", "joint_left", "joint_right"):
+                d.joint(name).qpos[0] = .02
+            d.actuator("joint7_servo").ctrl[0] = .02
         mujoco.mj_forward(m, d)
         self.offset = offset
         self.references = np.asarray(start).copy()
@@ -61,12 +64,16 @@ class MemoryMotor:
     def __init__(self, plant, index):
         self.plant, self.i = plant, index
         self.sequence = 0
+        self.enabled = False
+
+    def request_feedback(self):
+        self.sequence += 1
 
     def robstride_get_param_f32(self, register, timeout):
         return self.plant.data.qpos[self.plant.idx[self.i]] + self.plant.offset[self.i]
 
     def get_state(self):
-        return SimpleNamespace(pos=self.robstride_get_param_f32(0x7019, 100), fault_code=0)
+        return SimpleNamespace(pos=self.robstride_get_param_f32(0x7019, 100), status_code=int(self.enabled), fault_code=0)
 
     def get_state_snapshot(self):
         return SimpleNamespace(state=self.get_state(), feedback_age_s=0., feedback_sequence=self.sequence)
@@ -78,14 +85,14 @@ class MemoryMotor:
         pass
 
     def enable(self):
-        pass
+        self.enabled = True
 
     def send_mit(self, pos, vel, kp, kd, tau):
         self.sequence += 1
         self.plant.send(self.i, pos, vel, kp, kd, tau)
 
     def disable(self):
-        pass
+        self.enabled = False
 
     def close(self):
         pass
@@ -111,19 +118,22 @@ def replay(samples, actor, *, config_path=DEFAULT_CONFIG, j2_zero_tolerance_deg=
                                   feedback_min_deg=float(np.rad2deg(policy.feedback_low[i])),
                                   reference_min_deg=float(np.rad2deg(policy.low[i]))))
     rate = arm._bus.rate
-    setup = dict(controller=arm.controller_name, sdk_version=version("rebot-policyik-sdk"), rate=rate,
+    setup = dict(controller=arm.controller_name, sdk_version=__version__, rate=rate,
                  j2_zero_tolerance_deg=float(np.rad2deg(policy.low[1] - policy.feedback_low[1])),
                  j3_zero_tolerance_deg=float(np.rad2deg(policy.low[2] - policy.feedback_low[2])),
                  outside_joint_details=details, tolerated_zero_readings=tolerated)
     if details:
         return setup, [], "measured_joints_outside_limits"
     start = np.clip(readings[-1], policy.low, policy.high)
-    plant = Plant(start, readings[-1] - start, rate)
+    config = load_config(config_path)
+    plant = Plant(start, readings[-1] - start, rate, config)
     fault = None
     arm._bus.channel = "shadow-" + uuid4().hex
     with patch("rebot_policyik_sdk.rs_bus.Controller") as bus:
         handles = {j.motor_id: motor for j, motor in zip(arm._bus.joints, plant.handles)}
-        bus.return_value.add_robstride_motor.side_effect = lambda i, host, model: handles[i]
+        add = (bus.from_dm_serial.return_value.add_damiao_motor if config.arm == "dm"
+               else bus.return_value.add_robstride_motor)
+        add.side_effect = lambda i, host, model: handles[i]
         try:
             arm.start()
             goal = np.asarray(arm.get_position()) + [0, 0, .005]
@@ -147,10 +157,15 @@ def replay(samples, actor, *, config_path=DEFAULT_CONFIG, j2_zero_tolerance_deg=
     return setup, plant.trace[:round(4*rate)], fault
 
 
-if __name__ == "__main__":
+def main():
+    quiet_planner()
     source, actor, output, config_path = map(Path, sys.argv[1:])
     capture = json.loads(source.read_text())
     result = replay(capture["live_shadow"], actor, config_path=config_path,
                     j2_zero_tolerance_deg=capture.get("j2_zero_tolerance_deg", DEFAULT_J2_ZERO_DEG),
                     j3_zero_tolerance_deg=capture.get("j3_zero_tolerance_deg", DEFAULT_J3_ZERO_DEG))
     output.write_text(json.dumps(result, allow_nan=False))
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_cli(main))

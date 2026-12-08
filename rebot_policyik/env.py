@@ -1,4 +1,4 @@
-"""Goal-conditioned, position-only PolicyIK task for the MuJoCo B601-RS."""
+"""Goal-conditioned, position-only PolicyIK task for the MuJoCo B601."""
 
 from collections import deque
 from copy import copy
@@ -13,7 +13,7 @@ import numpy as np
 from .servo_io import APPROACH_TOLERANCE, CONTROL_DT, observation, reference_step_limit
 
 
-MODEL_PATH = Path(__file__).resolve().parents[1] / "models" / "reach.xml"
+MODELS = Path(__file__).resolve().parents[1] / "models"
 DEFAULT_START_DEG = (0, 80, 75, 0, 0, 0)
 # Training workspace in joint space, centered on the nominal posture.
 GOAL_SPREAD_DEG = (32, 18, 20, 12, 20, 10)
@@ -23,17 +23,33 @@ HORIZON = 120
 GRIPPER_OPENING = 0.02
 
 
+def bundled_checkpoint(arm):
+    return MODELS / arm / {"rs": "b601_rs_ppo.zip", "dm": "b601_dm_ppo.zip"}[arm]
+
+
+def scene_path(arm):
+    return MODELS / arm / {"rs": "reach.xml", "dm": "dm_arm.xml"}[arm]
+
+
 def require_display():
     import glfw
+    import warnings
 
-    if not glfw.init():
-        raise RuntimeError("MuJoCo 无法打开图形桌面。请在桌面终端运行。训练时也可使用 --tensorboard 查看曲线。")
+    # A missing graphical display is reported once by the operator command.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=glfw.GLFWError,
+                                message=r".*(DISPLAY environment variable is missing|Failed to open display)")
+        available = glfw.init()
+    if not available:
+        raise RuntimeError("MuJoCo 无法打开窗口，请在图形桌面运行 / Run in a graphical session. 无窗口训练 / Headless training: --tensorboard")
 
 
-@lru_cache(maxsize=1)
-def _model():
+@lru_cache(maxsize=2)
+def _model(arm="rs"):
     # Only MjData (including the goal marker) changes between environments.
-    return mujoco.MjModel.from_xml_path(str(MODEL_PATH))
+    if arm not in ("rs", "dm"):
+        raise ValueError(f"Unknown B601 arm: {arm}")
+    return mujoco.MjModel.from_xml_path(str(scene_path(arm)))
 
 
 def _vector(value, size, name):
@@ -48,9 +64,9 @@ class ReachEnv(gym.Env):
 
     metadata = {"render_modes": ["human"], "render_fps": 30}
 
-    def __init__(self, start_deg=DEFAULT_START_DEG, goal_xyz=None, tolerance=0.01,
+    def __init__(self, start_deg=None, goal_xyz=None, tolerance=0.01,
                  render_mode=None, capture_qpos=False, precision=False, servo_feedback=False,
-                 comparison_servo=False):
+                 comparison_servo=False, arm="rs"):
         super().__init__()
         if not np.isfinite(tolerance) or tolerance <= 0:
             raise ValueError("tolerance must be a positive distance in meters")
@@ -60,7 +76,9 @@ class ReachEnv(gym.Env):
         self.capture_qpos = capture_qpos
         self.viewer = None
         self.window_closed = False
-        self.model = copy(_model()) if comparison_servo else _model()
+        self.arm = arm
+        self.nominal_deg = DEFAULT_START_DEG if arm == "rs" else (0, -80, -75, 0, 0, 0)
+        self.model = copy(_model(arm)) if comparison_servo else _model(arm)
         self.data = mujoco.MjData(self.model)
         self.tcp = self.data.site("tcp")
         self.marker = self.model.body("goal").mocapid[0]
@@ -75,7 +93,7 @@ class ReachEnv(gym.Env):
             self.model.actuator_ctrllimited[self.servos] = False
         self.low, self.high = np.array([j.range for j in joints]).T
         self.command_low, self.command_high = self.low, self.high
-        self.start = self._start(start_deg)
+        self.start = self._start(self.nominal_deg if start_deg is None else start_deg)
         self.fixed_goal = None if goal_xyz is None else _vector(goal_xyz, 3, "goal_xyz")
         self.tolerance = tolerance
         self.precision = precision
@@ -91,18 +109,24 @@ class ReachEnv(gym.Env):
     def _start(self, degrees):
         q = np.deg2rad(_vector(degrees, 6, "start_deg"))
         if np.any(q < self.low - 1e-9) or np.any(q > self.high + 1e-9):
-            raise ValueError("start_deg exceeds the B601-RS joint limits")
+            raise ValueError("start_deg exceeds the selected arm joint limits")
         return np.clip(q, self.low, self.high)
 
     def _sample_goal(self):
         # FK is used solely at reset. Discard the sampled joint solution.
         for _ in range(100):
-            degrees = DEFAULT_START_DEG + self.np_random.uniform(-1, 1, 6) * GOAL_SPREAD_DEG
+            degrees = self.nominal_deg + self.np_random.uniform(-1, 1, 6) * GOAL_SPREAD_DEG
             self.data.qpos[self.q_idx] = np.deg2rad(degrees)
             mujoco.mj_forward(self.model, self.data)
             if self.data.ncon == 0 and self.tcp.xpos[2] > 0.05:
                 return self.tcp.xpos.copy()
-        raise RuntimeError("Could not sample a contact-free RS target")
+        raise RuntimeError("Could not sample a contact-free target")
+
+    def reset_gripper(self):
+        if self.arm == "rs":
+            for name in ("joint7", "joint_left", "joint_right"):
+                self.data.joint(name).qpos[0] = GRIPPER_OPENING
+            self.data.actuator("joint7_servo").ctrl[0] = GRIPPER_OPENING
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
@@ -110,9 +134,7 @@ class ReachEnv(gym.Env):
         start = self._start(options["start_deg"]) if "start_deg" in options else self.start
         goal = options.get("goal_xyz", self.fixed_goal)
         mujoco.mj_resetData(self.model, self.data)
-        for name in ("joint7", "joint_left", "joint_right"):
-            self.data.joint(name).qpos[0] = GRIPPER_OPENING
-        self.data.actuator("joint7_servo").ctrl[0] = GRIPPER_OPENING
+        self.reset_gripper()
         if goal is None:
             goal = self._sample_goal()
         self.data.qpos[self.q_idx] = start

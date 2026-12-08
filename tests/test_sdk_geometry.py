@@ -11,8 +11,8 @@ class PackagedCollisionModel(unittest.TestCase):
         import rebot_policyik_sdk
 
         root = Path(__file__).resolve().parents[1]
-        source = mujoco.MjModel.from_xml_path(str(root / "models/reach.xml"))
-        packed = mujoco.MjModel.from_xml_path(str(Path(rebot_policyik_sdk.__file__).with_name("rs_collision.xml")))
+        source = mujoco.MjModel.from_xml_path(str(root / "models/rs/reach.xml"))
+        packed = mujoco.MjModel.from_xml_path(str(Path(rebot_policyik_sdk.__file__).parent / "models/rs/rs_collision.xml"))
         ref, test = mujoco.MjData(source), mujoco.MjData(packed)
         q = [.42409, 2.39131, 1.89535, -.93546, 1.20349, -.27032]
         ref.qpos[:6] = test.qpos[:6] = q

@@ -9,7 +9,7 @@ import unittest
 
 import numpy as np
 
-from rebot_policyik_sdk import ControlFault, HomeHoldingError, PolicyIK
+from rebot_policyik_sdk import ControlFault, HomeHoldingError, MotionRejected, PolicyIK, PositionHoldingError
 from rebot_policyik_sdk.motion import JointSegment
 from rebot_policyik_sdk.servo_io import CONTROL_DT
 
@@ -64,7 +64,7 @@ class PolicyIKTest(TestCase):
         fake = mock.Mock()
         fake.add_robstride_motor.side_effect = lambda i, host, model: self.motors[i-1]
         self.transport = self.enter_patch(mock.patch("rebot_policyik_sdk.rs_bus.Controller", return_value=fake))
-        self.ctrl = PolicyIK()
+        self.ctrl = PolicyIK(config_path="rebotarm_rs.yaml")
         self.ctrl._bus.channel = f"memory-{uuid4().hex}"
         self.addCleanup(self.cleanup_controller)
 
@@ -79,7 +79,7 @@ class PolicyIKTest(TestCase):
             pass
 
     def test_two_targets_and_timeout(self):
-        self.ctrl = PolicyIK(max_joint_speed=np.deg2rad(15.), max_home_speed=np.deg2rad(15.))
+        self.ctrl = PolicyIK(config_path="rebotarm_rs.yaml", max_joint_speed=np.deg2rad(15.), max_home_speed=np.deg2rad(15.))
         self.ctrl._bus.channel = f"memory-{uuid4().hex}"
         self.motors[1].pos, self.motors[2].pos = np.deg2rad([80., 75.])
         self.transport.assert_not_called()
@@ -300,12 +300,15 @@ class PolicyIKTest(TestCase):
     def test_zero_feedback_and_all_mit_position_targets(self):
         self.motors[1].pos = np.deg2rad(-.05)
         self.motors[2].pos = np.deg2rad(-.01953)
-        for m in self.motors[1:3]:
-            m.send_mit = mock.Mock(wraps=m.send_mit)
+        commands = [[], []]
+        for motor, targets in zip(self.motors[1:3], commands):
+            def record(pos, *args, send=motor.send_mit, samples=targets):
+                samples.append(pos)
+                send(pos, *args)
+            motor.send_mit = record
         with self.ctrl as ctrl:
             self.assertTrue(ctrl.move_to_ik(*ctrl.get_position(), timeout=2))
-        for m in self.motors[1:3]:
-            targets = [call.args[0] for call in m.send_mit.call_args_list]
+        for targets in commands:
             self.assertEqual(targets[0], 0.)
             self.assertGreater(len(targets), 1)
             self.assertGreaterEqual(min(targets), 0.)
@@ -323,7 +326,7 @@ class PolicyIKTest(TestCase):
             self.assertTrue(policy.feedback_violations(q)[i])
 
     def test_j3_confirmed_zero_changes_only_its_feedback_minimum(self):
-        arm = PolicyIK(j3_zero_tolerance_deg=.10)
+        arm = PolicyIK(config_path="rebotarm_rs.yaml", j3_zero_tolerance_deg=.10)
         arm._bus.channel = self.ctrl._bus.channel
         default, extended = self.ctrl._policy, arm._policy
         expected = default.feedback_low.copy()
@@ -349,11 +352,11 @@ class PolicyIKTest(TestCase):
     def test_unsupported_j3_tolerance_rejected_before_connect(self):
         for value in (-.10, .101, 2.001, np.inf, np.nan):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "j3_zero_tolerance_deg"):
-                PolicyIK(j3_zero_tolerance_deg=value)
+                PolicyIK(config_path="rebotarm_rs.yaml", j3_zero_tolerance_deg=value)
         self.transport.assert_not_called()
 
     def test_j3_two_degree_zero_feedback(self):
-        arm = PolicyIK(j2_zero_tolerance_deg=.10, j3_zero_tolerance_deg=2.)
+        arm = PolicyIK(config_path="rebotarm_rs.yaml", j2_zero_tolerance_deg=.10, j3_zero_tolerance_deg=2.)
         arm._bus.channel = self.ctrl._bus.channel
         motor = self.motors[2]
         motor.pos = np.deg2rad(-2.001)
@@ -383,8 +386,8 @@ class PolicyIKTest(TestCase):
 
     def test_confirmed_j2_j3_zero_lower_bounds_and_commands(self):
         with self.assertRaisesRegex(ValueError, "j2_zero_tolerance_deg"):
-            PolicyIK(j2_zero_tolerance_deg=.126)
-        arm = PolicyIK(j2_zero_tolerance_deg=.10, j3_zero_tolerance_deg=.125)
+            PolicyIK(config_path="rebotarm_rs.yaml", j2_zero_tolerance_deg=.126)
+        arm = PolicyIK(config_path="rebotarm_rs.yaml", j2_zero_tolerance_deg=.10, j3_zero_tolerance_deg=.125)
         arm._bus.channel = self.ctrl._bus.channel
         for motor, angle in zip(self.motors[1:3], [-.101, -.126]):
             motor.pos = np.deg2rad(angle)
@@ -401,7 +404,7 @@ class PolicyIKTest(TestCase):
             self.assertGreaterEqual(min(call.args[0] for call in motor.send_mit.call_args_list), 0.)
 
     def test_j2_extended_zero_feedback(self):
-        arm = PolicyIK(j2_zero_tolerance_deg=.125)
+        arm = PolicyIK(config_path="rebotarm_rs.yaml", j2_zero_tolerance_deg=.125)
         q = self.q.copy()
         for angle in (-.10498, -.125):
             q[1] = np.deg2rad(angle)
@@ -497,6 +500,137 @@ class PolicyIKTest(TestCase):
         with self.assertRaisesRegex(RuntimeError, "pose age"):
             self.ctrl.start()
         self.assertTrue(all(m.disabled for m in self.motors))
+
+    def test_one_repeated_axis_cancels_target_until_new_command(self):
+        arm = self.ctrl.start()
+        motor = self.motors[3]
+        snapshot = motor.get_state_snapshot
+        repeated = False
+
+        def repeat_once():
+            nonlocal repeated
+            sample = snapshot()
+            if arm._goal is not None and self.motors[0].reference > self.q[0] + .005 and not repeated:
+                sample.feedback_sequence = arm._bus.sequences[3]
+                repeated = True
+            return sample
+
+        endpoint = self.q.copy()
+        endpoint[0] += .03
+        goal = arm._policy.fk(endpoint)[0]
+        with mock.patch.object(motor, "get_state_snapshot", repeat_once), mock.patch.object(
+                arm._geometry, "plan", return_value=([self.q.copy(), endpoint], endpoint)):
+            with self.assertRaisesRegex(MotionRejected, "joint4.*重复"):
+                arm.move_to_ik(*goal, timeout=3)
+        reference = [m.reference for m in self.motors]
+        count = motor.sequence
+        sleep(.10)
+        self.assertGreater(motor.sequence, count)
+        self.assertEqual(reference, [m.reference for m in self.motors])
+        self.assertFalse(any(m.disabled for m in self.motors))
+        self.assertIn("joint4", arm.pop_hold_notice())
+        self.assertIsNone(arm.pop_hold_notice())
+        self.assertTrue(arm.move_to_ik(*arm.get_position(), timeout=3))
+
+    def test_duplicate_during_home_requires_an_explicit_retry(self):
+        arm = self.ctrl.start()
+        motor = self.motors[4]
+        snapshot = motor.get_state_snapshot
+
+        def repeat_during_home():
+            sample = snapshot()
+            if arm._home is not None:
+                sample.feedback_sequence = arm._bus.sequences[4]
+            return sample
+
+        with mock.patch.object(motor, "get_state_snapshot", repeat_during_home):
+            with self.assertRaisesRegex(HomeHoldingError, "joint5.*重复"):
+                arm.end()
+        self.assertFalse(arm.homed_and_disabled)
+        self.assertFalse(any(m.disabled for m in self.motors))
+        with arm._changed:
+            self.assertTrue(arm._changed.wait_for(lambda: not arm._bus.repeated_joint, 1.))
+        arm.end()
+        self.assertTrue(arm.homed_and_disabled)
+
+    def test_planner_result_discarded_if_hold_started_during_solve(self):
+        arm = self.ctrl.start()
+        goal = arm.get_position()
+        motor = self.motors[0]
+        snapshot = motor.get_state_snapshot
+
+        def delayed_plan(measured, *args):
+            with arm._changed:
+                epoch = arm._hold_epoch
+                def repeat_until_paused():
+                    sample = snapshot()
+                    if arm._hold_epoch == epoch:
+                        sample.feedback_sequence = arm._bus.sequences[0]
+                    return sample
+                with mock.patch.object(motor, "get_state_snapshot", repeat_until_paused):
+                    self.assertTrue(arm._changed.wait_for(lambda: arm._hold_epoch != epoch, 1.))
+            return [measured, measured], measured
+
+        with mock.patch.object(arm._geometry, "plan", delayed_plan):
+            with self.assertRaisesRegex(MotionRejected, "joint1.*重复"):
+                arm.move_to_ik(*goal)
+        self.assertIsNone(arm._goal)
+        self.assertFalse(any(m.disabled for m in self.motors))
+
+    def test_same_sequence_cannot_refresh_a_frozen_axis(self):
+        arm = self.ctrl.start()
+        motor = self.motors[1]
+        snapshot = motor.get_state_snapshot
+
+        def stuck_sequence():
+            sample = snapshot()
+            sample.feedback_sequence = arm._bus.sequences[1]
+            sample.feedback_age_s = 0.
+            return sample
+
+        with mock.patch.object(motor, "get_state_snapshot", stuck_sequence):
+            with arm._changed:
+                self.assertTrue(arm._changed.wait_for(lambda: arm._fault, 1.))
+            with self.assertRaisesRegex(ControlFault, "pose age"):
+                arm.end()
+        self.assertTrue(all(m.disabled for m in self.motors))
+
+    def test_forward_kinematics_error_allows_joint_hold_and_new_goal_after_recovery(self):
+        arm = self.ctrl.start()
+        goal = arm.get_position()
+        with mock.patch.object(arm._policy, "fk", side_effect=RuntimeError("FK unavailable")):
+            with arm._changed:
+                self.assertTrue(arm._changed.wait_for(lambda: arm._hold_reason, 1.))
+            self.assertIn("FK unavailable", arm.pop_hold_notice())
+            self.assertEqual(len(arm.get_joint_positions()), 6)
+            with self.assertRaisesRegex(MotionRejected, "FK unavailable"):
+                arm.move_to_ik(*goal)
+            self.assertFalse(any(m.disabled for m in self.motors))
+        with arm._changed:
+            self.assertTrue(arm._changed.wait_for(lambda: arm._xyz is not None, 1.))
+        self.assertTrue(arm.move_to_ik(*goal))
+
+    def test_motion_exception_with_unverifiable_hold_faults(self):
+        arm = self.ctrl.start()
+        goal = arm.get_position()
+        def cannot_verify(*args):
+            raise RuntimeError("hold check failed")
+        with mock.patch.object(arm, "_advance_motion", side_effect=RuntimeError("motion error")), \
+                mock.patch.object(arm, "_hold_measured", cannot_verify):
+            with self.assertRaisesRegex(ControlFault, "motion error.*hold check failed"):
+                arm.move_to_ik(*goal)
+        with self.assertRaises(ControlFault):
+            arm.end()
+        self.assertTrue(all(m.disabled for m in self.motors))
+
+    def test_uncaught_application_exception_waits_for_explicit_home(self):
+        with self.assertRaisesRegex(PositionHoldingError, "display error"):
+            with self.ctrl:
+                raise RuntimeError("display error")
+        np.testing.assert_allclose([m.reference for m in self.motors], self.q)
+        self.assertFalse(any(m.disabled for m in self.motors))
+        self.ctrl.end()
+        self.assertTrue(self.ctrl.homed_and_disabled)
 
     def test_stale_feedback_does_not_report_arrival(self):
         self.ctrl.start()

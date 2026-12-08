@@ -12,13 +12,13 @@ from .workspace import workspace_excludes
 HANDOFF_DISTANCE = .003
 MAX_GOAL_STEPS = 900
 FAILURE_MESSAGES = {
-    "unreachable": "目标超出关节限位下的工作空间",
-    "invalid_start": "当前姿态在限位或碰撞余量之外",
-    "no_valid_goal_posture": "未找到满足限位和碰撞余量的终点姿态",
-    "no_exact_path": "规划时限内未找到完整无碰撞路径",
-    "motion_guard": "下一步未通过关节限位或碰撞检查",
-    "refinement_limit": "精调超出局部范围",
-    "timeout": "目标超时",
+    "unreachable": "目标超出关节限位下的工作空间 / Outside joint-limited workspace",
+    "invalid_start": "当前姿态在限位或碰撞余量之外 / Start violates limits or clearance",
+    "no_valid_goal_posture": "未找到满足限位和碰撞余量的终点姿态 / No valid goal posture",
+    "no_exact_path": "规划时限内未找到完整无碰撞路径 / No collision-free path within time limit",
+    "motion_guard": "下一步未通过关节限位或碰撞检查 / Next step failed limit or collision check",
+    "refinement_limit": "精调超出局部范围 / Refinement left local region",
+    "timeout": "目标超时 / Timed out",
 }
 
 
@@ -42,7 +42,7 @@ class HybridMotion:
         self.failure = reason
         return False
 
-    def begin(self, goal, *, home=False):
+    def begin(self, goal, *, home=False, home_reference=None):
         env, planner = self.env, self.planner
         self.path, self.fine_steps, self.handoff_mm = [], 0, None
         self.failure, self.homing = None, home
@@ -56,8 +56,8 @@ class HybridMotion:
         if np.max(np.abs(measured - start)) > 1e-5 or not planner.valid(start):
             return self.reject("invalid_start")
         if home:
-            zero = np.zeros(6)
-            postures = [zero] if planner.valid(zero) else []
+            parking = np.zeros(6) if home_reference is None else home_reference
+            postures = [parking] if planner.valid(parking) else []
         else:
             postures = planner.goal_postures(start, env.goal)
         if not postures:

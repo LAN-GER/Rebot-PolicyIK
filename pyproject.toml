@@ -1,7 +1,7 @@
 [project]
 name = "rebot-policyik"
 version = "0.1.0"
-description = "Position-only PolicyIK with PPO for the reBot B601-RS in MuJoCo"
+description = "Position-only PolicyIK with PPO for the reBot B601-RS and B601-DM in MuJoCo"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "gymnasium[mujoco]>=1.4,<2",

@@ -18,7 +18,7 @@ class SimulatedArrival(unittest.TestCase):
         import pinocchio as pin
         from rebot_policyik.sdk_shadow_plant import Plant
 
-        arm = PolicyIK(max_joint_speed=np.deg2rad(20), max_fine_speed=np.deg2rad(15),
+        arm = PolicyIK(config_path="rebotarm_rs.yaml", max_joint_speed=np.deg2rad(20), max_fine_speed=np.deg2rad(15),
                        max_home_speed=np.deg2rad(15))
         arm._bus.channel = f"mujoco-{uuid4().hex}"
         plant = Plant(np.zeros(6), np.zeros(6), arm._bus.rate)
@@ -48,7 +48,7 @@ class SimulatedArrival(unittest.TestCase):
     def run_targets(self, start_deg, encoder_offset, offsets, timeout):
         import mujoco
 
-        model = mujoco.MjModel.from_xml_path(str(Path(__file__).resolve().parents[1] / "models/reach.xml"))
+        model = mujoco.MjModel.from_xml_path(str(Path(__file__).resolve().parents[1] / "models/rs/reach.xml"))
         data = mujoco.MjData(model)
         model.opt.timestep = .002
         ids = [model.actuator(f"joint{i}_servo").id for i in range(1, 7)]
@@ -86,7 +86,7 @@ class SimulatedArrival(unittest.TestCase):
         motors = [SimMotor(i) for i in range(6)]
         with patch("rebot_policyik_sdk.rs_bus.Controller") as bus:
             bus.return_value.add_robstride_motor.side_effect = lambda i, host, model: motors[i - 1]
-            controller = PolicyIK()
+            controller = PolicyIK(config_path="rebotarm_rs.yaml")
             controller._bus.channel = f"mujoco-{uuid4().hex}"
             with controller as arm:
                 origin = np.array(arm.get_position())
