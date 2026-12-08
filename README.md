@@ -73,7 +73,7 @@ with PolicyIK() as arm:
 # 离开 with 会请求回零并失能。
 ```
 
-- `start()` 打开 RS 配置指定的 CAN 通道，读取六轴实测角并初始化保持参考。J2、J3 默认容许零位反馈低至 −0.05°。用 `PolicyIK(j2_zero_tolerance_deg=0.10, j3_zero_tolerance_deg=2.0)` 可为本次会话分别选择 −0.10° 和 −2° 的反馈下限。J3 在 0° 到 +2° 之间的读数按实际角度处理。两轴的负反馈在所选容差内时，首次 MIT 位置参考取 0°。后续位置指令同样受训练模型与 Seeed URDF 的共同限位约束，末端位置和重力前馈使用原始反馈角度。进入 `with` 会调用此方法。连接期间应由本程序独占六轴控制权。
+- `start()` 打开 RS 配置指定的 CAN 通道，读取六轴实测角并初始化保持参考。J2、J3 默认分别容许零位反馈低至 −0.2° 和 −2°。用 `PolicyIK(j2_zero_tolerance_deg=0.10, j3_zero_tolerance_deg=2.0)` 可为本次会话分别选择 −0.10° 和 −2° 的反馈下限。J3 在 0° 到 +2° 之间的读数按实际角度处理。两轴的负反馈在所选容差内时，首次 MIT 位置参考取 0°。后续位置指令同样受训练模型与 Seeed URDF 的共同限位约束，末端位置和重力前馈使用原始反馈角度。进入 `with` 会调用此方法。连接期间应由本程序独占六轴控制权。
 - 启动时六轴并行读取编码器，依次使能。每轴确认使能后，程序重新采集六轴位置、核对与保持参考的偏差、更新重力前馈，再向已使能的轴发送保持指令。每次下发使用的姿态须在 66.7 ms 内。六轴均取得接管后的实时反馈，`start()` 才返回。日志中的 `physical_setpoints_sent` 统计影子预检阶段，实机启动可在设置 XYZ 目标之前发送保持指令。
 - `move_to_ik(x, y, z, *, tolerance=0.001, timeout=15.0)` 阻塞等待，超时包含求解、规划与实际运动。每段按速度上限运行，长距离换点可显式指定更长的 `timeout`。规划在调用方线程运行，电机线程继续发送保持参考。目标被拒绝时继续发送原保持指令。运动中出错时取消当前目标，转为经检查的位置保持并抛出 `MotionRejected`。两个交互示例会显示原因并等待下一次输入。编码器估算的末端位置进入容差后保持参考，持续判稳 0.20 秒后返回 `True`。超时后保持位置并返回 `False`。到位误差由编码器和官方正运动学估计。调用者负责选择可达目标并保证运动空间净空。当前策略跟踪 XYZ，末端方向自由。
 - `get_position()` 返回最新有效反馈对应的 `(x, y, z)`。反馈超时、关节越界、驱动或发送故障会中止控制并报告异常。
@@ -93,10 +93,10 @@ with PolicyIK() as arm:
 
 ### 按官方示例输入末端位姿
 
-从项目根目录启动位姿示例。以下命令为当前会话选择 J2 零位反馈容差 0.10°、J3 零位反馈容差 2°。J3 指令下限仍为 0°。输入 `q` 后，六轴沿规划路径回到 0° 参考位置，各轴实测角度在 ±2° 内且低速稳定后自动失能。
+从项目根目录启动位姿示例。默认零位反馈容差为 J2 0.2°、J3 2°，两轴指令下限均为 0°。输入 `q` 后，六轴沿规划路径回到 0° 参考位置，各轴实测角度在 ±2° 内且低速稳定后自动失能。
 
 ```bash
-.venv-hardware/bin/python examples/7_arm_policyik_control.py --j2-zero-tolerance-deg 0.10 --j3-zero-tolerance-deg 2
+.venv-hardware/bin/python examples/7_arm_policyik_control.py
 ```
 
 运行中单帧跟踪误差超过 0.04 rad 不触发失能。控制器根据编码器反馈限制新参考沿误差增大方向的推进量，落后时减速或等待追上。逐轴使能时仍核对接管姿态。
@@ -273,9 +273,9 @@ Seeed 每个目标从当前实测仿真关节角求解一次，再用求出的�
 本机两轴零位标记对齐后的只读采样中，J2 最低为 −0.07813°，J3 最低为 −0.11230°。在相同零位条件下，下面的命令先采样并回放，再试走。报告的 `j2_zero_tolerance_deg` 和 `j3_zero_tolerance_deg` 显示实际采用的反馈容差。
 
 ```bash
-.venv/bin/python -m rebot_policyik.hardware_shadow --j2-zero-tolerance-deg 0.10 --j3-zero-tolerance-deg 0.125 \
+.venv/bin/python -m rebot_policyik.hardware_shadow \
   --output "runs/up5-hybrid-$(date +%Y%m%d-%H%M%S).json" && \
-.venv-hardware/bin/python examples/policyik_xyz.py --j2-zero-tolerance-deg 0.10 --j3-zero-tolerance-deg 0.125 --up-5mm
+.venv-hardware/bin/python examples/policyik_xyz.py --up-5mm
 ```
 
 起点合格后，从最后一组实测角度在 MuJoCo 中回放基座 +Z 5 mm。内存电机接收项目真机配置的 MIT 增益和按反馈角度计算的重力前馈，关节参考变化上限为每轴 0.05 rad/s。`simulated_from_last_measurement` 保存每个伺服周期的结果。采样超时、仿真中接触、下沉超过 1 mm、上移超过 6 mm、侧偏超过 2 mm 或末秒误差超过 1 mm 均会使预检失败。真机接管和实际运动仍需现场验证。读取及 SDK 回放默认使用项目的 `.venv-hardware/bin/python`，可通过 `--reader-python` 指定解释器，通过 `--config` 指定真机 YAML。

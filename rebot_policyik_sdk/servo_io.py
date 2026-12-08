@@ -8,15 +8,18 @@ APPROACH_TOLERANCE = 0.01
 FIRST_TRIAL_SPEED = 0.05  # rad/s per joint
 # Lower-stop feedback tolerances, independent of commanded joint limits.
 ZERO_FEEDBACK_TOLERANCE_DEG = 0.05
-J2_ZERO_TOLERANCES_DEG = (ZERO_FEEDBACK_TOLERANCE_DEG, 0.10)
-J3_ZERO_TOLERANCES_DEG = (ZERO_FEEDBACK_TOLERANCE_DEG, 0.10, 0.125, 2.0)
+DEFAULT_J2_ZERO_DEG = 0.2
+DEFAULT_J3_ZERO_DEG = 2.0
+J2_ZERO_TOLERANCES_DEG = (ZERO_FEEDBACK_TOLERANCE_DEG, 0.10, 0.125, DEFAULT_J2_ZERO_DEG)
+J3_ZERO_TOLERANCES_DEG = (ZERO_FEEDBACK_TOLERANCE_DEG, 0.10, 0.125, DEFAULT_J3_ZERO_DEG)
 
 
 def add_zero_tolerance_arguments(parser):
-    for joint, choices in ((2, J2_ZERO_TOLERANCES_DEG), (3, J3_ZERO_TOLERANCES_DEG)):
+    for joint, default, choices in ((2, DEFAULT_J2_ZERO_DEG, J2_ZERO_TOLERANCES_DEG),
+                                    (3, DEFAULT_J3_ZERO_DEG, J3_ZERO_TOLERANCES_DEG)):
         parser.add_argument(f"--j{joint}-zero-tolerance-deg", type=float, choices=choices,
-                            default=ZERO_FEEDBACK_TOLERANCE_DEG,
-                            help=f"J{joint} 零位反馈容差（度），使用扩展值前请对照机械零位标记")
+                            default=default,
+                            help=f"J{joint} 零位反馈容差（度，默认 %(default)g），请对照机械零位标记")
 
 
 def reference_step_limit(error_m):

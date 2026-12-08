@@ -10,7 +10,8 @@ from uuid import uuid4
 import numpy as np
 
 from rebot_policyik_sdk import HomeHoldingError, PolicyIK
-from rebot_policyik_sdk.motion import MotionRejected, PlannedMotion, RefinementStalled
+from rebot_policyik_sdk.controller import _MoveTrace
+from rebot_policyik_sdk.motion import MotionRejected, PlannedMotion, REFERENCE_LEAD, RefinementStalled
 from rebot_policyik_sdk.servo_io import CONTROL_DT
 from test_policyik_sdk import Motor
 
@@ -127,6 +128,27 @@ class HardwarePaths(unittest.TestCase):
         self.assertGreater(m.policy_evaluations, 0)
         self.assertTrue(m.done)
         self.assertLessEqual(np.linalg.norm(p.fk(q)[0] - goal), .001)
+
+    def test_path_report_counts_the_joint_limiting_forward_progress(self):
+        arm = self.arm
+        arm._policy.reset(self.q)
+        target = self.q + np.array([.2, 0., 0., 0., -.2, 0.])
+        xyz, rot, _ = arm._policy.fk(self.q)
+        motion = PlannedMotion(arm._geometry, arm._policy, [self.q, target], .3, xyz)
+        trace = _MoveTrace(self.q, self.q, xyz, rot, np.zeros(6), None)
+        for frame, limit in enumerate((4, 4, 0, None)):
+            measured = self.q.copy()
+            if limit is not None:
+                measured[limit] -= np.sign(target[limit] - self.q[limit]) * (REFERENCE_LEAD + 1e-8)
+            measured[3] += .05  # Larger absolute error on a stationary axis.
+            motion.segment.pace_from_feedback(measured)
+            self.assertEqual(motion.segment.pace, 1. if limit is None else 0.)
+            trace.path_send(frame * CONTROL_DT, motion, True)
+            trace.path_send(frame * CONTROL_DT + .002, motion, False)
+        report = trace.report(xyz, rot)
+        self.assertEqual(report["path_feedback_frames"], 4)
+        self.assertEqual(report["tracking_limited_frames"], 3)
+        self.assertEqual(report["tracking_limited_frames_by_joint"], [1, 0, 0, 0, 2, 0])
 
     def test_sweep_from_negative_feedback_checks_intermediate_geometry(self):
         geometry = self.arm._geometry

@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
-from rebot_policyik_sdk.servo_io import ZERO_FEEDBACK_TOLERANCE_DEG, add_zero_tolerance_arguments
+from rebot_policyik_sdk.servo_io import DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG, add_zero_tolerance_arguments
 from .env import CONTROL_DT, HORIZON, MODEL_PATH
 from .verify_seeed import export_actor, trajectory_checks
 
@@ -50,8 +50,8 @@ def read_shadow(config, reader):
     return samples
 
 
-def evaluate_capture(live, config, reader, actor, *, j2_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG,
-                     j3_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG):
+def evaluate_capture(live, config, reader, actor, *, j2_zero_tolerance_deg=DEFAULT_J2_ZERO_DEG,
+                     j3_zero_tolerance_deg=DEFAULT_J3_ZERO_DEG):
     # Use a separate SDK process with in-memory motors, never the live CAN reader.
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "encoders.json"

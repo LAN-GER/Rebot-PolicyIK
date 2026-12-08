@@ -33,13 +33,15 @@ def segment_duration(start, target, speed, homing):
     return max(CONTROL_DT, factor * np.max(np.abs(target - start)) / speed)
 
 
-def reference_fraction(q, previous, step):
-    """Fraction of a joint-space step that fits the remaining encoder lead."""
+def _axis_fractions(q, previous, step):
+    """Per-axis progress allowed by the lead bound in the direction of travel."""
     remaining = np.maximum(0., REFERENCE_LEAD - np.sign(step) * (previous - q))
-    limited = np.abs(step) > remaining
-    if not np.any(limited):
-        return 1.
-    return float(np.min(remaining[limited] / np.abs(step[limited])))
+    distance = np.abs(step)
+    return np.divide(remaining, distance, out=np.ones_like(remaining), where=distance > remaining)
+
+
+def reference_fraction(q, previous, step):
+    return float(np.min(_axis_fractions(q, previous, step)))
 
 
 class MotionRejected(ValueError):
@@ -134,6 +136,7 @@ class JointSegment:
         self.position_tolerance = HOME_TOLERANCE if parking else waypoint_tolerance
         self.duration = segment_duration(reference, self.target, speed, homing or parking)
         self.pace = 1.
+        self.limiting_axis = None
         self.peak_velocity = 1.875 * (self.target - self.start) / self.duration
         self.reference = self.start
         self.elapsed = 0.
@@ -144,7 +147,10 @@ class JointSegment:
     def pace_from_feedback(self, q):
         # Spread the remaining lead over the next feedback window. Keep the
         # per-send bound below as well, including when fresh samples are late.
-        self.pace = reference_fraction(q, self.reference, self.peak_velocity * (2 * CONTROL_DT))
+        fractions = _axis_fractions(q, self.reference, self.peak_velocity * (2 * CONTROL_DT))
+        axis = int(np.argmin(fractions))
+        self.pace = float(fractions[axis])
+        self.limiting_axis = axis if self.pace < 1. else None
 
     def advance_reference(self, interval, q):
         dt = min(interval * self.pace, CONTROL_DT, self.duration - self.elapsed)

@@ -292,7 +292,7 @@ class PolicyIKTest(TestCase):
         self.assertGreater(self.motors[5].reference, np.deg2rad(.5))
 
     def test_refuse_before_enabling(self):
-        self.motors[2].pos = -.003
+        self.motors[2].pos = np.deg2rad(-2.001)
         with self.assertRaisesRegex(ValueError, "joint3"):
             self.ctrl.start()
         self.assertFalse(any(m.enabled or m.in_mode or m.disabled for m in self.motors))
@@ -312,11 +312,12 @@ class PolicyIKTest(TestCase):
 
     def test_feedback_allowance_only_at_j2_j3_zero(self):
         policy = self.ctrl._policy
+        tolerance_deg = [0., .2, 2., 0., 0., 0.]
         for i in range(6):
             q = self.q.copy()
-            q[i] = policy.low[i] - np.deg2rad(.049)
-            self.assertEqual(bool(policy.feedback_violations(q)[i]), i not in (1, 2))
-            q[i] = policy.low[i] - np.deg2rad(.051)
+            q[i] = policy.low[i] - np.deg2rad(tolerance_deg[i])
+            self.assertFalse(policy.feedback_violations(q)[i])
+            q[i] -= np.deg2rad(.001)
             self.assertTrue(policy.feedback_violations(q)[i])
             q[i] = policy.high[i] + np.deg2rad(.001)
             self.assertTrue(policy.feedback_violations(q)[i])
@@ -382,7 +383,7 @@ class PolicyIKTest(TestCase):
 
     def test_confirmed_j2_j3_zero_lower_bounds_and_commands(self):
         with self.assertRaisesRegex(ValueError, "j2_zero_tolerance_deg"):
-            PolicyIK(j2_zero_tolerance_deg=.125)
+            PolicyIK(j2_zero_tolerance_deg=.126)
         arm = PolicyIK(j2_zero_tolerance_deg=.10, j3_zero_tolerance_deg=.125)
         arm._bus.channel = self.ctrl._bus.channel
         for motor, angle in zip(self.motors[1:3], [-.101, -.126]):
@@ -398,6 +399,17 @@ class PolicyIKTest(TestCase):
             self.assertTrue(motor.disabled)
             self.assertEqual(motor.reference, 0.)
             self.assertGreaterEqual(min(call.args[0] for call in motor.send_mit.call_args_list), 0.)
+
+    def test_j2_extended_zero_feedback(self):
+        arm = PolicyIK(j2_zero_tolerance_deg=.125)
+        q = self.q.copy()
+        for angle in (-.10498, -.125):
+            q[1] = np.deg2rad(angle)
+            arm._policy.reset(q)
+            self.assertEqual(arm._policy.reference[1], 0.)
+        q[1] = np.deg2rad(-.12501)
+        with self.assertRaisesRegex(ValueError, "joint2"):
+            arm._policy.reset(q)
 
     def test_partial_enable(self):
         self.motors[2].fail_send = True

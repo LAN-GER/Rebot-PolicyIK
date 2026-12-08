@@ -8,5 +8,5 @@ joints:
   - {name: joint2, motor_id: 0x02, feedback_id: 0xFD, model: rs-06, kp: 150.0, kd: 10.0}
   - {name: joint3, motor_id: 0x03, feedback_id: 0xFD, model: rs-06, kp: 150.0, kd: 13.0}
   - {name: joint4, motor_id: 0x04, feedback_id: 0xFD, model: rs-00, kp: 100.0,  kd: 8.0}
-  - {name: joint5, motor_id: 0x05, feedback_id: 0xFD, model: rs-00, kp: 100.0,  kd: 8.0}
+  - {name: joint5, motor_id: 0x05, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 3.6}
   - {name: joint6, motor_id: 0x06, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 4.0}

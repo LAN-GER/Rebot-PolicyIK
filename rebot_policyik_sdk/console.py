@@ -26,6 +26,10 @@ def print_motion_report(report):
     if report.get("path_feedback_frames"):
         print(f"路径跟踪降速 {report['tracking_limited_frames']}/{report['path_feedback_frames']} 个反馈周期，"
               f"路径发送最大间隔 {report['max_path_send_gap_ms']:.2f} ms。", flush=True)
+        counts = report.get("tracking_limited_frames_by_joint")
+        if counts and any(counts):
+            print("各轴主导路径降速的帧数：" + "，".join(
+                f"J{i} {n}" for i, n in enumerate(counts, 1) if n), flush=True)
     if report.get("goal_hold_interruptions"):
         counts = "，".join(f"{reason} {count} 帧" for reason, count in report["goal_hold_interruptions"].items())
         print(f"末端到位判定未通过的反馈：{counts}", flush=True)

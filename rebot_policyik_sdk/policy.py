@@ -8,7 +8,7 @@ import torch
 
 from .hardware_config import JOINTS, load_config
 from .servo_io import (APPROACH_TOLERANCE, CONTROL_DT, J2_ZERO_TOLERANCES_DEG, J3_ZERO_TOLERANCES_DEG,
-                       ZERO_FEEDBACK_TOLERANCE_DEG, observation, reference_step_limit)
+                       DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG, observation, reference_step_limit)
 
 
 def six(values):
@@ -19,8 +19,8 @@ def six(values):
 
 
 class JointPolicy:
-    def __init__(self, actor_path, *, config=None, j2_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG,
-                 j3_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG):
+    def __init__(self, actor_path, *, config=None, j2_zero_tolerance_deg=DEFAULT_J2_ZERO_DEG,
+                 j3_zero_tolerance_deg=DEFAULT_J3_ZERO_DEG):
         if j2_zero_tolerance_deg not in J2_ZERO_TOLERANCES_DEG:
             raise ValueError(f"j2_zero_tolerance_deg must be one of {J2_ZERO_TOLERANCES_DEG}")
         if j3_zero_tolerance_deg not in J3_ZERO_TOLERANCES_DEG:

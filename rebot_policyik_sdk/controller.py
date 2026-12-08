@@ -14,7 +14,7 @@ from .motion import (HardwareGeometry, HOME_REST_SPEED, HOME_SETTLE_TIMEOUT, HOM
                      MotionRejected, PlannedMotion, WAYPOINT_TOLERANCE)
 from .motion_planner import rotation_error
 from .rs_bus import RSBus
-from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, ZERO_FEEDBACK_TOLERANCE_DEG
+from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
 
 
 class ControlFault(RuntimeError):
@@ -34,6 +34,7 @@ class _MoveTrace:
         self.peak_tcp = 0.
         self.motion = None
         self.path_samples = self.paced_samples = 0
+        self.paced_by_axis = [0] * 6
         self.last_path_send = None
         self.max_path_send_gap = 0.
         self.started = monotonic()
@@ -55,7 +56,10 @@ class _MoveTrace:
         self.last_path_send = stamp
         if fresh_feedback:
             self.path_samples += 1
-            self.paced_samples += int(motion.segment.pace < 1.)
+            axis = motion.segment.limiting_axis
+            if axis is not None:
+                self.paced_samples += 1
+                self.paced_by_axis[axis] += 1
 
     def report(self, goal, target_rotation):
         result = dict(stage="planning", reference_peak_deg=np.rad2deg(self.peak_ref).tolist(),
@@ -66,6 +70,7 @@ class _MoveTrace:
                       encoder_speed_deg_s=np.rad2deg(self.velocity).tolist(),
                       motor_speed_deg_s=None if self.motor_velocity is None else np.rad2deg(self.motor_velocity).tolist())
         result.update(path_feedback_frames=self.path_samples, tracking_limited_frames=self.paced_samples,
+                      tracking_limited_frames_by_joint=self.paced_by_axis.copy(),
                       max_path_send_gap_ms=1000 * self.max_path_send_gap)
         if target_rotation is not None:
             result["rotation_error_deg"] = float(np.rad2deg(np.linalg.norm(rotation_error(target_rotation, self.rotation))))
@@ -98,8 +103,8 @@ class PolicyIK:
 
     def __init__(self, *, actor_path=None, config_path=DEFAULT_CONFIG, max_joint_speed=FIRST_TRIAL_SPEED,
                  max_fine_speed=FIRST_TRIAL_SPEED, max_home_speed=FIRST_TRIAL_SPEED,
-                 j2_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG,
-                 j3_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG):
+                 j2_zero_tolerance_deg=DEFAULT_J2_ZERO_DEG,
+                 j3_zero_tolerance_deg=DEFAULT_J3_ZERO_DEG):
         for name, value in (("max_joint_speed", max_joint_speed), ("max_fine_speed", max_fine_speed),
                             ("max_home_speed", max_home_speed)):
             if not np.isfinite(value) or value <= 0:

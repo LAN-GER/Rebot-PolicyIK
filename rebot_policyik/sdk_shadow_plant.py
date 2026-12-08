@@ -12,7 +12,7 @@ from uuid import uuid4
 from rebot_policyik_sdk import PolicyIK
 from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
 from rebot_policyik_sdk.policy import JOINTS
-from rebot_policyik_sdk.servo_io import ZERO_FEEDBACK_TOLERANCE_DEG
+from rebot_policyik_sdk.servo_io import DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
 import mujoco
 import numpy as np
 
@@ -91,8 +91,8 @@ class MemoryMotor:
         pass
 
 
-def replay(samples, actor, *, config_path=DEFAULT_CONFIG, j2_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG,
-           j3_zero_tolerance_deg=ZERO_FEEDBACK_TOLERANCE_DEG):
+def replay(samples, actor, *, config_path=DEFAULT_CONFIG, j2_zero_tolerance_deg=DEFAULT_J2_ZERO_DEG,
+           j3_zero_tolerance_deg=DEFAULT_J3_ZERO_DEG):
     arm = PolicyIK(actor_path=actor, config_path=config_path, j2_zero_tolerance_deg=j2_zero_tolerance_deg,
                    j3_zero_tolerance_deg=j3_zero_tolerance_deg)
     policy = arm._policy
@@ -151,6 +151,6 @@ if __name__ == "__main__":
     source, actor, output, config_path = map(Path, sys.argv[1:])
     capture = json.loads(source.read_text())
     result = replay(capture["live_shadow"], actor, config_path=config_path,
-                    j2_zero_tolerance_deg=capture.get("j2_zero_tolerance_deg", ZERO_FEEDBACK_TOLERANCE_DEG),
-                    j3_zero_tolerance_deg=capture.get("j3_zero_tolerance_deg", ZERO_FEEDBACK_TOLERANCE_DEG))
+                    j2_zero_tolerance_deg=capture.get("j2_zero_tolerance_deg", DEFAULT_J2_ZERO_DEG),
+                    j3_zero_tolerance_deg=capture.get("j3_zero_tolerance_deg", DEFAULT_J3_ZERO_DEG))
     output.write_text(json.dumps(result, allow_nan=False))
