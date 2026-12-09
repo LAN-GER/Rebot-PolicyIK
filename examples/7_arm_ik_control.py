@@ -1,76 +1,17 @@
 """B601 六轴位姿控制 / Interactive B601 end-effector pose control. XYZ in metres, RPY in radians."""
 
 from math import isfinite, radians
-import select
-import sys
 
-from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli, short_reason
+from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli
 from rebot_policyik_sdk.actuator import RebotArm
-from rebot_policyik_sdk.controllers import RebotArmEndPose
+from rebot_policyik_sdk.pose_console import run_pose_console
 from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
-from rebot_policyik_sdk.console import print_device, print_hold_notice, print_motion_report, run_console_session
+from rebot_policyik_sdk.console import print_device
 from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 
 
 MAX_JOINT_SPEED_DEG_S = 20.
 FINE_AND_HOME_SPEED_DEG_S = 15.
-
-
-def show_pose(arm):
-    print(f"{arm.frame} · 末端位姿/End pose · XYZ (m), RPY (rad)")
-    print(" ".join(f"{v:.6f}" for v in arm.get_pose()), flush=True)
-
-
-def interact(ctrl, rebotarm, *, details=False):
-    arm = rebotarm.policy
-    show_pose(arm)
-    print("输入/Enter x y z [roll pitch yaw] · 仅 XYZ 保持当前姿态 / XYZ alone keeps orientation")
-    print("state 关节/Joints · end_state 位姿/Pose · q 回零退出/Home and exit")
-    while True:
-        print_hold_notice(arm)
-        print("> ", end="", flush=True)
-        if sys.stdin.isatty():
-            while not select.select([sys.stdin], [], [], .25)[0]:
-                print_hold_notice(arm)
-        line = sys.stdin.readline()
-        cmd = line.split("#", 1)[0].strip().lower()
-        if not line or cmd in {"q", "quit", "exit"}:
-            print("正在回零，到位稳定后失能 / Homing, then disabling once settled.", flush=True)
-            return
-        if not cmd:
-            continue
-        if cmd == "state":
-            print("J1–J6（弧度）/ Joint angles (rad)", tuple(round(v, 5) for v in rebotarm.get_state()[0]))
-            continue
-        if cmd == "end_state":
-            show_pose(arm)
-            continue
-        try:
-            parts = cmd.split()
-            if parts[0] == "g" and len(parts) == 2:
-                if not rebotarm.has_gripper:
-                    print("夹爪未配置 / Gripper not configured.")
-                    continue
-                ctrl.set_gripper_target(float(parts[1]))
-                continue
-            values = tuple(map(float, parts))
-            if len(values) not in (3, 6) or not all(map(isfinite, values)):
-                raise ValueError
-        except ValueError:
-            print("请输入三个或六个有限数值 / Enter 3 or 6 finite numbers.")
-            continue
-        report = {}
-        if len(values) == 3:
-            values += tuple(arm.get_pose()[3:])
-        if not ctrl.move_to_ik(*values, diagnostics=report):
-            if ctrl.last_error == "目标超时":
-                print("目标超时，保持位置 / Timed out, holding. 请输入下一目标 / Enter next target.", flush=True)
-            else:
-                print(f"保持位置 / Holding · {short_reason(ctrl.last_error)}", flush=True)
-            print_motion_report(report, details=details)
-            continue
-        print("已到位，保持位置 / Reached, holding.", flush=True)
-        show_pose(arm)
 
 
 def main(argv=None):
@@ -95,14 +36,10 @@ def main(argv=None):
                    j2_zero_tolerance_deg=args.j2_zero_tolerance_deg,
                    j3_zero_tolerance_deg=args.j3_zero_tolerance_deg)
     print_device(arm.policy)
-    ctrl = RebotArmEndPose(arm, timeout=args.timeout)
-
-    def session():
-        with ctrl:
-            ctrl.start()
-            interact(ctrl, arm, details=args.details)
-
-    return run_console_session(arm.policy, session)
+    config = arm.policy.hardware_config
+    if config.rs_tracking:
+        print(f"RS · {config.rs_tracking} · MIT 速度前馈 + 外环积分 · {config.rate} Hz", flush=True)
+    return run_pose_console(arm, timeout=args.timeout, details=args.details)
 
 
 if __name__ == "__main__":

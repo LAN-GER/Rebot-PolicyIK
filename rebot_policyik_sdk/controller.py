@@ -161,6 +161,8 @@ class PolicyIK:
                 return self
             self._stop.clear()
             with self._changed:
+                if self._policy.tracking is not None:
+                    self._policy.tracking.integral.fill(0.)
                 self._session += 1
                 self._geometry.set_hand_guiding(self._start_for_guiding)
                 self._guide_origin = None
@@ -202,7 +204,10 @@ class PolicyIK:
                 self._check_takeover_pose(q)
                 self._geometry.check_hold(q, self._policy.reference)
                 self._gravity = self._policy.gravity(q)
-                self._bus.send(self._policy.reference, self._gravity, stamp)
+                torque = self._gravity
+                if self._policy.tracking is not None and not self._geometry.hand_guiding:
+                    torque = self._policy.tracking_torque(q, self._policy.reference, np.zeros(6), np.zeros(6))
+                self._bus.send(self._policy.reference, torque, stamp)
         self._previous_q, self._stamp = q, stamp
         self._axis_stamps = np.full(6, stamp)
         self._velocity = np.zeros(6)
@@ -490,6 +495,9 @@ class PolicyIK:
             if self._geometry.hand_guiding and self._home is not None:
                 self._check_guided_home_start(q)
             self._gravity = self._policy.gravity(q)
+            if self._policy.tracking is not None and self._ready and not self._geometry.hand_guiding and not repeated:
+                velocity, _ = self._tracking_derivatives()
+                self._policy.tracking.update_integral(q, self._policy.reference, velocity, elapsed)
             if self._guide_origin is not None and not repeated:
                 self._follow_measured(stamp, q)
             self._geometry.check_hold(q, self._policy.reference)
@@ -584,11 +592,25 @@ class PolicyIK:
             self._goal, self._reached = None, True
             self._changed.notify_all()
 
+    def _tracking_derivatives(self):
+        motion = self._home
+        if motion is None and self._goal is not None:
+            motion = self._motion
+        if motion is not None and not motion.done and motion.traversing:
+            return motion.segment.derivatives()
+        return np.zeros(6), np.zeros(6)
+
     def _send_tick(self, last_send, send_period, read_due, epoch):
         now = monotonic()
         self._try_advance(min(now - last_send, send_period), now, sending=True)
         if self._hold_epoch == epoch:  # Entering hold already sent its verified reference.
-            if self._guide_origin is None:
+            if (self._policy.tracking is not None and not self._geometry.hand_guiding
+                    and self._hold_reason is None):
+                velocity, acceleration = self._tracking_derivatives()
+                tau = self._policy.tracking_torque(self._previous_q, self._policy.reference, velocity, acceleration)
+                self._bus.send(self._policy.reference, tau, self._stamp,
+                               velocity=np.clip(velocity, -1.5, 1.5))
+            elif self._guide_origin is None:
                 self._bus.send(self._policy.reference, self._gravity, self._stamp)
             else:
                 self._bus.send(self._policy.reference, self._gravity, self._stamp,
@@ -707,6 +729,8 @@ class PolicyIK:
         hold = q.copy() if self._geometry.hand_guiding else np.clip(q, self._geometry.command_low, self._geometry.command_high)
         # The previous waypoint may still be ahead of the arm when motion fails.
         self._check_stationary_step(self._policy.reference, hold)
+        if self._policy.tracking is not None:
+            self._policy.tracking.integral.fill(0.)
         self._policy.reference = hold
 
     def _check_stationary_step(self, previous, target):

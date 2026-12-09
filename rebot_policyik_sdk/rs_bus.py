@@ -130,16 +130,16 @@ class RSBus:
         motor_velocity = np.asarray(velocities, dtype=float)
         return stamp, six(positions), motor_velocity if np.isfinite(motor_velocity).all() else None
 
-    def send(self, reference, gravity, stamp, *, guide_blend=0.):
+    def send(self, reference, gravity, stamp, *, guide_blend=0., velocity=None):
         # Same per-axis MIT packet as Seeed JointGroup; propagate individual send errors.
-        for m, j, p, tau in zip(self.enabled, self.joints, reference, gravity):
+        for i, (m, j, p, tau) in enumerate(zip(self.enabled, self.joints, reference, gravity)):
             self.require_fresh(stamp, f"Before MIT output to {j.name}")
             kp, kd = j.kp, j.kd
             if guide_blend:
                 guide = self.config.gravity_compensation
                 kp += guide_blend * (guide.kp - kp)
                 kd += guide_blend * (guide.kd - kd)
-            m.send_mit(float(p), 0., kp, kd, float(tau))
+            m.send_mit(float(p), 0. if velocity is None else float(velocity[i]), kp, kd, float(tau))
 
     def close(self):
         errors = []

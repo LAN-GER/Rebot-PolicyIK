@@ -4,7 +4,7 @@
 
 **Versions**　Training and simulation 0.1.0 · Hardware SDK 0.6.0
 
-Operator commands display Chinese and English together. Use `--details` in either hardware example for joint diagnostics or in evaluation for per-episode metrics. Preflight prints a verdict and report path. Add `--json` for a machine-readable summary on stdout. The CLI summarizes unhandled exceptions in one line. For development, set `POLICYIK_DEBUG=1` to see the traceback for such an exception. These commands only print the version.
+Operator commands display Chinese and English together. Use `--details` in example 7 or the position-only example for joint diagnostics or in evaluation for per-episode metrics. Preflight prints a verdict and report path. Add `--json` for a machine-readable summary on stdout. The CLI summarizes unhandled exceptions in one line. For development, set `POLICYIK_DEBUG=1` to see the traceback for such an exception. These commands only print the version.
 
 ```bash
 .venv/bin/python -m rebot_policyik.train --version
@@ -136,14 +136,14 @@ The SDK ships a PPO actor for each arm. The public position target is absolute X
 
 Motion and homing check the full joint path, measured pose, previous and proposed references, and a one-cycle velocity projection. The collision model includes the base, links, floor and empty gripper swept over its stroke. Keep workspace fixtures, payloads and added tools clear of the planned motion. Endpoint accuracy is estimated from encoders.
 
-Install the SDK from the repository root in a Python 3.10 environment. MotorBridge supplies the motor transport. The package includes both device profiles and runtime models.
+Install the SDK from the repository root in a Python 3.10 environment. MotorBridge supplies SocketCAN transport for RS and serial transport for DM. The package includes both device profiles and runtime models.
 
 ```bash
 python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
 ```
 
-In the RS profile, `channel` selects SocketCAN, `rate` is the MIT send rate (default 500 Hz), and `joints` lists motor IDs, models and gains in J1–J6 order. Feedback and policy updates run at 30 Hz. With an editable installation, restart after editing YAML. Both hardware examples accept `--config`. In Python, use `PolicyIK(config_path=...)`. Relative URDF paths resolve from the device YAML. [RS profile](../config/rebotarm_rs.yaml)
+In the base hardware profiles, `channel` selects the SocketCAN interface or DM serial device, `rate` sets the MIT send rate (500 Hz by default), and `joints` lists motor IDs, models and gains in J1–J6 order. Feedback and policy updates run at 30 Hz. Examples 7 and 9, the position-only example, and hardware preflight accept `--config`. In Python, use `PolicyIK(config_path=...)`. Relative paths resolve from the YAML file that declares them. [RS profile](../config/rebotarm_rs.yaml) · [DM profile](../config/rebotarm_dm.yaml)
 
 ```python
 from rebot_policyik_sdk import MotionRejected, PolicyIK
@@ -178,6 +178,16 @@ Start the [position-only example](../examples/policyik_xyz.py) to inspect the cu
 Enter three absolute base-frame coordinates per line. A timeout or rejection reports the reason and holds the arm. Use `--details` to see joint diagnostics or pass `diagnostics=report` to the SDK method for structured data. Supply three initial coordinates on the command line or use `--up-5mm` for a first lift along base +Z. Both continue to the interactive prompt.
 
 Enter `q` once the path is clear and the parking pose is supported. Ctrl+D also requests home. A blank line keeps waiting.
+
+### Dynamics profiles and gains
+
+- **RS.** The dynamics profile inherits the RS device settings through `hardware_yaml` and loads one identified URDF and one joint dynamics YAML from `calibration_dir`. Example 10 selects this profile. Its `--check-only` option prints the resolved files and mode and exits offline. [RS dynamics profile](../config/rebotarm_rs_dynamics.yaml) · [Calibration workflow](../README.en.md#dynamics-profiles-and-calibration-files)
+- **DM.** The dynamics profile inherits the DM device settings and selects the nominal gravity model through `gravity_urdf`. The calibration directory is reserved for the two DM exports. Loading an identified DM pair is pending. [DM dynamics profile](../config/rebotarm_dm_dynamics.yaml) · [DM calibration directory](../config/dm_calibration/)
+- **Gains.** Each dynamics profile’s `tracking_gains.kp` and `tracking_gains.kd` override the base `joints` gains. Each list takes six finite, nonnegative numbers in J1–J6 order. Changes apply on restart. RS defaults to the rectangle gains. DM defaults to its existing MIT gains. Example 9 reads compliance gains from `gravity_compensation` in the base profile.
+
+For RS, `rs_tracking: auto` selects `full_dynamic` for a physical-only export and `full_dynamic_ripple` when the YAML supplies complete six-axis offsets and ripple coefficients. The motor offsets and ripple terms apply to the calibrated unit and encoder zeros. Set `rs_tracking: full_dynamic` explicitly to use the physical parameters alone. RS profile loading fails if either file is missing or the directory has more than one file of either type.
+
+RS tracking evaluates torque in the MIT send loop using measured joint angles and the reference velocity and acceleration from the quintic trajectory. Its bounded outer integral updates with feedback. DM feedforward uses the gravity term evaluated at the measured joint angles. Example 9 also uses the gravity term for hand guiding. Kinematics, collision checks and PPO weights use the base arm profile.
 
 ### Interactive hardware poses
 

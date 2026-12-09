@@ -47,3 +47,58 @@ class HardwareConfiguration(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unique CAN motor ID"):
                 PolicyIK(config_path=path)
             driver.assert_not_called()
+
+    def test_dm_tracking_gains_reach_mit_packets(self):
+        from time import monotonic
+        from unittest.mock import Mock
+        from rebot_policyik_sdk.hardware_config import load_config
+        from rebot_policyik_sdk.rs_bus import DMBus
+
+        profile = DEFAULT_CONFIG.parent / "rebotarm_dm_dynamics.yaml"
+        with TemporaryDirectory() as tmp:
+            selector = Path(tmp) / "dm.yaml"
+            kp = [118, 119, 120, 17, 18, 19]
+            kd = [7, 8, 9, 1.5, 2, 2.5]
+            selector.write_text(yaml.safe_dump(dict(hardware_yaml=str(profile), tracking_gains=dict(kp=kp, kd=kd))))
+            bus = DMBus(load_config(selector))
+            bus.enabled = [Mock() for _ in range(6)]
+            bus.send([0.] * 6, [0.] * 6, monotonic())
+            for motor, p, d in zip(bus.enabled, kp, kd):
+                motor.send_mit.assert_called_once_with(0., 0., p, d, 0.)
+
+    def test_calibration_directory_uses_the_current_pair(self):
+        from rebot_policyik_sdk.hardware_config import load_config
+        from shutil import copyfile
+
+        profile = DEFAULT_CONFIG.parent / "rebotarm_rs.yaml"
+        source = load_config("rebotarm_rs_dynamics.yaml")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "exports"
+            folder.mkdir()
+            selector = root / "device.yaml"
+            selector.write_text(yaml.safe_dump(dict(hardware_yaml=str(profile), calibration_dir="exports",
+                                                    rs_tracking="auto")))
+            urdf = folder / "latest.urdf"
+            copyfile(source.gravity_urdf, urdf)
+            params = folder / "rs_joint_dynamics.yml"
+            with self.assertRaisesRegex(ValueError, "found none"):
+                load_config(selector)
+            copyfile(source.dynamics_yaml, params)
+            cfg = load_config(selector)
+            self.assertEqual((cfg.gravity_urdf, cfg.dynamics_yaml), (urdf, params))
+            self.assertEqual(cfg.rs_tracking, "full_dynamic_ripple")
+
+            raw = yaml.safe_load(params.read_text())
+            del raw["joints"][0]["torque_ripple"]
+            params.write_text(yaml.safe_dump(raw))
+            with self.assertRaisesRegex(ValueError, "Incomplete.*joint1"):
+                load_config(selector)
+            for row in raw["joints"]:
+                row.pop("torque_ripple", None)
+                row.pop("torque_offset_nm")
+            params.write_text(yaml.safe_dump(raw))
+            self.assertEqual(load_config(selector).rs_tracking, "full_dynamic")
+            copyfile(params, folder / "old.yaml")
+            with self.assertRaisesRegex(ValueError, "old.yaml"):
+                load_config(selector)

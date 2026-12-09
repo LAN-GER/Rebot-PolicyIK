@@ -161,6 +161,7 @@ class JointSegment:
         self.position_tolerance = HOME_TOLERANCE if parking else waypoint_tolerance
         self.duration = segment_duration(reference, self.target, speed, homing or parking)
         self.pace = 1.
+        self.applied_pace = 0.
         self.limiting_axis = None
         self.peak_velocity = 1.875 * (self.target - self.start) / self.duration
         self.reference = self.start
@@ -181,11 +182,19 @@ class JointSegment:
         dt = min(interval * self.pace, CONTROL_DT, self.duration - self.elapsed)
         # A single time scale keeps the quintic on the verified six-axis edge.
         dt *= reference_fraction(q, self.reference, self.peak_velocity * dt)
+        self.applied_pace = dt / interval if interval > 0 else 0.
         self.elapsed = min(self.duration, self.elapsed + dt)
         remaining = 1. - self.elapsed / self.duration
         scale = remaining**3 * (10. - 15. * remaining + 6. * remaining**2)
         self.reference = self.target + (self.start - self.target) * scale
         return self.reference
+
+    def derivatives(self):
+        u = self.elapsed / self.duration
+        rate = self.applied_pace / self.duration
+        delta = self.target - self.start
+        return (delta * (30 * u**2 * (1 - u)**2 * rate),
+                delta * (60 * u * (1 - u) * (1 - 2*u) * rate**2))
 
     def advance(self, interval, stamp, q, velocity):
         self.advance_reference(interval, q)

@@ -1,8 +1,12 @@
 # B601 模型来源 / Model provenance
 
-RS 和 DM 的 URDF、外观和碰撞 STL 均取自 Seeed 官方提交 `131dcf2c252802be54903e3f14c3222e16ce4125`。本项目按型号存放网格，URDF 中的网格路径相对于同目录的 `meshes/`。真机重力补偿、正运动学和 Pinocchio 对比均读取所选配置中的 URDF。[官方模型 / Official assets](https://github.com/Seeed-Projects/reBotArm_control_py/tree/131dcf2c252802be54903e3f14c3222e16ce4125/urdf)
+RS 和 DM 的运动学 URDF、外观和碰撞 STL 均取自 Seeed 官方提交 `131dcf2c252802be54903e3f14c3222e16ce4125`。本项目按型号存放网格，URDF 中的网格路径相对于同目录的 `meshes/`。正运动学和 Pinocchio 对比均读取所选配置中的 URDF。[官方模型 / Official assets](https://github.com/Seeed-Projects/reBotArm_control_py/tree/131dcf2c252802be54903e3f14c3222e16ce4125/urdf)
 
-Each profile selects one URDF for gravity compensation, forward kinematics and the Pinocchio baseline. The STL files match the pinned Seeed revision. Mesh paths are relative to the packaged URDF directory. When loading geometry with Pinocchio, pass that directory in `package_dirs`. [RS URDF](rs/b601_rs.urdf) · [DM URDF](dm/b601_dm.urdf)
+Each profile selects a kinematic URDF for forward kinematics and the Pinocchio baseline. The STL files match the pinned Seeed revision. Mesh paths are relative to the packaged URDF directory. When loading geometry with Pinocchio, pass that directory in `package_dirs`. [RS URDF](rs/b601_rs.urdf) · [DM URDF](dm/b601_dm.urdf)
+
+RS 的初始辨识模型位于 [config/rs_calibration](../config/rs_calibration/)，DM 的标称重力模型位于 [dm/gravity.urdf](dm/gravity.urdf)。 [上游模型](https://github.com/pioneer-yolo-12/rebot-dynamics-id/tree/50fda2f058c8c3f3d53c931daa6e83d718d00906/robots) · [许可证](LICENSE-rebot-dynamics-id)
+
+RS 初始配对的 `joint_dynamics.yaml` 取自参考工程提交 `986ecf0451dd8511c6681bc5d5f4d5644fb75034` 中的 `results/id_rs/calibrated/rs_joint_dynamics.yaml`。其中偏置及 126/140 阶谐波参数对应当时标定机台的电机零位。
 
 ## B601-RS
 

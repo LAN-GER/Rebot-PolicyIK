@@ -48,15 +48,44 @@ python3.10 -m venv .venv-hardware
 - **查看状态**　`state` 显示六个关节角，`end_state` 显示末端位姿。可恢复的目标错误会显示原因，机械臂保持位置，等待下一次输入。
 - **退出**　`q` 规划回零，确认稳定后失能。若回零受阻且仍能保持，清空路径后输入 `q` 重试。支撑好机械臂后可输入 `disable` 手动失能。
 
+### 动力学配置与辨识文件
+
+启用 RS 或 DM 的动力学配置前，在硬件环境安装一次前馈依赖。
+
+```bash
+.venv-hardware/bin/python -m pip install -e "./rebot_policyik_sdk[dynamics]"
+```
+
+**RS 全动力学前馈（示例 10）**
+
+每次辨识完成后，停止当前控制程序，将同一次导出的 **一个 URDF 和一个关节动力学 YAML** 放入 [config/rs_calibration/](config/rs_calibration/)，替换上一组。可直接保留导出文件名。程序每次启动时读取该目录中的一对文件，并打印实际路径和模式。模型网格、MJCF 和辨识报告无需复制。
+
+```bash
+.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --check-only
+.venv-hardware/bin/python examples/10_rs_calibrated_pose.py
+```
+
+`--check-only` 会在连接电机前完成加载并退出。正常运行时的目标输入和回零操作与示例 7 相同。用示例 7 时传入 `--config rebotarm_rs_dynamics.yaml`，即可使用同一组辨识文件和增益。
+
+**DM 标称重力前馈（示例 7）**
+
+```bash
+.venv-hardware/bin/python examples/7_arm_ik_control.py --config rebotarm_dm_dynamics.yaml
+```
+
+[config/dm_calibration/](config/dm_calibration/) 已预留给 DM 辨识导出。当前控制器通过 `gravity_urdf` 读取 DM 标称重力模型，DM 辨识文件的接入仍待实现。
+
+动力学模式的 MIT 增益在各自配置的 `tracking_gains.kp` 和 `tracking_gains.kd` 中设置，按 J1–J6 排列，重启后生效。[RS 配置](config/rebotarm_rs_dynamics.yaml) · [DM 配置](config/rebotarm_dm_dynamics.yaml) · [前馈模式与增益优先级](docs/development-notes.md#动力学配置和增益)
+
 ### 手动拖动与重力补偿
 
 示例 9 用当前六轴编码器角度计算重力前馈力矩 `g(q)`，通过 MIT 模式发送给电机。反馈与力矩计算为 30 Hz，两款配置默认以 500 Hz 发送 MIT 指令。启动时托住空载机械臂。在当前姿态接管后，程序用 0.5 秒从保持增益过渡到柔顺增益，随后关节参考跟随手动拖动。补偿精度取决于模型和负载，拖动时请托住机械臂并留出净空。[示例代码](examples/9_gravity_compensation.py) · [Seeed 参考实现](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/gravity_compensation.py)
 
 ```bash
-.venv-hardware/bin/python examples/9_gravity_compensation.py
+.venv-hardware/bin/python examples/9_gravity_compensation.py --config rebotarm_rs_dynamics.yaml
 ```
 
-输入 `tau` 查看 J1–J6 的模型重力力矩（N·m），`hold` 固定当前位置，`guide` 恢复拖动。停稳并清空回程路径后输入 `q`，控制器按所选型号规划回零，每轴参考速度上限为 15°/s，确认停稳到位后失能。RS 和 DM 分别读取各自配置的 `gravity_compensation` 参数，普通 IK 运动继续使用各轴的运动增益。
+输入 `tau` 查看 J1–J6 的模型重力力矩（N·m），`hold` 固定当前位置，`guide` 恢复拖动。停稳并清空回程路径后输入 `q`，控制器按所选型号规划回零，每轴参考速度上限为 15°/s，确认停稳到位后失能。拖动时的柔顺增益来自各型号基础配置的 `gravity_compensation`，保持时会恢复所选配置的逐轴 MIT 增益。
 
 手动拖动和原位保持直接使用实测关节角。输入 `q` 时，控制器按 URDF 的关节范围规划回零。若当前位置超出回零范围，控制器保持当前位置并提示原因。
 

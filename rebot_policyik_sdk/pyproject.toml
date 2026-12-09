@@ -9,6 +9,11 @@ description = "PolicyIK position and pose control for the Seeed reBot B601-RS an
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "PyYAML>=6", "pin>=3.9,<4", "torch>=2.9.1,<3", "motorbridge>=0.6,<1", "mujoco==3.8.1", "ompl==2.0.1"]
 
+[project.optional-dependencies]
+dynamics = [
+    "rebot-dynamics-id @ git+https://github.com/pioneer-yolo-12/rebot-dynamics-id.git@50fda2f058c8c3f3d53c931daa6e83d718d00906",
+]
+
 [tool.setuptools]
 packages = ["rebot_policyik_sdk"]
 package-dir = {rebot_policyik_sdk = "."}
@@ -18,6 +23,7 @@ version = {attr = "rebot_policyik_sdk.__version__"}
 
 [tool.setuptools.package-data]
 rebot_policyik_sdk = [
+    "config/rs_calibration/*", "config/dm_calibration/*", "models/dm/gravity.urdf", "models/LICENSE-rebot-dynamics-id",
     "config/*.yaml", "models/*/meshes/*/*.stl", "models/*/meshes/*/*.STL",
     "models/rs/b601_rs.pt", "models/rs/b601_rs.urdf", "models/rs/rs_collision.xml",
     "models/dm/b601_dm.pt", "models/dm/b601_dm.urdf", "models/dm/dm_arm.xml",

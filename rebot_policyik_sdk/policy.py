@@ -39,6 +39,32 @@ class JointPolicy:
             if (joint.idx_q, joint.idx_v, joint.nq, joint.nv) != (index, index, 1, 1):
                 raise ValueError(f"Unexpected model coordinates for {name}")
         self.data = self.model.createData()
+        self.feedforward = None
+        self.tracking = None
+        if config.gravity_urdf is not None:
+            try:
+                from rebot_dynamics_id import FeedforwardCompensator
+            except ModuleNotFoundError as exc:
+                if exc.name != "rebot_dynamics_id":
+                    raise
+                raise ImportError("The selected gravity profile requires rebot-policyik-sdk[dynamics]") from exc
+
+            if config.rs_tracking:
+                from .rs_tracking import RSTracking
+                calibration = config.dynamics_yaml
+                self.feedforward = FeedforwardCompensator(mode="full_dynamic", urdf_path=config.gravity_urdf,
+                                                          dyn_config_path=calibration, friction_scale=1.)
+                self.tracking = RSTracking(self.feedforward, calibration, config.rs_tracking)
+            else:
+                self.feedforward = FeedforwardCompensator(mode="urdf_gravity", urdf_path=config.gravity_urdf)
+            model = self.feedforward.model
+            if model.nq != 6 or list(model.names)[1:] != JOINTS:
+                raise ValueError("Gravity URDF must have six scalar joints in J1–J6 order")
+            # Both built-in arms use the same joint names but have opposing axis signs.
+            axes = pin.computeJointJacobians(model, self.feedforward.data, pin.neutral(model))
+            sdk_axes = pin.computeJointJacobians(self.model, self.data, pin.neutral(self.model))
+            if not np.allclose(axes, sdk_axes[:, :6], atol=1e-6):
+                raise ValueError("Gravity URDF joint axes do not match the configured arm")
         tcp_frame = self.model.frames[self.model.getFrameId(self.frame)]
         # Rigid link lengths bound the radius even when all links align.
         self.reach_radius = np.linalg.norm(tcp_frame.placement.translation)
@@ -112,8 +138,17 @@ class JointPolicy:
         self.reference = target
         self.previous_velocity = velocity.copy()
 
+    def tracking_torque(self, q, reference, velocity, acceleration):
+        tau = six(self.tracking.torque(q, reference, velocity, acceleration))
+        limits = self.model.effortLimit[:6]
+        return np.clip(tau, -limits, limits)
+
     def gravity(self, q):
-        gravity = six(pin.computeGeneralizedGravity(self.model, self.data, self.model_q(q))[:6])
+        q = six(q)
+        if self.feedforward is None:
+            gravity = six(pin.computeGeneralizedGravity(self.model, self.data, self.model_q(q))[:6])
+        else:
+            gravity = six(self.feedforward.compute(q_meas=q))
         if np.any(np.abs(gravity) > self.model.effortLimit[:6]):
             raise ValueError("Gravity feedforward exceeds the URDF torque limit")
         return gravity

@@ -4,7 +4,7 @@
 
 **版本**　训练与仿真 0.1.0 · 真机 SDK 0.6.0
 
-终端同时显示中文和英文。两个真机示例加 `--details` 可查看逐轴运动诊断，评估加 `--details` 可查看逐回合指标。影子预检默认显示结论和报告路径，脚本需读取标准输出 JSON 时请加 `--json`。命令行遇到未处理异常时会显示一行原因；开发调试时可设置 `POLICYIK_DEBUG=1` 查看该异常的调用栈。下列命令仅查询版本。
+终端同时显示中文和英文。示例 7 和纯位置示例加 `--details` 可查看逐轴运动诊断，评估加 `--details` 可查看逐回合指标。影子预检默认显示结论和报告路径，脚本需读取标准输出 JSON 时请加 `--json`。命令行遇到未处理异常时会显示一行原因；开发调试时可设置 `POLICYIK_DEBUG=1` 查看该异常的调用栈。下列命令仅查询版本。
 
 ```bash
 .venv/bin/python -m rebot_policyik.train --version
@@ -136,14 +136,14 @@ uv run --frozen python -m rebot_policyik.sim_xyz
 
 移动和正常回零均在关节空间规划。执行每段时检查实测构型、上一参考、新参考和按测得速度外推一个控制周期的路径。模型包含底座、连杆、夹爪和基座坐标系地面，按仿真 MJCF 的碰撞过滤与装配排除对工作。SDK 用空载手指全开合行程的凸包处理独立控制的夹爪。外部障碍、工件和加装工具需现场留净空。路径沿边按至多 0.5° 的关节空间距离采样，每个碰撞几何体增加 0.75 mm 余量；真机定位误差由编码器估计。
 
-真机 SDK 0.6.0 自带六轴配置、运动学和动力学 URDF、碰撞模型及 PPO 权重。MotorBridge 提供 SocketCAN 电机驱动，Pinocchio 计算正运动学和重力补偿。可在本仓库根目录用独立的 Python 3.10 环境安装。
+真机 SDK 0.6.0 自带六轴配置、运动学和动力学 URDF、碰撞模型及 PPO 权重。MotorBridge 提供 RS SocketCAN 和 DM 串口电机驱动，Pinocchio 计算正运动学和重力补偿。可在本仓库根目录用独立的 Python 3.10 环境安装。
 
 ```bash
 python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
 ```
 
-**RS 真机参数**在 [config/rebotarm_rs.yaml](../config/rebotarm_rs.yaml)。`channel` 为 SocketCAN 接口，`rate` 为 MIT 发送频率（默认 500 Hz），`joints` 按 J1–J6 列出电机型号、CAN ID 和每轴的 `kp`、`kd`。反馈和 PPO 更新为 30 Hz。可编辑安装后，修改 YAML 并重新启动程序即可生效。两种真机示例和影子验证都支持 `--config 文件路径`，Python 接口使用 `PolicyIK(config_path=...)`。配置里的 URDF 相对 YAML 所在目录解析。
+**基础真机参数**按型号保存在 YAML 中。`channel` 为 SocketCAN 接口或 DM 串口路径，`rate` 为 MIT 发送频率（默认 500 Hz），`joints` 按 J1–J6 列出电机型号、ID 和每轴的 `kp`、`kd`。反馈和 PPO 更新为 30 Hz。示例 7、示例 9、纯位置示例和影子预检支持 `--config 文件路径`，Python 接口使用 `PolicyIK(config_path=...)`。配置中的相对路径从声明它的 YAML 所在目录解析。[RS 配置](../config/rebotarm_rs.yaml) · [DM 配置](../config/rebotarm_dm.yaml)
 
 ```python
 from rebot_policyik_sdk import MotionRejected, PolicyIK
@@ -178,6 +178,16 @@ with PolicyIK() as arm:
 启动后终端显示 `RRT-Connect + PolicyIK`。每行输入三个用空格分隔的基座系绝对坐标，单位为米。到位后机械臂保持位置，可继续输入下一组坐标。超时会报告原因并保持当前位置，继续等待输入。加 `--details` 可查看详细诊断，SDK 调用者可通过 `diagnostics=report` 取得完整数据。可在启动命令末尾加三个坐标作为首个目标，也可加 `--up-5mm` 先从当前位置上移 5 mm。两种方式到位后都进入同一个输入提示。
 
 确认回零路径畅通、零位有支撑后，输入 `q` 并回车，六轴将回到关节零位再失能。输入结束（Ctrl+D）也会正常回零退出，空行继续等待。Ctrl+C 也会请求回零。
+
+### 动力学配置和增益
+
+- **RS**　[RS 动力学配置](../config/rebotarm_rs_dynamics.yaml)通过 `hardware_yaml` 继承 RS 基础配置，再从 `calibration_dir` 加载一份辨识 URDF 和一份关节动力学 YAML。示例 10 默认选择此配置，`--check-only` 会打印实际文件和解析后的模式，然后离线退出。完整的更新步骤见[快速使用](../README.md#动力学配置与辨识文件)。
+- **DM**　[DM 动力学配置](../config/rebotarm_dm_dynamics.yaml)继承 DM 基础配置，`gravity_urdf` 选择标称重力模型。将来导出的两份 DM 文件可存入 [config/dm_calibration/](../config/dm_calibration/)。当前加载器读取配置中的标称 URDF，DM 辨识文件的自动加载仍待实现。
+- **增益**　动力学配置中的 `tracking_gains.kp` 和 `tracking_gains.kd` 覆盖基础配置中 `joints` 的对应值。每组按 J1–J6 填六个有限、非负的数值，重启后生效。RS 默认使用 rectangle 增益，DM 默认沿用现有 MIT 增益。示例 9 的柔顺增益在基础配置的 `gravity_compensation` 中调整。
+
+RS 的 `rs_tracking: auto` 根据辨识 YAML 选择模式。纯物理参数使用 `full_dynamic`，包含完整六轴偏置和谐波系数时使用 `full_dynamic_ripple`。本机偏置和谐波适用于辨识时的机械臂及编码器零位。若只需使用物理参数，可显式设置 `rs_tracking: full_dynamic`。同一目录留多份同类型文件或缺失其中一份时，RS 配置加载会报错。
+
+RS 全动力学跟踪在 MIT 发送循环中根据实测关节角和五次曲线的参考速度、加速度计算力矩，外环积分按反馈周期更新并限幅。DM 的前馈力矩来自实测关节角的重力项。示例 9 的手动拖动使用重力项。两款机械臂的运动学、碰撞检查和 PPO 权重由基础型号配置决定。
 
 ### 按官方示例输入末端位姿
 

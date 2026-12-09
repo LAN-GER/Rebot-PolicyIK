@@ -1,6 +1,6 @@
 """Project-owned six-axis B601 MIT configuration."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 from pathlib import Path
 
@@ -41,6 +41,9 @@ class HardwareConfig:
     joints: tuple[MotorConfig, ...]
     home_deg: tuple[float, ...]
     gravity_compensation: GravityCompensationConfig | None = None
+    gravity_urdf: Path | None = None
+    rs_tracking: str | None = None
+    dynamics_yaml: Path | None = None
 
     @property
     def actor(self):
@@ -53,17 +56,52 @@ class HardwareConfig:
 
 def config_path(path):
     path = Path(path)
-    if not path.exists() and path.name == str(path) and path.name in (RS_CONFIG, "rebotarm_dm.yaml", DEFAULT_CONFIG.name):
+    if path.parent == Path(".") and not path.exists() and (DEFAULT_CONFIG.parent / path).is_file():
         path = DEFAULT_CONFIG.parent / path
     return path.resolve()
 
 
+def _calibration_file(directory, suffixes):
+    matches = sorted(p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in suffixes)
+    if len(matches) != 1:
+        found = ", ".join(p.name for p in matches) or "none"
+        raise ValueError(f"Expected one {'/'.join(suffixes)} file in {directory}, found {found}")
+    return matches[0]
+
+
+def _tracking_gains(values):
+    for key in ("kp", "kd"):
+        gains = values.get(key) if isinstance(values, dict) else None
+        if not isinstance(gains, list) or len(gains) != len(JOINTS) or not all(
+            type(v) in (int, float) and isfinite(v) and v >= 0 for v in gains
+        ):
+            raise ValueError(f"tracking_gains.{key} must contain six finite, nonnegative numbers in J1–J6 order")
+    return values["kp"], values["kd"]
+
+
 def load_config(path=DEFAULT_CONFIG):
     path = config_path(path)
-    raw = yaml.safe_load(path.read_text())
-    if "hardware_yaml" in raw:
-        path = path.parent / raw["hardware_yaml"]
+    visited = set()
+    rs_tracking = None
+    tracking_gains = None
+    gravity_urdf = None
+    calibration_dir = None
+    while True:
+        if path in visited:
+            raise ValueError(f"Circular hardware_yaml reference at {path}")
+        visited.add(path)
         raw = yaml.safe_load(path.read_text())
+        if rs_tracking is None:
+            rs_tracking = raw.get("rs_tracking")
+        if tracking_gains is None and "tracking_gains" in raw:
+            tracking_gains = _tracking_gains(raw["tracking_gains"])
+        if gravity_urdf is None and "gravity_urdf" in raw:
+            gravity_urdf = (path.parent / raw["gravity_urdf"]).resolve()
+        if calibration_dir is None and "calibration_dir" in raw:
+            calibration_dir = (path.parent / raw["calibration_dir"]).resolve()
+        if "hardware_yaml" not in raw:
+            break
+        path = (path.parent / raw["hardware_yaml"]).resolve()
     arm = raw.get("arm", "rs")  # Existing RS device profiles predate this key.
     if arm not in ("dm", "rs"):
         raise ValueError(f"Unknown B601 arm: {arm}")
@@ -96,4 +134,32 @@ def load_config(path=DEFAULT_CONFIG):
         guide = GravityCompensationConfig(**raw["gravity_compensation"])
         if not all(isfinite(v) and v > 0 for v in (guide.kp, guide.kd, guide.transition_s)):
             raise ValueError("Gravity compensation gains and transition_s must be finite and positive")
-    return HardwareConfig(arm, raw["channel"], rate, urdf, raw["end_effector_frame"], motors, home, guide)
+    dynamics_yaml = None
+    # Existing custom selectors may name the previous bundled RS gravity file.
+    bundled_rs_urdf = (SDK / "models/rs/gravity.urdf").resolve()
+    if calibration_dir is None and gravity_urdf == bundled_rs_urdf and not bundled_rs_urdf.exists():
+        calibration_dir = DEFAULT_CONFIG.parent / "rs_calibration"
+        gravity_urdf = None
+    if calibration_dir is not None:
+        if arm != "rs" or gravity_urdf is not None:
+            raise ValueError("calibration_dir supplies both files for an RS profile")
+        gravity_urdf = _calibration_file(calibration_dir, (".urdf",))
+        dynamics_yaml = _calibration_file(calibration_dir, (".yaml", ".yml"))
+    if gravity_urdf is not None and not gravity_urdf.is_file():
+        raise FileNotFoundError(gravity_urdf)
+    if rs_tracking is not None:
+        if arm != "rs" or gravity_urdf is None or rs_tracking not in ("auto", "full_dynamic", "full_dynamic_ripple"):
+            raise ValueError("Expected an RS gravity URDF and a supported RS tracking mode")
+        if dynamics_yaml is None:
+            # Explicit gravity_urdf profiles predate calibration_dir.
+            dynamics_yaml = _calibration_file(DEFAULT_CONFIG.parent / "rs_calibration", (".yaml", ".yml"))
+        from .rs_tracking import resolve_tracking_mode
+        rs_tracking = resolve_tracking_mode(dynamics_yaml, rs_tracking)
+        if tracking_gains is None:
+            # Older custom RS tracking profiles inherit the bundled rectangle preset.
+            preset = DEFAULT_CONFIG.parent / "rebotarm_rs_dynamics.yaml"
+            tracking_gains = _tracking_gains(yaml.safe_load(preset.read_text()).get("tracking_gains"))
+    if tracking_gains is not None:
+        motors = tuple(replace(m, kp=kp, kd=kd) for m, kp, kd in zip(motors, *tracking_gains))
+    return HardwareConfig(arm, raw["channel"], rate, urdf, raw["end_effector_frame"], motors, home, guide,
+                          gravity_urdf, rs_tracking, dynamics_yaml)
