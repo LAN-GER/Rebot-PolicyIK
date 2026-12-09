@@ -15,6 +15,15 @@ JOINTS = [f"joint{i}" for i in range(1, 7)]
 
 
 @dataclass(frozen=True)
+class PositionVelocityConfig:
+    vel_kp: float
+    vel_ki: float
+    pos_kp: float
+    pos_ki: float
+    vlim: float
+
+
+@dataclass(frozen=True)
 class MotorConfig:
     name: str
     motor_id: int
@@ -22,6 +31,7 @@ class MotorConfig:
     model: str
     kp: float
     kd: float
+    pos_vel: PositionVelocityConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -44,6 +54,8 @@ class HardwareConfig:
     gravity_urdf: Path | None = None
     rs_tracking: str | None = None
     dynamics_yaml: Path | None = None
+    arm_control_mode: str = "mit"
+    j2_positive_zero_tolerance_deg: float = 0.
 
     @property
     def actor(self):
@@ -106,7 +118,20 @@ def load_config(path=DEFAULT_CONFIG):
     if arm not in ("dm", "rs"):
         raise ValueError(f"Unknown B601 arm: {arm}")
     models = ("4340P", "4310") if arm == "dm" else ("rs-06", "rs-00")
-    motors = tuple(MotorConfig(**values) for values in raw["joints"])
+    mode = raw.get("arm_control_mode", "mit")
+    if mode != "mit" and (arm, mode) != ("dm", "posvel"):
+        raise ValueError(f"Unsupported {arm.upper()} arm_control_mode: {mode}")
+    j2_zero = raw.get("j2_positive_zero_tolerance_deg", 0.)
+    if type(j2_zero) not in (int, float) or not 0 <= j2_zero <= 2 or (j2_zero and arm != "dm"):
+        raise ValueError("j2_positive_zero_tolerance_deg must be within 0–2° for DM")
+    motors = []
+    for values in raw["joints"]:
+        joint = dict(values)
+        params = joint.pop("pos_vel", None)
+        if params is not None:
+            params = PositionVelocityConfig(**params)
+        motors.append(MotorConfig(**joint, pos_vel=params))
+    motors = tuple(motors)
     if [m.name for m in motors] != JOINTS:
         raise ValueError("Expected the six arm joints in J1–J6 order")
     if len({m.motor_id for m in motors}) != 6:
@@ -120,6 +145,11 @@ def load_config(path=DEFAULT_CONFIG):
             raise ValueError(f"Unknown {arm} motor model for {motor.name}")
         if any(not isfinite(gain) or gain < 0 for gain in (motor.kp, motor.kd)):
             raise ValueError(f"Invalid MIT gains for {motor.name}")
+        if mode == "posvel":
+            pv = motor.pos_vel
+            if (pv is None or not all(isfinite(v) and v >= 0 for v in (pv.vel_kp, pv.vel_ki, pv.pos_kp, pv.pos_ki))
+                    or not isfinite(pv.vlim) or pv.vlim <= 0):
+                raise ValueError(f"Invalid POS_VEL parameters for {motor.name}")
     rate = float(raw["rate"])
     if not isfinite(rate) or rate <= 0 or not isinstance(raw["channel"], str) or not raw["channel"].strip():
         raise ValueError("Expected a hardware channel and positive MIT send rate")
@@ -162,4 +192,4 @@ def load_config(path=DEFAULT_CONFIG):
     if tracking_gains is not None:
         motors = tuple(replace(m, kp=kp, kd=kd) for m, kp, kd in zip(motors, *tracking_gains))
     return HardwareConfig(arm, raw["channel"], rate, urdf, raw["end_effector_frame"], motors, home, guide,
-                          gravity_urdf, rs_tracking, dynamics_yaml)
+                          gravity_urdf, rs_tracking, dynamics_yaml, mode, j2_zero)

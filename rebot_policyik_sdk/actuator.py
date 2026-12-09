@@ -12,7 +12,6 @@ class RebotArm:
     """One B601 control session. Construction does not open the CAN bus."""
 
     has_gripper = False
-    arm_control_mode = "mit"
 
     def __init__(self, hw_yaml=None, **policy_options):
         config = DEFAULT_CONFIG if hw_yaml is None else Path(hw_yaml)
@@ -25,3 +24,7 @@ class RebotArm:
     def get_state(self, request_feedback=True):
         """Return copies of (q, dq, torque) from the streamed six-axis feedback."""
         return self.policy.get_joint_state()
+
+    @property
+    def arm_control_mode(self):
+        return self.policy.arm_control_mode

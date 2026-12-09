@@ -50,7 +50,7 @@ The read-only preflight samples all six encoders and rehearses a 5 mm lift on si
 
 ### Dynamics profiles and calibration files
 
-Install the feedforward dependency once to use either arm’s dynamics profile.
+Install the feedforward dependency once to use calibrated RS dynamics.
 
 ```bash
 .venv-hardware/bin/python -m pip install -e "./rebot_policyik_sdk[dynamics]"
@@ -67,25 +67,27 @@ After identification, stop the controller and replace the previous pair in [conf
 
 Use `--check-only` to load the files offline. In a hardware session, targets and homing work as in example 7. To use the same calibration and gains with example 7, pass `--config rebotarm_rs_dynamics.yaml`.
 
-**DM nominal gravity feedforward (example 7)**
+To tune the RS MIT gains, edit `tracking_gains.kp` and `tracking_gains.kd` in J1–J6 order and restart. [RS dynamics profile](config/rebotarm_rs_dynamics.yaml)
+
+### DM position–velocity control
 
 ```bash
-.venv-hardware/bin/python examples/7_arm_ik_control.py --config rebotarm_dm_dynamics.yaml
+.venv-hardware/bin/python examples/7_arm_ik_control.py --config rebotarm_dm.yaml
 ```
 
-[config/dm_calibration/](config/dm_calibration/) is reserved for DM identification exports. The controller currently loads the nominal DM gravity model through `gravity_urdf`. Loading an identified DM pair is pending.
+DM uses `POS_VEL` by default for six-axis IK, holding and homing. The base DM profile configures the inner position and velocity loops and each joint’s speed limit under `joints[].pos_vel`. Each command carries a target angle and a speed limit. The DM calibration directory is reserved for future exports. [DM profile](config/rebotarm_dm.yaml) · [DM calibration directory](config/dm_calibration/) · [Development notes](docs/development-notes.en.md#dynamics-profiles-and-gains)
 
-Both dynamics profiles read MIT gains from `tracking_gains.kp` and `tracking_gains.kd` in J1–J6 order. Restart after editing. [RS profile](config/rebotarm_rs_dynamics.yaml) · [DM profile](config/rebotarm_dm_dynamics.yaml) · [Feedforward modes and gain precedence](docs/development-notes.en.md#dynamics-profiles-and-gains)
+DM accepts J2 zero-position readings up to +2° by default. The initial hold target is capped at 0°. The controller collision-checks the sweep from the measured angle to the hold target.
 
 ### Hand guiding with gravity compensation
 
-Example 9 computes the joint gravity torques `g(q)` from the six measured angles and sends them as MIT feedforward. Feedback and gravity torques update at 30 Hz. Both profiles send MIT commands at 500 Hz by default. Support the unloaded arm at startup. After taking over at the measured pose, the controller blends from holding gains to compliant gains over 0.5 s. The joint references then follow the arm as you guide it by hand. Compensation depends on the model and load. Support the arm and keep its path clear. [Example code](examples/9_gravity_compensation.py) · [Seeed reference implementation](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/gravity_compensation.py)
+Example 9 starts a separate MIT session for either arm and computes the joint gravity torques `g(q)` from the six measured angles and sends them as MIT feedforward. Feedback and gravity torques update at 30 Hz. Both profiles send MIT commands at 500 Hz by default. Support the unloaded arm at startup. After taking over at the measured pose, the controller blends from holding gains to compliant gains over 0.5 s. The joint references then follow the arm as you guide it by hand. Compensation depends on the model and load. Support the arm and keep its path clear. [Example code](examples/9_gravity_compensation.py) · [Seeed reference implementation](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/gravity_compensation.py)
 
 ```bash
 .venv-hardware/bin/python examples/9_gravity_compensation.py --config rebotarm_rs_dynamics.yaml
 ```
 
-Enter `tau` to show the six model feedforward torques in N·m, `hold` to hold the current posture, or `guide` to resume hand guiding. With the arm still and the return path clear, enter `q` to park the selected arm at a reference speed of up to 15°/s per joint and disable after settling. Hand guiding uses the compliance gains under `gravity_compensation` in the base device profile. Holding restores the selected profile’s per-joint MIT gains.
+Enter `tau` to show the six model feedforward torques in N·m, `hold` to hold the current posture, or `guide` to resume hand guiding. With the arm still and the return path clear, enter `q` to park the selected arm at a reference speed of up to 15°/s per joint and disable after settling. Hand guiding uses the compliance gains under `gravity_compensation` in the base device profile. Holding restores the selected profile’s per-joint MIT gains. To use the separate nominal gravity URDF and MIT holding gains on DM, install the feedforward dependency and pass `--config rebotarm_dm_dynamics.yaml` to example 9.
 
 Hand guiding and stationary hold use the measured joint angles directly. On `q`, the controller plans the return within the URDF joint ranges. If the measured pose is outside the homing range, the controller holds it and reports the reason.
 
@@ -100,7 +102,7 @@ from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.controllers import RebotArmEndPose
 ```
 
-`RebotArm()` reads this project's arm selector. If your application passes a hardware YAML explicitly, point it to the corresponding project profile. Continue using `ctrl.start()`, `ctrl.move_to_ik(...)` and `ctrl.end()`. Compatibility covers the six-axis MIT pose interface in example 7. The application manages the gripper separately. [Complete example](examples/7_arm_ik_control.py)
+`RebotArm()` reads this project's arm selector. If your application passes a hardware YAML explicitly, point it to the corresponding project profile. Continue using `ctrl.start()`, `ctrl.move_to_ik(...)` and `ctrl.end()`. Compatibility covers the six-axis pose interface in example 7, with MIT on RS and position–velocity control on DM by default. The application manages the gripper separately. [Complete example](examples/7_arm_ik_control.py)
 
 ## Train and evaluate
 

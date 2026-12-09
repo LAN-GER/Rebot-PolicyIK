@@ -72,7 +72,7 @@ class RSBus:
         self.require_fresh(stamp, stage)
         return stamp, q
 
-    def mode_mit(self):
+    def configure_mode(self):
         for m in self.motors:
             m.ensure_mode(Mode.MIT, 1000)
 
@@ -165,10 +165,34 @@ class RSBus:
 class DMBus(RSBus):
     """DM serial bridge. Takeover uses timestamped DM state replies at every stage."""
 
+    def __init__(self, config, *, pos_vel_speed=None):
+        super().__init__(config)
+        self.pos_vel_speed = pos_vel_speed
+
     def _open_motors(self):
         self.bus = Controller.from_dm_serial(self.channel, 921600)
         for j in self.joints:
             self.motors.append(self.bus.add_damiao_motor(j.motor_id, j.feedback_id, j.model))
+
+    def configure_mode(self):
+        if self.pos_vel_speed is None:
+            return super().configure_mode()
+        for motor, joint in zip(self.motors, self.joints):
+            pv = joint.pos_vel
+            try:
+                for register, gain in enumerate((pv.vel_kp, pv.vel_ki, pv.pos_kp, pv.pos_ki), 25):
+                    motor.write_register_f32(register, gain)
+                sleep(.02)  # Allow the drive to process POS_VEL parameters before switching.
+                motor.ensure_mode(Mode.POS_VEL, 1000)
+            except Exception as exc:
+                raise RuntimeError(f"{joint.name}: POS_VEL setup failed: {exc}") from exc
+
+    def send(self, reference, gravity, stamp, *, guide_blend=0., velocity=None):
+        if self.pos_vel_speed is None:
+            return super().send(reference, gravity, stamp, guide_blend=guide_blend, velocity=velocity)
+        for motor, joint, position in zip(self.enabled, self.joints, reference):
+            self.require_fresh(stamp, f"Before POS_VEL output to {joint.name}")
+            motor.send_pos_vel(float(position), min(joint.pos_vel.vlim, self.pos_vel_speed))
 
     def measured_start(self, readers, stage):
         requested = monotonic()

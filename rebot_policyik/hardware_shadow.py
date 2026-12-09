@@ -121,7 +121,7 @@ def main():
     weights = args.weights or (None if args.actor else bundled_checkpoint(profile.arm))
     report = dict(arm=profile.arm, encoder_source=str(args.from_capture) if args.from_capture else "live", timestamp=time.time(), policy_sha256=hashlib.sha256(weights.read_bytes()).hexdigest() if weights and weights.is_file() else None,
                   rehearsal_actor_sha256=actor_digest,
-                  rehearsal_model="installed hybrid SDK / RRT-Connect + PolicyIK, project MIT config, MuJoCo plant",
+                  rehearsal_model=f"installed hybrid SDK / RRT-Connect + PolicyIK, {profile.arm_control_mode}, MuJoCo plant",
                   offset_m=OFFSET.tolist(), summary=summary, live_shadow=live,
                   simulated_from_last_measurement=simulated)
     payload = json.dumps(report, allow_nan=False)

@@ -1,6 +1,6 @@
 hardware_yaml: rebotarm_dm.yaml
 gravity_urdf: ../models/dm/gravity.urdf
-# MIT 跟踪增益，按 J1–J6 排列 / MIT tracking gains in J1–J6 order.
+# 示例 9 的 MIT 保持增益 / MIT holding gains for example 9.
 tracking_gains:
   kp: [120, 120, 120, 18, 18, 18]
   kd: [8, 8, 8, 2, 2, 2]

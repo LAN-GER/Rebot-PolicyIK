@@ -19,7 +19,7 @@ def six(values):
 
 class JointPolicy:
     def __init__(self, actor_path, *, config=None, j2_zero_tolerance_deg=DEFAULT_J2_ZERO_DEG,
-                 j3_zero_tolerance_deg=DEFAULT_J3_ZERO_DEG):
+                 j3_zero_tolerance_deg=DEFAULT_J3_ZERO_DEG, use_gravity_feedforward=True):
         if j2_zero_tolerance_deg not in J2_ZERO_TOLERANCES_DEG:
             raise ValueError(f"j2_zero_tolerance_deg must be one of {J2_ZERO_TOLERANCES_DEG}")
         if j3_zero_tolerance_deg not in J3_ZERO_TOLERANCES_DEG:
@@ -41,7 +41,8 @@ class JointPolicy:
         self.data = self.model.createData()
         self.feedforward = None
         self.tracking = None
-        if config.gravity_urdf is not None:
+        self.use_gravity_feedforward = use_gravity_feedforward
+        if use_gravity_feedforward and config.gravity_urdf is not None:
             try:
                 from rebot_dynamics_id import FeedforwardCompensator
             except ModuleNotFoundError as exc:
@@ -75,9 +76,12 @@ class JointPolicy:
         self.low = np.maximum(self.train_low, self.model.lowerPositionLimit[:6])
         self.high = np.minimum(self.train_high, self.model.upperPositionLimit[:6])
         self.feedback_low = self.low.copy()
+        self.feedback_high = self.high.copy()
         for i, tolerance in ((1, j2_zero_tolerance_deg), (2, j3_zero_tolerance_deg)):
             if self.low[i] == 0:
                 self.feedback_low[i] -= np.deg2rad(tolerance)
+        if self.high[1] == 0:
+            self.feedback_high[1] += np.deg2rad(config.j2_positive_zero_tolerance_deg)
         for pose in setup["fk_checks"]:
             p, r, _ = self.fk(six(pose["q"]))
             if max(np.abs(p - pose["xyz"]).max(), np.abs(r - pose["rotation"]).max()) > 1e-5:
@@ -101,14 +105,14 @@ class JointPolicy:
 
     def feedback_violations(self, q):
         q = six(q)
-        return (q < self.feedback_low) | (q > self.high)
+        return (q < self.feedback_low) | (q > self.feedback_high)
 
     def check_feedback_limits(self, q):
         bad = self.feedback_violations(q)
         if bad.any():
             joints = ", ".join(
                 f"{JOINTS[i]} measured {np.rad2deg(q[i]):.5f} deg "
-                f"(allowed {np.rad2deg(self.feedback_low[i]):.5f} to {np.rad2deg(self.high[i]):.5f} deg)"
+                f"(allowed {np.rad2deg(self.feedback_low[i]):.5f} to {np.rad2deg(self.feedback_high[i]):.5f} deg)"
                 for i in np.flatnonzero(bad))
             raise ValueError(f"Outside {self.config.arm.upper()} feedback limits: {joints}")
 
@@ -144,6 +148,8 @@ class JointPolicy:
         return np.clip(tau, -limits, limits)
 
     def gravity(self, q):
+        if not self.use_gravity_feedforward:
+            return np.zeros(6)
         q = six(q)
         if self.feedforward is None:
             gravity = six(pin.computeGeneralizedGravity(self.model, self.data, self.model_q(q))[:6])

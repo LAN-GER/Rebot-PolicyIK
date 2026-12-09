@@ -1,4 +1,4 @@
-"""Run the installed hardware SDK against an in-memory MIT plant. No CAN transport."""
+"""Run the installed hardware SDK against an in-memory plant."""
 
 import json
 from pathlib import Path
@@ -15,6 +15,7 @@ from rebot_policyik_sdk.policy import JOINTS
 from rebot_policyik_sdk.servo_io import DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
 import mujoco
 import numpy as np
+from motorbridge import Mode
 
 
 class Plant:
@@ -36,6 +37,10 @@ class Plant:
         mujoco.mj_forward(m, d)
         self.offset = offset
         self.references = np.asarray(start).copy()
+        self.drive_reference = self.references.copy()
+        # The replay starts from a settled pose, so initialize the simulated
+        # drive's integrator with the static load. This is not a host torque command.
+        self.drive_integral = d.qfrc_bias[[m.joint(name).dofadr[0] for name in JOINTS]].copy()
         self.origin = None
         self.trace = []
         self.handles = [MemoryMotor(self, i) for i in range(6)]
@@ -47,7 +52,26 @@ class Plant:
         m.actuator_gainprm[aid, 0] = kp
         m.actuator_biasprm[aid, 1:3] = [-kp, -kd]
         d.ctrl[aid] = pos - self.offset[i] + (tau + kd * vel) / kp
+        self._step_after_send(i)
+
+    def send_pos_vel(self, i, pos, vlim):
+        """Approximate the DM drive with a rate-limited reference and bounded integral."""
+        m, d = self.model, self.data
+        self.references[i] = pos
+        dt = m.opt.timestep
+        self.drive_reference[i] += np.clip(pos - self.drive_reference[i], -vlim * dt, vlim * dt)
+        target = self.drive_reference[i] - self.offset[i]
+        aid = self.ids[i]
+        kp = m.actuator_gainprm[aid, 0]
+        lo, hi = m.actuator_forcerange[aid]
+        self.drive_integral[i] = np.clip(self.drive_integral[i] + 2 * kp * (target - d.qpos[self.idx[i]]) * dt,
+                                         lo, hi)
+        d.ctrl[aid] = target + self.drive_integral[i] / kp
+        self._step_after_send(i)
+
+    def _step_after_send(self, i):
         if i == 5:
+            m, d = self.model, self.data
             mujoco.mj_step(m, d)
             mujoco.mj_forward(m, d)
             if self.origin is not None:
@@ -57,7 +81,7 @@ class Plant:
                                        error_mm=float(np.linalg.norm(delta - [0, 0, 5])),
                                        collision=bool(d.ncon), reference_rad=self.references.tolist()))
             if d.ncon:
-                raise RuntimeError("Contact in MuJoCo MIT plant")
+                raise RuntimeError("Contact in MuJoCo control plant")
 
 
 class MemoryMotor:
@@ -65,6 +89,8 @@ class MemoryMotor:
         self.plant, self.i = plant, index
         self.sequence = 0
         self.enabled = False
+        self.mode = None
+        self.registers = {}
 
     def request_feedback(self):
         self.sequence += 1
@@ -82,14 +108,23 @@ class MemoryMotor:
         return 0, 0
 
     def ensure_mode(self, mode, timeout):
-        pass
+        self.mode = mode
+
+    def write_register_f32(self, register, value):
+        self.registers[register] = value
 
     def enable(self):
         self.enabled = True
 
     def send_mit(self, pos, vel, kp, kd, tau):
+        assert self.mode == Mode.MIT
         self.sequence += 1
         self.plant.send(self.i, pos, vel, kp, kd, tau)
+
+    def send_pos_vel(self, pos, vlim):
+        assert self.mode == Mode.POS_VEL
+        self.sequence += 1
+        self.plant.send_pos_vel(self.i, pos, vlim)
 
     def disable(self):
         self.enabled = False
@@ -110,16 +145,23 @@ def replay(samples, actor, *, config_path=DEFAULT_CONFIG, j2_zero_tolerance_deg=
         if invalid[:, i].any():
             details.append(dict(joint=i+1, outside_frames=int(invalid[:, i].sum()),
                                 measured_deg=np.rad2deg([readings[:, i].min(), readings[:, i].max()]).tolist(),
-                                allowed_deg=np.rad2deg([policy.feedback_low[i], policy.high[i]]).tolist()))
+                                allowed_deg=np.rad2deg([policy.feedback_low[i], policy.feedback_high[i]]).tolist()))
         small = (readings[:, i] < policy.low[i]) & ~invalid[:, i]
         if small.any():
             tolerated.append(dict(joint=i+1, frames=int(small.sum()),
                                   min_reading_deg=float(np.rad2deg(readings[small, i].min())),
                                   feedback_min_deg=float(np.rad2deg(policy.feedback_low[i])),
                                   reference_min_deg=float(np.rad2deg(policy.low[i]))))
+        above = (readings[:, i] > policy.high[i]) & ~invalid[:, i]
+        if above.any():
+            tolerated.append(dict(joint=i+1, frames=int(above.sum()),
+                                  max_reading_deg=float(np.rad2deg(readings[above, i].max())),
+                                  feedback_max_deg=float(np.rad2deg(policy.feedback_high[i])),
+                                  reference_max_deg=float(np.rad2deg(policy.high[i]))))
     rate = arm._bus.rate
     setup = dict(controller=arm.controller_name, sdk_version=__version__, rate=rate,
-                 j2_zero_tolerance_deg=float(np.rad2deg(policy.low[1] - policy.feedback_low[1])),
+                 j2_zero_tolerance_deg=float(np.rad2deg((policy.low[1] - policy.feedback_low[1])
+                                                       + (policy.feedback_high[1] - policy.high[1]))),
                  j3_zero_tolerance_deg=float(np.rad2deg(policy.low[2] - policy.feedback_low[2])),
                  outside_joint_details=details, tolerated_zero_readings=tolerated)
     if details:

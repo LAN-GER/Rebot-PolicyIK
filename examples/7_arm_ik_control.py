@@ -37,6 +37,8 @@ def main(argv=None):
                    j3_zero_tolerance_deg=args.j3_zero_tolerance_deg)
     print_device(arm.policy)
     config = arm.policy.hardware_config
+    if config.arm_control_mode == "posvel":
+        print("DM · POS_VEL 位速控制 / Position–velocity control", flush=True)
     if config.rs_tracking:
         print(f"RS · {config.rs_tracking} · MIT 速度前馈 + 外环积分 · {config.rate} Hz", flush=True)
     return run_pose_console(arm, timeout=args.timeout, details=args.details)

@@ -5,8 +5,11 @@ from .motion import MotionRejected
 
 class RebotArmEndPose:
     def __init__(self, rebotarm, *, arm_control_mode=None, use_gravity_ff=True, timeout=60.):
-        if arm_control_mode not in (None, "mit") or not use_gravity_ff:
-            raise ValueError("The PolicyIK controller requires MIT with gravity feedforward")
+        mode = rebotarm.arm_control_mode
+        if arm_control_mode is not None and arm_control_mode != mode:
+            raise ValueError(f"The selected PolicyIK profile uses {mode}")
+        if mode == "mit" and not use_gravity_ff:
+            raise ValueError("The PolicyIK MIT controller requires gravity feedforward")
         self.rebotarm = rebotarm
         self.timeout = timeout
         self.last_error = None

@@ -1,5 +1,8 @@
-# 达妙 MIT 串口桥（921600 波特） / Damiao MIT over the Seeed DM serial bridge (921600 baud).
+# 达妙串口桥（921600 波特） / Damiao over the Seeed DM serial bridge (921600 baud).
 arm: dm
+arm_control_mode: posvel
+# J2 正向零位反馈容差，单位为度 / Positive J2 zero feedback tolerance in degrees.
+j2_positive_zero_tolerance_deg: 2.0
 channel: /dev/ttyACM0
 rate: 500
 home_deg: [0, -1, -1, 0, 0, 0]
@@ -8,9 +11,45 @@ end_effector_frame: end_link
 # 手动拖动 / Hand guiding (example 9)
 gravity_compensation: {kp: 1.5, kd: 1.0, transition_s: 0.5}
 joints:
-  - {name: joint1, motor_id: 0x01, feedback_id: 0x11, model: 4340P, kp: 120, kd: 8}
-  - {name: joint2, motor_id: 0x02, feedback_id: 0x12, model: 4340P, kp: 120, kd: 8}
-  - {name: joint3, motor_id: 0x03, feedback_id: 0x13, model: 4340P, kp: 120, kd: 8}
-  - {name: joint4, motor_id: 0x04, feedback_id: 0x14, model: "4310", kp: 18, kd: 2}
-  - {name: joint5, motor_id: 0x05, feedback_id: 0x15, model: "4310", kp: 18, kd: 2}
-  - {name: joint6, motor_id: 0x06, feedback_id: 0x16, model: "4310", kp: 18, kd: 2}
+  - name: joint1
+    motor_id: 0x01
+    feedback_id: 0x11
+    model: 4340P
+    kp: 120
+    kd: 8
+    pos_vel: {vel_kp: 0.0125, vel_ki: 0.004, pos_kp: 150.0, pos_ki: 0.5, vlim: 5.0}
+  - name: joint2
+    motor_id: 0x02
+    feedback_id: 0x12
+    model: 4340P
+    kp: 120
+    kd: 8
+    pos_vel: {vel_kp: 0.0125, vel_ki: 0.004, pos_kp: 150.0, pos_ki: 0.5, vlim: 5.0}
+  - name: joint3
+    motor_id: 0x03
+    feedback_id: 0x13
+    model: 4340P
+    kp: 120
+    kd: 8
+    pos_vel: {vel_kp: 0.0125, vel_ki: 0.004, pos_kp: 150.0, pos_ki: 0.5, vlim: 5.0}
+  - name: joint4
+    motor_id: 0x04
+    feedback_id: 0x14
+    model: "4310"
+    kp: 18
+    kd: 2
+    pos_vel: {vel_kp: 0.0008, vel_ki: 0.002, pos_kp: 70.0, pos_ki: 1.0, vlim: 3.0}
+  - name: joint5
+    motor_id: 0x05
+    feedback_id: 0x15
+    model: "4310"
+    kp: 18
+    kd: 2
+    pos_vel: {vel_kp: 0.0008, vel_ki: 0.002, pos_kp: 60.0, pos_ki: 1.0, vlim: 3.0}
+  - name: joint6
+    motor_id: 0x06
+    feedback_id: 0x16
+    model: "4310"
+    kp: 18
+    kd: 2
+    pos_vel: {vel_kp: 0.0008, vel_ki: 0.002, pos_kp: 60.0, pos_ki: 1.0, vlim: 3.0}

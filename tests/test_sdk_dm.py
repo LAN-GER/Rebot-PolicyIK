@@ -5,9 +5,10 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import numpy as np
+from motorbridge import Mode
 
 from rebot_policyik.sdk_shadow_plant import Plant
-from rebot_policyik_sdk import PolicyIK
+from rebot_policyik_sdk import MotionRejected, PolicyIK
 from rebot_policyik_sdk.hardware_config import load_config
 from rebot_policyik_sdk.kinematics import joint_to_pose
 
@@ -38,6 +39,26 @@ class DMHardware(unittest.TestCase):
             motor.ensure_mode.assert_not_called()
             motor.enable.assert_not_called()
             motor.send_mit.assert_not_called()
+            motor.send_pos_vel.assert_not_called()
+
+    def test_pos_vel_setup_failure_aborts_before_enabling(self):
+        arm = PolicyIK(config_path="rebotarm_dm.yaml")
+        arm._bus.channel = "dm-setup-" + uuid4().hex
+        motors = [Mock() for _ in range(6)]
+        for motor, pos in zip(motors, np.deg2rad([0., -12., -10., 0., 0., 0.])):
+            state = SimpleNamespace(pos=pos, fault_code=0, status_code=0)
+            motor.get_state.return_value = state
+            motor.get_state_snapshot.return_value = SimpleNamespace(
+                state=state, feedback_age_s=0., feedback_sequence=1)
+        motors[2].write_register_f32.side_effect = OSError("register write failed")
+        with patch("rebot_policyik_sdk.rs_bus.Controller") as driver:
+            driver.from_dm_serial.return_value.add_damiao_motor.side_effect = motors
+            with self.assertRaisesRegex(RuntimeError, "joint3: POS_VEL setup failed"):
+                arm.start()
+        for motor in motors:
+            motor.enable.assert_not_called()
+            motor.send_pos_vel.assert_not_called()
+            motor.close.assert_called_once()
 
     def test_park_dwell_requires_absolute_two_degree_envelope(self):
         from rebot_policyik_sdk.motion import JointSegment
@@ -52,6 +73,46 @@ class DMHardware(unittest.TestCase):
         for i in range(15, 30):
             segment.advance(CONTROL_DT, i * CONTROL_DT, target, np.zeros(6))
         self.assertTrue(segment.done)
+
+    def test_pos_vel_packets_apply_each_drive_speed_cap(self):
+        from time import monotonic
+        from rebot_policyik_sdk.rs_bus import DMBus
+
+        cfg = load_config("rebotarm_dm.yaml")
+        bus = DMBus(cfg, pos_vel_speed=4.)
+        bus.enabled = [Mock() for _ in cfg.joints]
+        target = [0.1, -0.2, -0.3, 0.4, 0.5, 0.6]
+        bus.send(target, [1.] * 6, monotonic())
+        for motor, pos, cap in zip(bus.enabled, target, [4., 4., 4., 3., 3., 3.]):
+            motor.send_pos_vel.assert_called_once_with(pos, cap)
+            motor.send_mit.assert_not_called()
+
+    def test_positive_j2_zero_feedback_keeps_position_targets_at_or_below_zero(self):
+        cfg = load_config("rebotarm_dm.yaml")
+        q = np.deg2rad([0., 0., -10., 0., 0., 0.])
+        offset = np.zeros(6)
+        plant = Plant(q, offset, cfg.rate, cfg)
+        arm = PolicyIK(config_path="rebotarm_dm.yaml")
+        arm._bus.channel = "dm-j2-zero-" + uuid4().hex
+        j2 = plant.handles[1]
+        with patch("rebot_policyik_sdk.rs_bus.Controller") as driver, patch.object(
+            j2, "send_pos_vel", wraps=j2.send_pos_vel
+        ) as send:
+            driver.from_dm_serial.return_value.add_damiao_motor.side_effect = lambda i, *_: plant.handles[i - 1]
+            offset[1] = np.deg2rad(2.001)
+            with self.assertRaisesRegex(ValueError, r"joint2 measured 2.00100 deg .*2.00000 deg"):
+                arm.start()
+            self.assertTrue(all(m.mode is None and not m.enabled for m in plant.handles))
+            send.assert_not_called()
+
+            offset[1] = np.deg2rad(1.71574)
+            try:
+                arm.start()
+                self.assertGreater(arm.get_joint_positions()[1], 0.)
+            finally:
+                arm.end(home=False)
+            self.assertEqual(send.call_args_list[0].args[0], 0.)
+            self.assertTrue(all(packet.args[0] <= 0. for packet in send.call_args_list))
 
     def test_six_axis_serial_move_and_park(self):
         cfg = load_config("rebotarm_dm.yaml")
@@ -68,8 +129,16 @@ class DMHardware(unittest.TestCase):
                 driver.from_dm_serial.assert_called_once_with(arm._bus.channel, 921600)
                 self.assertEqual(serial.add_damiao_motor.call_count, 6)
                 driver.assert_not_called()
-                expected, _ = joint_to_pose(q, config_path="rebotarm_dm.yaml")
-                np.testing.assert_allclose(arm.get_position(), expected, atol=.001)
+                self.assertEqual(arm.arm_control_mode, "posvel")
+                for motor, joint in zip(plant.handles, cfg.joints):
+                    self.assertEqual(motor.mode, Mode.POS_VEL)
+                    pv = joint.pos_vel
+                    self.assertEqual(motor.registers, {25: pv.vel_kp, 26: pv.vel_ki, 27: pv.pos_kp, 28: pv.pos_ki})
+                with self.assertRaisesRegex(MotionRejected, "separate MIT session"):
+                    arm.set_hand_guiding(True)
+                with arm._changed:
+                    expected, _ = joint_to_pose(arm.get_joint_positions(), config_path="rebotarm_dm.yaml")
+                    np.testing.assert_allclose(arm.get_position(), expected, atol=1e-9)
                 target = expected + [0., 0., .005]
                 self.assertTrue(arm.move_to_ik(*target, timeout=6.))
                 self.assertLess(np.linalg.norm(np.asarray(arm.get_position()) - target), .001)

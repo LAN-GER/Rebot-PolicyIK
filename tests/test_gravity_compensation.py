@@ -118,7 +118,7 @@ class HandGuiding(unittest.TestCase):
                 if dynamics and find_spec("rebot_dynamics_id") is None:
                     self.skipTest("requires the dynamics extra")
                 suffix = "_dynamics" if dynamics else ""
-                arm = PolicyIK(config_path=f"rebotarm_{name}{suffix}.yaml")
+                arm = PolicyIK(config_path=f"rebotarm_{name}{suffix}.yaml", hand_guiding=name == "dm")
                 config = arm.hardware_config
                 q = np.deg2rad(config.home_deg) + np.deg2rad([1., 0., 0., .3, .4, .5])
                 motors = [RecordingMotor(angle) for angle in q]

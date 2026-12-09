@@ -121,12 +121,15 @@ class PolicyIK:
         self._home_speed = min(max_joint_speed, max_home_speed)
         config = load_config(config_path)
         self.hardware_config = config
+        self.arm_control_mode = "mit" if hand_guiding else config.arm_control_mode
         self.frame = config.frame
         weights = config.actor if actor_path is None else actor_path
         self._policy = JointPolicy(weights, config=config, j2_zero_tolerance_deg=j2_zero_tolerance_deg,
-                                   j3_zero_tolerance_deg=j3_zero_tolerance_deg)
+                                   j3_zero_tolerance_deg=j3_zero_tolerance_deg,
+                                   use_gravity_feedforward=self.arm_control_mode == "mit")
         self._geometry = HardwareGeometry(self._policy)
-        self._bus = DMBus(config) if config.arm == "dm" else RSBus(config)
+        pos_vel_speed = self._speed if self.arm_control_mode == "posvel" else None
+        self._bus = DMBus(config, pos_vel_speed=pos_vel_speed) if config.arm == "dm" else RSBus(config)
         self._changed = Condition()
         self._lifecycle = Lock()
         self._stop = Event()
@@ -188,11 +191,11 @@ class PolicyIK:
 
     def _take_over(self):
         with ThreadPoolExecutor(max_workers=len(JOINTS)) as readers:
-            _, q = self._bus.measured_start(readers, "Before MIT mode")
+            _, q = self._bus.measured_start(readers, "Before switching drive mode")
             self._reset_at_measurement(q)  # Validate and seed a reference before any mode or enable write.
             self._geometry.check_hold(q, self._policy.reference)
-            self._bus.mode_mit()
-            stamp, q = self._bus.measured_start(readers, "After MIT mode")
+            self._bus.configure_mode()
+            stamp, q = self._bus.measured_start(readers, "After switching drive mode")
             self._check_takeover_pose(q)
             self._reset_at_measurement(q)
             self._geometry.check_hold(q, self._policy.reference)
@@ -258,6 +261,8 @@ class PolicyIK:
         """Follow measured joints with compliant gains, or hold the measured pose."""
         if not isinstance(enabled, (bool, np.bool_)):
             raise TypeError("enabled must be a boolean")
+        if enabled and self.arm_control_mode != "mit":
+            raise MotionRejected("Hand guiding requires a separate MIT session (hand_guiding=True)")
         with self._changed:
             self._check_can_move()
             if self._request.locked():
@@ -283,7 +288,7 @@ class PolicyIK:
             self._hold_reason = self._hold_notice = None
 
     def get_gravity_torques(self):
-        """Six model feedforward torques (N·m) from the latest valid feedback."""
+        """Six host gravity feedforward torques (N·m), zero in POS_VEL."""
         with self._changed:
             self._require_feedback()
             return self._gravity.copy()
