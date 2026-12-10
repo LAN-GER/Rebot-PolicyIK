@@ -16,6 +16,10 @@ from .rs_bus import DMBus, DriveFeedbackFault, RSBus
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
 
 
+GUIDE_DT = .01  # 100 Hz feedback and gravity update during hand guiding
+GUIDE_HOME_SETTLE = .5  # seconds to hold home after guided minimum-jerk return
+
+
 class ControlFault(RuntimeError):
     """Feedback, drive or transport failure that prevents continued servo control."""
 
@@ -206,7 +210,7 @@ class PolicyIK:
                 stamp, q = self._bus.measured_start(readers, f"After enabling {name}")
                 self._check_takeover_pose(q)
                 self._geometry.check_hold(q, self._policy.reference)
-                self._gravity = self._policy.gravity(q)
+                self._gravity = self._compute_gravity(q)
                 torque = self._gravity
                 if self._policy.tracking is not None and not self._geometry.hand_guiding:
                     torque = self._policy.tracking_torque(q, self._policy.reference, np.zeros(6), np.zeros(6))
@@ -268,8 +272,6 @@ class PolicyIK:
             if self._request.locked():
                 raise MotionRejected("运动进行中 / Motion is active")
             self._require_pose()
-            if self._bus.repeated_joint:
-                raise MotionRejected("等待完整的六轴反馈")
             if enabled and self.hardware_config.gravity_compensation is None:
                 raise MotionRejected("配置缺少 gravity_compensation / Missing hand-guiding profile")
             if enabled == (self._guide_origin is not None):
@@ -287,6 +289,14 @@ class PolicyIK:
             self._guide_blend = 0.
             self._hold_reason = self._hold_notice = None
 
+    def _compute_gravity(self, q):
+        tau = self._policy.gravity(q)
+        if self._geometry.hand_guiding and self.hardware_config.gravity_compensation is not None:
+            scale = np.asarray(self.hardware_config.gravity_compensation.tau_scale, dtype=float)
+            limits = self._policy.model.effortLimit[:6]
+            tau = np.clip(tau * scale, -limits, limits)
+        return tau
+
     def get_gravity_torques(self):
         """Six host gravity feedforward torques (N·m), zero in POS_VEL."""
         with self._changed:
@@ -298,7 +308,6 @@ class PolicyIK:
         t = np.clip((stamp - self._guide_started) / duration, 0., 1.)
         blend = t * t * (3. - 2. * t)
         reference = (1. - blend) * self._guide_origin + blend * q
-        self._geometry.check_guided_step(q, self._policy.reference, reference, self._velocity)
         self._policy.reference = reference
         self._guide_blend = blend
 
@@ -385,8 +394,8 @@ class PolicyIK:
                     raise RuntimeError("PolicyIK has not acquired feedback")
                 if session != self._session:
                     raise RuntimeError("PolicyIK session ended")
-                if self._bus.repeated_joint or self._xyz is None:
-                    raise MotionRejected(self._hold_reason or "等待完整的六轴反馈")
+                if self._xyz is None:
+                    raise MotionRejected(self._hold_reason or "末端位姿不可用")
                 if self._geometry.hand_guiding:
                     self._policy.check_feedback_limits(self._previous_q)
                     ref = self._policy.reference
@@ -471,10 +480,9 @@ class PolicyIK:
         if sample is None:
             return
         stamp, q, self._motor_velocity = sample
-        repeated = self._bus.repeated_joint
         elapsed = stamp - self._stamp
         self._bus.require_fresh(stamp, "Encoder feedback")
-        if not repeated and elapsed <= 0:
+        if elapsed < 0:
             raise RuntimeError("Invalid arm feedback timestamp")
         if not self._geometry.hand_guiding:
             self._policy.check_feedback_limits(q)
@@ -495,15 +503,12 @@ class PolicyIK:
         if elapsed is None:
             return
         q, stamp = self._previous_q, self._stamp
-        repeated = self._bus.repeated_joint
         try:
-            if self._geometry.hand_guiding and self._home is not None:
-                self._check_guided_home_start(q)
-            self._gravity = self._policy.gravity(q)
-            if self._policy.tracking is not None and self._ready and not self._geometry.hand_guiding and not repeated:
+            self._gravity = self._compute_gravity(q)
+            if self._policy.tracking is not None and self._ready and not self._geometry.hand_guiding and elapsed > 0:
                 velocity, _ = self._tracking_derivatives()
                 self._policy.tracking.update_integral(q, self._policy.reference, velocity, elapsed)
-            if self._guide_origin is not None and not repeated:
+            if self._guide_origin is not None:
                 self._follow_measured(stamp, q)
             self._geometry.check_hold(q, self._policy.reference)
             self._xyz, self._rotation, _ = self._policy.fk(q)
@@ -511,9 +516,7 @@ class PolicyIK:
             self._xyz = None
             self._pause_motion(exc)
         else:
-            if repeated:
-                self._pause_motion(f"{repeated} 反馈序号重复")
-            else:
+            if elapsed > 0:
                 self._try_advance(elapsed, stamp, sending=False)
         self._ready = True
         self._changed.notify_all()
@@ -529,7 +532,7 @@ class PolicyIK:
             except MotionRejected:
                 self._hold_measured()
         self._geometry.check_hold(self._previous_q, self._policy.reference)
-        self._gravity = self._policy.gravity(self._previous_q)
+        self._gravity = self._compute_gravity(self._previous_q)
         self._guide_origin = None
         self._bus.send(self._policy.reference, self._gravity, self._stamp)
 
@@ -653,13 +656,11 @@ class PolicyIK:
                         last_send = monotonic()
                         next_read = tick
                         read_due = True
-                    if read_due:
-                        if self._bus.repeated_joint:
-                            next_read = tick + send_period
-                        elif self._ready:
-                            next_read += CONTROL_DT
-                            if next_read <= tick:
-                                next_read = tick + CONTROL_DT
+                    if read_due and self._ready:
+                        step_dt = GUIDE_DT if self._guide_origin is not None else CONTROL_DT
+                        next_read += step_dt
+                        if next_read <= tick:
+                            next_read = tick + step_dt
                 self._stop.wait(max(0, send_period - (monotonic() - tick)))
         except Exception as exc:
             with self._changed:
@@ -756,16 +757,18 @@ class PolicyIK:
             if self._stop.is_set():
                 raise RuntimeError("Joint homing interrupted")
             self._require_feedback()
-            if self._bus.repeated_joint or self._xyz is None:
-                raise MotionRejected(self._hold_reason or "等待完整的六轴反馈")
+            if self._xyz is None:
+                raise MotionRejected(self._hold_reason or "末端位姿不可用")
             if self._guide_origin is not None:
                 self._hold_measured()
                 self._guide_origin = None
-            if self._geometry.hand_guiding:
-                self._check_guided_home_start(self._previous_q)
+            guided = self._geometry.hand_guiding
             epoch = self._hold_epoch
             measured = self._previous_q.copy()
-        route, _ = self._geometry.plan(measured, None, 0.)
+        if guided:
+            route = [measured, self._geometry.home]
+        else:
+            route, _ = self._geometry.plan(measured, None, 0.)
         with self._changed:
             self._check_running()
             if self._stop.is_set():
@@ -773,8 +776,6 @@ class PolicyIK:
             if self._hold_epoch != epoch:
                 raise MotionRejected(self._hold_reason or "回零规划期间进入保持")
             self._hold_reason = self._hold_notice = None
-            if self._geometry.hand_guiding:
-                self._check_guided_home_start(self._previous_q)
             path = self._install_path(route, self._home_speed, None)
             self._home = path
             self._changed.notify_all()
@@ -784,22 +785,31 @@ class PolicyIK:
 
             self._changed.wait_for(lambda: path.holding_zero or interrupted(), timeout=path.timeout)
             if path.holding_zero:
-                self._changed.wait_for(lambda: path.done or interrupted(), timeout=HOME_SETTLE_TIMEOUT)
+                settle_timeout = GUIDE_HOME_SETTLE if guided else HOME_SETTLE_TIMEOUT
+                self._changed.wait_for(lambda: path.done or interrupted(), timeout=settle_timeout)
             if self._home_error is not None:
                 raise self._home_error
             if interrupted():
                 raise RuntimeError("Joint homing interrupted")
-            if not path.done:
-                stage = "holding zero" if path.holding_zero else f"waypoint {path.index+1}/{len(path.waypoints)}"
-                measured_deg = np.rad2deg(self._previous_q).round(2).tolist()
-                ref_deg = np.rad2deg(self._policy.reference).round(2).tolist()
-                raise RuntimeError(f"Joint homing timed out ({stage}). "
-                                   f"Reference J1–J6 (deg): {ref_deg}. Measured: {measured_deg}")
-            self._require_feedback()
-            if (not np.array_equal(self._policy.reference, self._geometry.home)
-                    or np.max(np.abs(self._previous_q - self._geometry.home)) > self._geometry.home_tolerance
-                    or np.max(np.abs(self._velocity)) > HOME_REST_SPEED):
-                raise RuntimeError("Home no longer confirmed by the latest encoder sample")
+            if not guided:
+                if not path.done:
+                    stage = "holding zero" if path.holding_zero else f"waypoint {path.index+1}/{len(path.waypoints)}"
+                    measured_deg = np.rad2deg(self._previous_q).round(2).tolist()
+                    ref_deg = np.rad2deg(self._policy.reference).round(2).tolist()
+                    raise RuntimeError(f"Joint homing timed out ({stage}). "
+                                       f"Reference J1–J6 (deg): {ref_deg}. Measured: {measured_deg}")
+                self._require_feedback()
+                if (not np.array_equal(self._policy.reference, self._geometry.home)
+                        or np.max(np.abs(self._previous_q - self._geometry.home)) > self._geometry.home_tolerance
+                        or np.max(np.abs(self._velocity)) > HOME_REST_SPEED):
+                    raise RuntimeError("Home no longer confirmed by the latest encoder sample")
+            else:
+                if not path.holding_zero:
+                    measured_deg = np.rad2deg(self._previous_q).round(2).tolist()
+                    ref_deg = np.rad2deg(self._policy.reference).round(2).tolist()
+                    raise RuntimeError(f"Joint homing timed out. "
+                                       f"Reference J1–J6 (deg): {ref_deg}. Measured: {measured_deg}")
+                self._require_feedback()
             self._stop.set()
 
     def __enter__(self):

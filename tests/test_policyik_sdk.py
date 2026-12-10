@@ -501,7 +501,7 @@ class PolicyIKTest(TestCase):
             self.ctrl.start()
         self.assertTrue(all(m.disabled for m in self.motors))
 
-    def test_one_repeated_axis_cancels_target_until_new_command(self):
+    def test_brief_repeated_sequence_does_not_pause_motion_or_home(self):
         arm = self.ctrl.start()
         motor = self.motors[3]
         snapshot = motor.get_state_snapshot
@@ -520,59 +520,25 @@ class PolicyIKTest(TestCase):
         goal = arm._policy.fk(endpoint)[0]
         with mock.patch.object(motor, "get_state_snapshot", repeat_once), mock.patch.object(
                 arm._geometry, "plan", return_value=([self.q.copy(), endpoint], endpoint)):
-            with self.assertRaisesRegex(MotionRejected, "joint4.*重复"):
-                arm.move_to_ik(*goal, timeout=3)
-        reference = [m.reference for m in self.motors]
-        count = motor.sequence
-        sleep(.10)
-        self.assertGreater(motor.sequence, count)
-        self.assertEqual(reference, [m.reference for m in self.motors])
-        self.assertFalse(any(m.disabled for m in self.motors))
-        self.assertIn("joint4", arm.pop_hold_notice())
+            self.assertTrue(arm.move_to_ik(*goal, timeout=3))
+        self.assertTrue(repeated)
         self.assertIsNone(arm.pop_hold_notice())
-        self.assertTrue(arm.move_to_ik(*arm.get_position(), timeout=3))
-
-    def test_duplicate_during_home_requires_an_explicit_retry(self):
-        arm = self.ctrl.start()
-        motor = self.motors[4]
-        snapshot = motor.get_state_snapshot
-
-        def repeat_during_home():
-            sample = snapshot()
-            if arm._home is not None:
-                sample.feedback_sequence = arm._bus.sequences[4]
-            return sample
-
-        with mock.patch.object(motor, "get_state_snapshot", repeat_during_home):
-            with self.assertRaisesRegex(HomeHoldingError, "joint5.*重复"):
-                arm.end()
-        self.assertFalse(arm.homed_and_disabled)
-        self.assertFalse(any(m.disabled for m in self.motors))
-        with arm._changed:
-            self.assertTrue(arm._changed.wait_for(lambda: not arm._bus.repeated_joint, 1.))
         arm.end()
         self.assertTrue(arm.homed_and_disabled)
 
     def test_planner_result_discarded_if_hold_started_during_solve(self):
         arm = self.ctrl.start()
         goal = arm.get_position()
-        motor = self.motors[0]
-        snapshot = motor.get_state_snapshot
 
         def delayed_plan(measured, *args):
             with arm._changed:
                 epoch = arm._hold_epoch
-                def repeat_until_paused():
-                    sample = snapshot()
-                    if arm._hold_epoch == epoch:
-                        sample.feedback_sequence = arm._bus.sequences[0]
-                    return sample
-                with mock.patch.object(motor, "get_state_snapshot", repeat_until_paused):
+                with mock.patch.object(arm._policy, "fk", side_effect=RuntimeError("FK unavailable")):
                     self.assertTrue(arm._changed.wait_for(lambda: arm._hold_epoch != epoch, 1.))
             return [measured, measured], measured
 
         with mock.patch.object(arm._geometry, "plan", delayed_plan):
-            with self.assertRaisesRegex(MotionRejected, "joint1.*重复"):
+            with self.assertRaisesRegex(MotionRejected, "FK unavailable"):
                 arm.move_to_ik(*goal)
         self.assertIsNone(arm._goal)
         self.assertFalse(any(m.disabled for m in self.motors))

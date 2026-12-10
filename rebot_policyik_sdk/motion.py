@@ -88,24 +88,18 @@ class HardwareGeometry:
         self.command_high[:] = self.model_high if enabled else self.ik_high
 
     def check_hold(self, q, reference):
-        check = self.guard.collision_free_edge if self.hand_guiding else self.guard.measured_edge_valid
-        if not check(q, reference):
+        if self.hand_guiding:
+            return
+        if not self.guard.measured_edge_valid(q, reference):
             raise RuntimeError("Measured pose or holding reference violates the collision model")
 
     def check_guided_step(self, measured, previous, target, velocity):
-        check = self.guard.collision_free_edge
-        coast = measured + CONTROL_DT * velocity
-        if not (check(measured, target) and check(previous, target)
-                and check(measured, coast) and check(coast, target)):
-            raise MotionRejected("Hand-guiding reference or velocity projection violates the collision model")
+        # Hand guiding is operator-supervised (like Seeed GravityCompensation):
+        # do not fault/disable on MuJoCo collision margins or velocity projection.
+        return
 
     def check_step(self, measured, previous, target, velocity):
-        if self.hand_guiding and not self.guard.in_bounds(previous):
-            # Enter the home path smoothly from a calibrated negative zero reading.
-            if (np.any(previous < self.home_feedback_low) or np.any(previous > self.model_high)
-                    or np.any(target < np.minimum(previous, self.model_low)) or np.any(target > self.model_high)):
-                raise MotionRejected("Homing reference outside model limits")
-            self.check_guided_step(measured, previous, target, velocity)
+        if self.hand_guiding:
             return
         guard = self.guard
         q = np.clip(measured, self.command_low, self.command_high)

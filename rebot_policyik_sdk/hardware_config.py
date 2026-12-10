@@ -39,6 +39,7 @@ class GravityCompensationConfig:
     kp: float
     kd: float
     transition_s: float
+    tau_scale: tuple[float, ...] = (1., 1., 1., 1., 1., 1.)
 
 
 @dataclass(frozen=True)
@@ -172,7 +173,17 @@ def load_config(path=DEFAULT_CONFIG):
     home_tol = float(home_tol)
     guide = None
     if "gravity_compensation" in raw:
-        guide = GravityCompensationConfig(**raw["gravity_compensation"])
+        gc = dict(raw["gravity_compensation"])
+        scale = gc.pop("tau_scale", 1.)
+        if type(scale) in (int, float):
+            scale = (float(scale),) * len(JOINTS)
+        elif isinstance(scale, list) and len(scale) == len(JOINTS) and all(type(v) in (int, float) for v in scale):
+            scale = tuple(float(v) for v in scale)
+        else:
+            raise ValueError("gravity_compensation.tau_scale must be a finite number or six numbers in J1–J6 order")
+        if not all(isfinite(v) and v >= 0 for v in scale):
+            raise ValueError("gravity_compensation.tau_scale values must be finite and nonnegative")
+        guide = GravityCompensationConfig(**gc, tau_scale=scale)
         if not all(isfinite(v) and v > 0 for v in (guide.kp, guide.kd, guide.transition_s)):
             raise ValueError("Gravity compensation gains and transition_s must be finite and positive")
     dynamics_yaml = None

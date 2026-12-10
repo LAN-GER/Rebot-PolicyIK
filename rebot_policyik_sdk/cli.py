@@ -25,8 +25,6 @@ REASONS = {
     "Control fault": "控制故障",
     "目标超时": "Timed out",
     "控制器未启动": "Controller not started",
-    "反馈序号重复": "Repeated feedback sequence",
-    "等待完整的六轴反馈": "Waiting for six-axis feedback",
     "末端位姿不可用": "Pose unavailable",
     "规划期间进入保持": "Holding during planning",
     "无法维持六轴保持": "Cannot maintain six-axis hold",

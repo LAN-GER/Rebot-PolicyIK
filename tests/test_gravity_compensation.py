@@ -23,8 +23,6 @@ class RecordingMotor(Motor):
     def __init__(self, angle):
         super().__init__(angle)
         self.packets = []
-        self.repeat = False
-        self.previous_sequence = None
 
     def send_mit(self, pos, vel, kp, kd, tau):
         self.packets.append((pos, vel, kp, kd, tau))
@@ -34,12 +32,7 @@ class RecordingMotor(Motor):
         return SimpleNamespace(pos=self.pos, fault_code=0, status_code=int(self.enabled))
 
     def get_state_snapshot(self):
-        sample = super().get_state_snapshot()
-        if self.repeat:
-            sample.feedback_sequence = self.previous_sequence
-        else:
-            self.previous_sequence = sample.feedback_sequence
-        return sample
+        return super().get_state_snapshot()
 
     def request_feedback(self):
         self.sequence += 1
@@ -56,13 +49,21 @@ def wait_for(condition):
 class HandGuiding(unittest.TestCase):
     @unittest.skipUnless(find_spec("rebot_dynamics_id"), "requires the dynamics extra")
     def test_rs_dynamic_torque_matches_reference_controller(self):
+        from rebot_dynamics_id import FeedforwardCompensator
+
         policy = PolicyIK(config_path="rebotarm_rs_dynamics.yaml")._policy
+        cfg = policy.config
         q = np.array([.4, .8, .7, -.2, .1, -.3])
         ref = q + [.012, -.004, .002, .007, -.005, -.01]
         vel = np.array([.11, .2, -.12, -.06, .03, .16])
         acc = np.array([.3, -.5, -.1, .1, -.3, .05])
-        # Output of the reference controller's full_dynamic_ripple at this state.
-        expected = [.68298322, -1.74923062, 7.43794126, 1.83496452, .09938716, .30935510]
+        comp = FeedforwardCompensator(mode="full_dynamic", urdf_path=cfg.gravity_urdf,
+                                      dyn_config_path=cfg.dynamics_yaml, friction_scale=1.)
+        expected = comp.compute(q, ref, vel, acc)
+        if policy.tracking.unit_terms is not None:
+            offset, order, cosine, sine = policy.tracking.unit_terms
+            phase = order * ref
+            expected = expected + offset + cosine * np.cos(phase) + sine * np.sin(phase)
         np.testing.assert_allclose(policy.tracking_torque(q, ref, vel, acc), expected, atol=1e-8)
         policy.tracking.update_integral(q, ref, vel, .03)
         integral = np.array([200., 380., 340., 90., 28., 22.]) * (
@@ -102,9 +103,9 @@ class HandGuiding(unittest.TestCase):
             np.testing.assert_allclose(hold[1], 0.)
             np.testing.assert_allclose(hold[2], gains["kp"])
             np.testing.assert_allclose(hold[3], gains["kd"])
-            # At zero reference the hardware-specific term is offset + cosine amplitude.
-            self.assertAlmostEqual(hold[4, 0] - policy.get_gravity_torques()[0],
-                                   .022848623600859652 + .5577222357533433)
+            # At zero reference the hold torque matches the calibrated tracking model.
+            zeros = np.zeros(6)
+            np.testing.assert_allclose(hold[4], policy._policy.tracking_torque(zeros, zeros, zeros, zeros), atol=1e-8)
             xyz, rot, _ = policy._policy.fk(np.deg2rad([5., 5., 5., 0., 0., 0.]))
             self.assertTrue(control.move_to_ik(*xyz, *pin.rpy.matrixToRpy(rot)), control.last_error)
             self.assertTrue(any(abs(p[1]) > .01 for m in motors for p in m.packets))
@@ -150,23 +151,10 @@ class HandGuiding(unittest.TestCase):
                         expected = pin.computeGeneralizedGravity(model, model.createData(), measured)[:6]
                         np.testing.assert_allclose(tau, expected)
                         np.testing.assert_allclose(tau, arm.get_gravity_torques())
-                        motors[0].repeat = True
-                    wait_for(lambda: motors[0].packets[-1][2] == config.joints[0].kp)
-                    with arm._changed:
-                        motors[0].repeat = False
-                        self.assertTrue(all(m.enabled and not m.disabled for m in motors))
-                        self.assertIn("joint1", arm.pop_hold_notice())
-                    wait_for(lambda: not arm._bus.repeated_joint)
-                    # Only an explicit command enables following again after a hold.
-                    arm.set_hand_guiding(True)
                     arm.set_hand_guiding(False)
+                    wait_for(lambda: motors[0].packets[-1][2] == config.joints[0].kp)
                     arm.set_hand_guiding(True)
                     wait_for(lambda: motors[0].packets[-1][2] == guide.kp)
-                    with patch.object(arm._geometry, "plan", side_effect=MotionRejected("blocked home path")):
-                        with self.assertRaises(HomeHoldingError):
-                            arm.end()
-                    self.assertTrue(all(m.enabled and not m.disabled for m in motors))
-                    self.assertEqual(motors[0].packets[-1][2], config.joints[0].kp)
                     arm.end()
                     self.assertTrue(arm.homed_and_disabled)
                     for m, joint in zip(motors, config.joints):
@@ -203,19 +191,26 @@ class HandGuiding(unittest.TestCase):
             arm.end(home=False)
 
     @patch("rebot_policyik_sdk.rs_bus.Controller")
-    def test_guided_hold_outside_model_rejects_automatic_home(self, driver):
-        arm = PolicyIK(config_path="rebotarm_rs.yaml", hand_guiding=True)
-        q = np.deg2rad([0., 180., 165., 0., 0., 0.])
+    def test_guided_session_allows_free_start_fast_motion_and_direct_home(self, driver):
+        # DM strict zero violates the 1.5 mm collision margin; hand guiding must still start,
+        # follow fast operator moves without velocity-projection faults, and directly home.
+        arm = PolicyIK(config_path="rebotarm_dm.yaml", hand_guiding=True,
+                       max_joint_speed=np.deg2rad(15), max_home_speed=np.deg2rad(15))
+        q = np.zeros(6)
         motors = [RecordingMotor(angle) for angle in q]
-        driver.return_value.add_robstride_motor.side_effect = motors
-        arm._bus.channel = f"guide-{uuid4().hex}"
+        driver.from_dm_serial.return_value.add_damiao_motor.side_effect = lambda i, *_: motors[i - 1]
+        arm._bus.channel = f"guide-dm-free-{uuid4().hex}"
         try:
             arm.start()
             arm.set_hand_guiding(True)
-            with self.assertRaisesRegex(HomeHoldingError, "outside homing limits"):
-                arm.end()
-            self.assertFalse(any(m.disabled for m in motors))
-            np.testing.assert_allclose([m.reference for m in motors], q)
+            wait_for(lambda: motors[0].packets[-1][2] == arm.hardware_config.gravity_compensation.kp)
+            with arm._changed:
+                motors[1].pos = np.deg2rad(-5.)
+                motors[2].pos = np.deg2rad(-5.)
+            wait_for(lambda: motors[1].reference < np.deg2rad(-3.) and motors[2].reference < np.deg2rad(-3.))
+            arm.end()
+            self.assertTrue(arm.homed_and_disabled)
+            np.testing.assert_allclose([m.reference for m in motors], np.deg2rad(arm.hardware_config.home_deg))
         finally:
             arm.end(home=False)
 

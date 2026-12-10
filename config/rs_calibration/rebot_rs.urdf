@@ -27,14 +27,14 @@
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/base_link.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/base_link.STL" />
       </geometry>
       <material name="rs_base_black" />
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/base_link.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/base_link.STL" />
       </geometry>
     </collision>
   </link>
@@ -42,270 +42,270 @@
     <inertial>
       <origin xyz="0.00815522973686 0.0012462456808 0.0330750219718" rpy="0 0 0" />
       <mass value="0.443" />
-      <inertia ixx="0.000815168540059" ixy="-1.25995278253e-06" ixz="-0.000110011456478" iyy="0.000605902854655" iyz="-3.86707737317e-06" izz="0.000592902697939" />
+      <inertia ixx="0.000802694772439" ixy="-1.20608607955e-06" ixz="-0.000108489467944" iyy="0.000602375813195" iyz="-3.74524153911e-06" izz="0.000578649419585" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/link1.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/link1.STL" />
       </geometry>
       <material name="rs_anodized_silver" />
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/link1.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/link1.STL" />
       </geometry>
     </collision>
   </link>
   <link name="link2">
     <inertial>
-      <origin xyz="-0.109602187619 -0.00777612789748 -0.0271478526763" rpy="0 0 0" />
-      <mass value="1.99999995056" />
-      <inertia ixx="0.0012803669526" ixy="-0.000364016013894" ixz="-0.000223121331077" iyy="0.0132337423115" iyz="1.34084864396e-06" izz="0.0131356942769" />
+      <origin xyz="-0.106044538305 0.0126924806019 -0.0271478628128" rpy="0 0 0" />
+      <mass value="1.9999992038" />
+      <inertia ixx="0.00125031215397" ixy="-0.000770703040099" ixz="6.42466208107e-05" iyy="0.0222652287678" iyz="5.54356409148e-06" izz="0.0222310972458" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/motor_2_3.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/motor_2_3.STL" />
       </geometry>
       <material name="rs_motor_black" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/cnc2.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/cnc2.STL" />
       </geometry>
       <material name="rs_anodized_silver" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/pla2_black.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/pla2_black.STL" />
       </geometry>
       <material name="rs_pla_black" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/pla2_green.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/pla2_green.STL" />
       </geometry>
       <material name="rs_seeed_green" />
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/link2.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/link2.STL" />
       </geometry>
     </collision>
   </link>
   <link name="link3">
     <inertial>
-      <origin xyz="0.115518650735 -0.0400760104643 -0.0292391202248" rpy="0 0 0" />
-      <mass value="1.01941516958" />
-      <inertia ixx="0.00125131673669" ixy="0.000388095909101" ixz="6.5597098177e-05" iyy="0.00370041288437" iyz="-1.01780231544e-05" izz="0.00378843272697" />
+      <origin xyz="0.109321602678 -0.0711735314418 -0.0302496654945" rpy="0 0 0" />
+      <mass value="0.985359745804" />
+      <inertia ixx="0.00120902350512" ixy="0.000373648603421" ixz="5.444721015e-05" iyy="0.00347663334794" iyz="1.93286541374e-05" izz="0.00360764210203" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/cnc3.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/cnc3.STL" />
       </geometry>
       <material name="rs_anodized_silver" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/motor_4.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/motor_4.STL" />
       </geometry>
       <material name="rs_motor_black" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/pla3_black_without_seeed_badge.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/pla3_black_without_seeed_badge.STL" />
       </geometry>
       <material name="rs_pla_black" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/pla3_seeed_badge_with_counters.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/pla3_seeed_badge_with_counters.STL" />
       </geometry>
       <material name="rs_seeed_green" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/pla3_seeed_wordmark_backing.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/pla3_seeed_wordmark_backing.STL" />
       </geometry>
       <material name="rs_wordmark_black" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/pla3_green.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/pla3_green.STL" />
       </geometry>
       <material name="rs_seeed_green" />
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/link3.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/link3.STL" />
       </geometry>
     </collision>
   </link>
   <link name="link4">
     <inertial>
-      <origin xyz="0.055442983653 -0.0476199338177 -0.0346803226582" rpy="0 0 0" />
-      <mass value="0.606398319757" />
-      <inertia ixx="0.000921513661203" ixy="0.000331830958311" ixz="-1.1794544567e-05" iyy="0.0010170190487" iyz="2.05654702187e-05" izz="0.00102797691176" />
+      <origin xyz="0.0629044241426 -0.0427007376203 -0.0355972492367" rpy="0 0 0" />
+      <mass value="0.59077849664" />
+      <inertia ixx="0.000820715594499" ixy="0.000252515463039" ixz="-7.33732938447e-06" iyy="0.000886863615909" iyz="2.56998608161e-05" izz="0.000847237223188" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/motor_5.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/motor_5.STL" />
       </geometry>
       <material name="rs_motor_black" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/cnc4.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/cnc4.STL" />
       </geometry>
       <material name="rs_anodized_silver" />
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/link4.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/link4.STL" />
       </geometry>
     </collision>
   </link>
   <link name="link5">
     <inertial>
-      <origin xyz="-0.0105536902139 0.00293857757587 0.0516644353967" rpy="0 0 0" />
-      <mass value="0.504780216664" />
-      <inertia ixx="0.000433338671038" ixy="1.55798965324e-06" ixz="7.15390749903e-05" iyy="0.000489324956673" iyz="-5.99064149522e-06" izz="0.000318696587479" />
+      <origin xyz="-0.0112828043033 -0.00181483457424 0.0562019265402" rpy="0 0 0" />
+      <mass value="0.508034562044" />
+      <inertia ixx="0.000419182026436" ixy="1.74738107682e-06" ixz="6.6453348722e-05" iyy="0.000468538306783" iyz="-9.81541203144e-06" izz="0.000312422636" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/motor_6.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/motor_6.STL" />
       </geometry>
       <material name="rs_motor_black" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/cnc5.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/cnc5.STL" />
       </geometry>
       <material name="rs_anodized_silver" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/pla5_green.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/pla5_green.STL" />
       </geometry>
       <material name="rs_seeed_green" />
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/link5.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/link5.STL" />
       </geometry>
     </collision>
   </link>
   <link name="link6">
     <inertial>
-      <origin xyz="-0.00216436821718 0.0001849782677 0.0130290788647" rpy="0 0 0" />
-      <mass value="0.0552466972975" />
-      <inertia ixx="1.29694234963e-05" ixy="1.59288345018e-08" ixz="4.98624966806e-09" iyy="1.2863708371e-05" iyz="-1.16318589995e-09" izz="2.5024084386e-05" />
+      <origin xyz="-0.00407251634831 9.1053792731e-05 0.00773903978966" rpy="0 0 0" />
+      <mass value="0.0573718507853" />
+      <inertia ixx="1.34664114e-05" ixy="2.60376594193e-08" ixz="5.42744603945e-09" iyy="1.33143755672e-05" iyz="-2.22542216112e-09" izz="2.59406887124e-05" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/link6.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/link6.STL" />
       </geometry>
       <material name="rs_motor_black" />
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/link6.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/link6.STL" />
       </geometry>
     </collision>
   </link>
   <link name="end_link">
     <inertial>
-      <origin xyz="-0.100570895243 3.44694269229e-05 -0.000792039644259" rpy="0 0 0" />
-      <mass value="0.67440256388" />
-      <inertia ixx="0.000536615961198" ixy="6.21998904117e-06" ixz="2.8531287194e-05" iyy="0.000490892779856" iyz="-3.6749968272e-06" izz="0.000795598901223" />
+      <origin xyz="-0.0998894174271 6.35339509604e-05 -0.00145773419886" rpy="0 0 0" />
+      <mass value="0.690437140127" />
+      <inertia ixx="0.000545036437393" ixy="3.71837101858e-05" ixz="2.86451671661e-05" iyy="0.000471119500503" iyz="-8.85205007765e-06" izz="0.000785651746215" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/pla7_green.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/pla7_green.STL" />
       </geometry>
       <material name="rs_seeed_green" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/cnc7.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/cnc7.STL" />
       </geometry>
       <material name="rs_anodized_silver" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/motor_7.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/motor_7.STL" />
       </geometry>
       <material name="rs_motor_black" />
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/gripper_end.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/gripper_end.STL" />
       </geometry>
     </collision>
     <visual>
       <origin xyz="-0.041939 -7.3385E-05 0" rpy="1.5708 -1.5708 0" />
       <geometry>
-        <mesh filename="meshes/pla_left.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/pla_left.STL" />
       </geometry>
       <material name="rs_pla_black" />
     </visual>
     <visual>
       <origin xyz="-0.041939 -7.3385E-05 0" rpy="1.5708 -1.5708 0" />
       <geometry>
-        <mesh filename="meshes/cnc_left.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/cnc_left.STL" />
       </geometry>
       <material name="rs_anodized_silver" />
     </visual>
     <collision>
       <origin xyz="-0.041939 -7.3385E-05 0" rpy="1.5708 -1.5708 0" />
       <geometry>
-        <mesh filename="meshes/gripper_left.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/gripper_left.STL" />
       </geometry>
     </collision>
     <visual>
       <origin xyz="-0.041939 7.3385E-05 0" rpy="-1.5708 -1.5708 0" />
       <geometry>
-        <mesh filename="meshes/pla_right.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/pla_right.STL" />
       </geometry>
       <material name="rs_pla_black" />
     </visual>
     <visual>
       <origin xyz="-0.041939 7.3385E-05 0" rpy="-1.5708 -1.5708 0" />
       <geometry>
-        <mesh filename="meshes/cnc_right.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/cnc_right.STL" />
       </geometry>
       <material name="rs_anodized_silver" />
     </visual>
     <collision>
       <origin xyz="-0.041939 7.3385E-05 0" rpy="-1.5708 -1.5708 0" />
       <geometry>
-        <mesh filename="meshes/gripper_right.STL" />
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_rs/model/meshes/gripper_right.STL" />
       </geometry>
     </collision>
   </link>

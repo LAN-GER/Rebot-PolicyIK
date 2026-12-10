@@ -24,7 +24,6 @@ class RSBus:
         self.bus = self.claim = None
         self.motors, self.enabled = [], []
         self.sequences = None
-        self.repeated_joint = None
         self.sample_times = None
 
     def connect(self):
@@ -89,7 +88,6 @@ class RSBus:
         self.bus.poll_feedback_once()
         stamp = monotonic()
         positions, velocities, torques, sequences, times = [], [], [], [], []
-        self.repeated_joint = None
         for i, (m, j) in enumerate(zip(self.motors, self.joints)):
             sampled_at = monotonic()
             snap = m.get_state_snapshot()
@@ -107,11 +105,10 @@ class RSBus:
                 if snap.feedback_sequence < self.sequences[i]:
                     raise DriveFeedbackFault(f"Feedback sequence went backwards on {j.name}")
                 if snap.feedback_sequence == self.sequences[i]:
-                    self.repeated_joint = j.name
                     sample_time = min(sample_time, self.sample_times[i])
                     if after is not None and sample_time <= after:
                         continue
-                    self.require_fresh(sample_time, f"Repeated feedback on {j.name}")
+                    self.require_fresh(sample_time, f"Stale feedback on {j.name}")
             if self.config.arm == "dm":
                 expected_status = int(m in self.enabled)
                 if snap.state.status_code != expected_status:
@@ -157,7 +154,7 @@ class RSBus:
         self.enabled.clear()
         self.motors.clear()
         self.bus = self.claim = self.sequences = None
-        self.sample_times = self.repeated_joint = None
+        self.sample_times = None
         if errors:
             raise RuntimeError(f"{self.config.arm.upper()} shutdown failed: " + ", ".join(errors))
 

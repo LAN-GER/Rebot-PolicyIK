@@ -96,7 +96,7 @@ Enter `tau` to show the six model feedforward torques in N·m, `hold` to hold th
 
 Hand guiding and stationary hold use the measured joint angles directly. On `q`, the controller plans the return within the URDF joint ranges. If the measured pose is outside the homing range, the controller holds it and reports the reason.
 
-If a feedback sequence repeats briefly or a software error occurs during guiding or homing, the controller holds the current posture when all six readings remain valid and a safe hold command can be sent. The terminal displays the reason. Enter `guide` to resume paused guiding or `q` to retry paused homing. If feedback expires, a drive faults, or the controller cannot safely sustain the hold, it requests drive disable.
+If a software error occurs during guiding or homing, the controller holds the current posture when all six readings remain valid and a safe hold command can be sent. The terminal displays the reason. Enter `guide` to resume paused guiding or `q` to retry paused homing. If feedback expires, a drive faults, or the controller cannot safely sustain the hold, it requests drive disable.
 
 ### Migrate an existing Seeed example 7 application
 

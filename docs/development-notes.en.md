@@ -88,7 +88,7 @@ Example 7 accepts three or six numbers. Three retain the measured orientation. S
 - **Rejected goal.** The terminal gives the reason. The controller maintains the previous hold and accepts another goal.
 - **Interrupted or timed-out move.** The controller cancels the goal and holds a verified position. Enter the next target there.
 - **Exit.** Enter `q` to plan a return to the configured parking pose `home_deg`. The drives disable after all axes settle within ±2° of `home_deg`.
-- **Repeated feedback sequence.** The active goal is cancelled. The joint name is reported. While feedback is fresh and a hold can be verified and sent, the controller maintains joint references and gravity compensation. New frames allow new goals. Freshness is measured from the first observation of that sequence, with a two-cycle limit of about 66.7 ms.
+- **Feedback freshness.** Freshness is measured from the first observation of each feedback sequence, with a two-cycle limit of about 66.7 ms; exceeding that limit triggers a stale-feedback fault.
 - **Drive or communication fault.** If a hold cannot be verified or maintained, the controller reports the fault and attempts to disable the drives.
 
 ## Enter XYZ in simulation

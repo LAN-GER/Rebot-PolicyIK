@@ -114,9 +114,15 @@ class HardwareConfiguration(unittest.TestCase):
             copyfile(source.dynamics_yaml, params)
             cfg = load_config(selector)
             self.assertEqual((cfg.gravity_urdf, cfg.dynamics_yaml), (urdf, params))
-            self.assertEqual(cfg.rs_tracking, "full_dynamic_ripple")
+            self.assertEqual(cfg.rs_tracking, "full_dynamic")
 
             raw = yaml.safe_load(params.read_text())
+            for row in raw["joints"]:
+                row["torque_offset_nm"] = 0.01
+                row["torque_ripple"] = dict(harmonic_order=126.0, cos_nm=0.1, sin_nm=0.2)
+            params.write_text(yaml.safe_dump(raw))
+            self.assertEqual(load_config(selector).rs_tracking, "full_dynamic_ripple")
+
             del raw["joints"][0]["torque_ripple"]
             params.write_text(yaml.safe_dump(raw))
             with self.assertRaisesRegex(ValueError, "Incomplete.*joint1"):
