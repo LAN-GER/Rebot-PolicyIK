@@ -11,7 +11,8 @@ from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 
 
 MAX_JOINT_SPEED_DEG_S = 20.
-FINE_AND_HOME_SPEED_DEG_S = 15.
+FINE_SPEED_DEG_S = 15.
+HOME_SPEED_DEG_S = 45.
 
 
 def main(argv=None):
@@ -28,11 +29,11 @@ def main(argv=None):
         parser.error("--timeout 需要正的有限秒数 / Must be finite and positive (s)")
     if not 0. < args.max_joint_speed_deg_s <= MAX_JOINT_SPEED_DEG_S:
         parser.error(f"--max-joint-speed-deg-s 有效范围 / Range: 0 < v ≤ {MAX_JOINT_SPEED_DEG_S:g}°/s")
-    fine_home_deg_s = min(args.max_joint_speed_deg_s, FINE_AND_HOME_SPEED_DEG_S)
+    fine_deg_s = min(args.max_joint_speed_deg_s, FINE_SPEED_DEG_S)
     print(f"速度上限 / Speed limits · 路径/Path {args.max_joint_speed_deg_s:g}°/s，"
-          f"精调和回零/Fine and home {fine_home_deg_s:g}°/s", flush=True)
+          f"精调/Fine {fine_deg_s:g}°/s，回零/Home {HOME_SPEED_DEG_S:g}°/s", flush=True)
     arm = RebotArm(args.config, max_joint_speed=radians(args.max_joint_speed_deg_s),
-                   max_fine_speed=radians(fine_home_deg_s), max_home_speed=radians(fine_home_deg_s),
+                   max_fine_speed=radians(fine_deg_s), max_home_speed=radians(HOME_SPEED_DEG_S),
                    j2_zero_tolerance_deg=args.j2_zero_tolerance_deg,
                    j3_zero_tolerance_deg=args.j3_zero_tolerance_deg)
     print_device(arm.policy)

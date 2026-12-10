@@ -504,6 +504,28 @@ class HardwarePaths(unittest.TestCase):
         arm._previous_q[0] += .003
         self.assertTrue(install(self.q).has_start_bridge)
 
+    def test_start_bridge_advances_into_path_despite_static_joint_offset(self):
+        # Reproduce J3 sitting 0.46 deg away from path[0] while start_bridge slews reference to path[0].
+        from rebot_policyik_sdk.motion import PlannedMotion
+
+        arm = self.arm
+        path_start = self.q.copy()
+        q = path_start.copy()
+        q[2] -= np.deg2rad(0.46)
+        arm._policy.reset(path_start)
+        arm._policy.reference[0] += np.deg2rad(0.2)
+        arm._previous_q = q.copy()
+        path = [path_start, path_start + np.deg2rad([0., 10., 10., 0., 0., 0.])]
+        goal = arm._policy.fk(path[-1])[0]
+        motion = PlannedMotion(arm._geometry, arm._policy, path, np.deg2rad(20), goal)
+        self.assertTrue(motion.has_start_bridge)
+        self.assertEqual(motion.index, 0)
+        # Advance the bridge to elapsed == duration while J3 keeps its -0.46 deg offset (> 0.115 deg).
+        motion.stream_path(motion.segment.duration + .01, q, np.zeros(6))
+        pos, rot, _ = arm._policy.fk(q)
+        motion.advance(CONTROL_DT, 1., q, np.zeros(6), pos, rot, tolerance=.001)
+        self.assertEqual(motion.index, 1)
+
     def test_unsafe_refinement_never_reaches_motors(self):
         self.arm.start()
         target = np.asarray(self.arm.get_position()) + [0., 0., .002]

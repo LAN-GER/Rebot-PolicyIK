@@ -7,9 +7,9 @@ end_effector_frame: gripper_end
 # 手动拖动 / Hand guiding (example 9)
 gravity_compensation: {kp: 15.0, kd: 0.1, transition_s: 0.5, tau_scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]}
 joints:
-  - {name: joint1, motor_id: 0x01, feedback_id: 0xFD, model: rs-06, kp: 100.0,  kd: 10.0}
-  - {name: joint2, motor_id: 0x02, feedback_id: 0xFD, model: rs-06, kp: 150.0, kd: 10.0}
-  - {name: joint3, motor_id: 0x03, feedback_id: 0xFD, model: rs-06, kp: 150.0, kd: 13.0}
-  - {name: joint4, motor_id: 0x04, feedback_id: 0xFD, model: rs-00, kp: 100.0,  kd: 8.0}
-  - {name: joint5, motor_id: 0x05, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 3.6}
-  - {name: joint6, motor_id: 0x06, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 4.0}
+  - {name: joint1, motor_id: 0x01, feedback_id: 0xFD, model: rs-06, kp: 120.0, kd: 11.0}
+  - {name: joint2, motor_id: 0x02, feedback_id: 0xFD, model: rs-06, kp: 160.0, kd: 18.0}
+  - {name: joint3, motor_id: 0x03, feedback_id: 0xFD, model: rs-06, kp: 150.0, kd: 15.0}
+  - {name: joint4, motor_id: 0x04, feedback_id: 0xFD, model: rs-00, kp: 60.0,  kd: 3.2}
+  - {name: joint5, motor_id: 0x05, feedback_id: 0xFD, model: rs-00, kp: 32.0,  kd: 1.6}
+  - {name: joint6, motor_id: 0x06, feedback_id: 0xFD, model: rs-00, kp: 20.0,  kd: 0.8}

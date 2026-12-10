@@ -42,8 +42,8 @@ class PoseConsoleSpeed(unittest.TestCase):
                     self.assertEqual(make_arm.call_args.kwargs["j2_zero_tolerance_deg"], .2)
                     self.assertEqual(make_arm.call_args.kwargs["j3_zero_tolerance_deg"], 2.)
                     self.assertAlmostEqual(make_arm.call_args.kwargs["max_joint_speed"], np.deg2rad(degrees))
-                    for name in ("max_fine_speed", "max_home_speed"):
-                        self.assertAlmostEqual(make_arm.call_args.kwargs[name], np.deg2rad(min(15., degrees)))
+                    self.assertAlmostEqual(make_arm.call_args.kwargs["max_fine_speed"], np.deg2rad(min(15., degrees)))
+                    self.assertAlmostEqual(make_arm.call_args.kwargs["max_home_speed"], np.deg2rad(45.))
             make_arm.reset_mock()
             with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
                 main(["--max-joint-speed-deg-s", "21"])
@@ -67,7 +67,8 @@ class PositionConsole(unittest.TestCase):
     def test_forwards_j3_zero_tolerance(self):
         with patch.object(sys, "stdin", StringIO("q\n")), redirect_stdout(self.output):
             self.assertEqual(self.main(["--config", "arm.yaml", "--j3-zero-tolerance-deg", "0.10"]), 0)
-        self.make_arm.assert_called_once_with(config_path="arm.yaml", j2_zero_tolerance_deg=.2, j3_zero_tolerance_deg=.10)
+        self.make_arm.assert_called_once_with(config_path="arm.yaml", max_home_speed=np.deg2rad(45.),
+                                              j2_zero_tolerance_deg=.2, j3_zero_tolerance_deg=.10)
 
     def test_pose_timeout_reports_the_snapshot_before_recovery(self):
         example = Path(__file__).resolve().parents[1] / "examples/7_arm_ik_control.py"

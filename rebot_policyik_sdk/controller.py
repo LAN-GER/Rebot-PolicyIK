@@ -122,7 +122,7 @@ class PolicyIK:
         self._start_for_guiding = hand_guiding
         self._speed = max_joint_speed
         self._fine_speed = min(max_joint_speed, max_fine_speed)
-        self._home_speed = min(max_joint_speed, max_home_speed)
+        self._home_speed = max_home_speed
         config = load_config(config_path)
         self.hardware_config = config
         self.arm_control_mode = "mit" if hand_guiding else config.arm_control_mode
@@ -132,7 +132,7 @@ class PolicyIK:
                                    j3_zero_tolerance_deg=j3_zero_tolerance_deg,
                                    use_gravity_feedforward=self.arm_control_mode == "mit")
         self._geometry = HardwareGeometry(self._policy)
-        pos_vel_speed = self._speed if self.arm_control_mode == "posvel" else None
+        pos_vel_speed = max(self._speed, self._home_speed) if self.arm_control_mode == "posvel" else None
         self._bus = DMBus(config, pos_vel_speed=pos_vel_speed) if config.arm == "dm" else RSBus(config)
         self._changed = Condition()
         self._lifecycle = Lock()

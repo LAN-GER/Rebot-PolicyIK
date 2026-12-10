@@ -260,12 +260,12 @@ class HandGuiding(unittest.TestCase):
                 finally:
                     arm.end(home=False)
 
-    def test_example_sets_effective_home_speed_to_fifteen_degrees_per_second(self):
+    def test_example_sets_effective_home_speed_to_forty_five_degrees_per_second(self):
         example = Path(__file__).resolve().parents[1] / "examples/9_gravity_compensation.py"
         main = run_path(str(example))["main"]
         with patch.dict(main.__globals__, run_console=lambda arm, _: np.rad2deg(arm._home_speed)):
             for name in ("dm", "rs"):
-                self.assertAlmostEqual(main(["--config", f"rebotarm_{name}.yaml"]), 15.)
+                self.assertAlmostEqual(main(["--config", f"rebotarm_{name}.yaml"]), 45.)
 
     def test_version_does_not_connect(self):
         example = Path(__file__).resolve().parents[1] / "examples/9_gravity_compensation.py"

@@ -1,5 +1,6 @@
 """使用最新辨识结果控制位姿 / Pose control with a calibrated dynamics profile (RS default, or --config for DM)."""
 
+from math import isfinite, radians
 from pathlib import Path
 
 from rebot_policyik_sdk.actuator import RebotArm
@@ -9,17 +10,29 @@ from rebot_policyik_sdk.pose_console import run_pose_console
 
 
 DEFAULT_DYNAMICS_PROFILE = Path(__file__).resolve().parents[1] / "config/rebotarm_rs_dynamics.yaml"
+MAX_JOINT_SPEED_DEG_S = 90.
+DEFAULT_SPEED_DEG_S = 60.
+FINE_SPEED_DEG_S = 15.
+HOME_SPEED_DEG_S = 45.
 
 
 def main(argv=None):
     parser = CommandParser(description=__doc__)
     parser.add_argument("--config", default=DEFAULT_DYNAMICS_PROFILE,
                         help="动力学配置 / Dynamics profile YAML (default: rebotarm_rs_dynamics.yaml)")
+    parser.add_argument("--max-joint-speed-deg-s", type=float, default=DEFAULT_SPEED_DEG_S, metavar="DEG/S",
+                        help="每轴路径速度上限 / Joint speed limit (°/s, default: %(default)g)")
     parser.add_argument("--check-only", action="store_true", help="离线检查辨识文件 / Load the calibration offline")
     args = parser.parse_args(argv)
     quiet_planner()
-    arm = RebotArm(args.config)
+    if not isfinite(args.max_joint_speed_deg_s) or not 0. < args.max_joint_speed_deg_s <= MAX_JOINT_SPEED_DEG_S:
+        parser.error(f"--max-joint-speed-deg-s 有效范围 / Range: 0 < v ≤ {MAX_JOINT_SPEED_DEG_S:g}°/s")
+    fine_deg_s = min(args.max_joint_speed_deg_s, FINE_SPEED_DEG_S)
+    arm = RebotArm(args.config, max_joint_speed=radians(args.max_joint_speed_deg_s),
+                   max_fine_speed=radians(fine_deg_s), max_home_speed=radians(HOME_SPEED_DEG_S))
     config = arm.policy.hardware_config
+    print(f"速度上限 / Speed limits · 路径/Path {args.max_joint_speed_deg_s:g}°/s，"
+          f"精调/Fine {fine_deg_s:g}°/s，回零/Home {HOME_SPEED_DEG_S:g}°/s")
     print(f"辨识模型 / URDF  {config.gravity_urdf}")
     print(f"辨识参数 / YAML  {config.dynamics_yaml}")
     if config.arm_control_mode == "posvel":

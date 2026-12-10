@@ -167,9 +167,9 @@ class JointSegment:
         self.done = False
 
     def pace_from_feedback(self, q):
-        # Spread the remaining lead over the next feedback window. Keep the
+        # Spread the remaining lead over the next feedback period. Keep the
         # per-send bound below as well, including when fresh samples are late.
-        fractions = _axis_fractions(q, self.reference, self.peak_velocity * (2 * CONTROL_DT))
+        fractions = _axis_fractions(q, self.reference, self.peak_velocity * CONTROL_DT)
         axis = int(np.argmin(fractions))
         self.pace = float(fractions[axis])
         self.limiting_axis = axis if self.pace < 1. else None
@@ -357,11 +357,11 @@ class PlannedMotion:
             candidate = self.segment.advance(interval, stamp, q, velocity)
         guard.check_step(q, previous, candidate, velocity)
         policy.reference = candidate
-        # The first optional bridge slews the previous MIT command to the
+        # The first optional bridge slews the previous command to the
         # measured planning origin. It isn't a physical waypoint to reacquire.
-        home_origin_sent = (self.goal is None and self.has_start_bridge and self.index == 0
-                            and self.segment.elapsed >= self.segment.duration)
-        if not self.fine and (self.segment.done or home_origin_sent):
+        start_bridge_sent = (self.has_start_bridge and self.index == 0
+                             and self.segment.elapsed >= self.segment.duration)
+        if not self.fine and (self.segment.done or start_bridge_sent):
             self.index += 1
             if self.index < len(self.waypoints):
                 self._next_segment()

@@ -1,5 +1,5 @@
 """六轴位置控制 / RRT-Connect + PolicyIK for the B601. Hold between base-frame XYZ targets in metres. Enter q to home and disable."""
-from math import dist, isfinite
+from math import dist, isfinite, radians
 import select
 import sys
 
@@ -81,7 +81,8 @@ def main(argv=None):
             first_lift = False
             timeout = args.timeout if args.timeout is not None else 15.
         print("正在回零，到位稳定后失能 / Homing, then disabling once settled.", flush=True)
-    arm = PolicyIK(config_path=args.config, j2_zero_tolerance_deg=args.j2_zero_tolerance_deg,
+    arm = PolicyIK(config_path=args.config, max_home_speed=radians(45),
+                   j2_zero_tolerance_deg=args.j2_zero_tolerance_deg,
                    j3_zero_tolerance_deg=args.j3_zero_tolerance_deg)
     print_device(arm)
     return run_console(arm, interact)

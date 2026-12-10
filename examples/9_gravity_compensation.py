@@ -21,7 +21,7 @@ def interact(arm):
         line = sys.stdin.readline()
         cmd = line.strip().lower()
         if not line or cmd in {"q", "quit", "exit"}:
-            print("正在回零 / Homing · ≤ 15°/s", flush=True)
+            print("正在回零 / Homing · ≤ 45°/s", flush=True)
             return
         if cmd == "tau":
             values = " ".join(f"{v:+.3f}" for v in arm.get_gravity_torques())
@@ -44,7 +44,7 @@ def main(argv=None):
     parser.add_argument("--config", default=DEFAULT_CONFIG, help="机械臂配置 / Arm profile YAML")
     args = parser.parse_args(argv)
     quiet_planner()
-    home_speed = radians(15)
+    home_speed = radians(45)
     arm = PolicyIK(config_path=args.config, hand_guiding=True, max_joint_speed=home_speed, max_home_speed=home_speed)
     print_device(arm)
     if arm.hardware_config.gravity_compensation is None:
