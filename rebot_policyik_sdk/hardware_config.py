@@ -56,6 +56,7 @@ class HardwareConfig:
     dynamics_yaml: Path | None = None
     arm_control_mode: str = "mit"
     j2_positive_zero_tolerance_deg: float = 0.
+    home_tolerance_deg: float = 2.
 
     @property
     def actor(self):
@@ -95,6 +96,7 @@ def load_config(path=DEFAULT_CONFIG):
     path = config_path(path)
     visited = set()
     arm_control_mode = None
+    home_tolerance_deg = None
     rs_tracking = None
     tracking_gains = None
     gravity_urdf = None
@@ -106,6 +108,8 @@ def load_config(path=DEFAULT_CONFIG):
         raw = yaml.safe_load(path.read_text())
         if arm_control_mode is None and "arm_control_mode" in raw:
             arm_control_mode = raw["arm_control_mode"]
+        if home_tolerance_deg is None and "home_tolerance_deg" in raw:
+            home_tolerance_deg = raw["home_tolerance_deg"]
         if rs_tracking is None:
             rs_tracking = raw.get("rs_tracking")
         if tracking_gains is None and "tracking_gains" in raw:
@@ -162,6 +166,10 @@ def load_config(path=DEFAULT_CONFIG):
     home = tuple(float(v) for v in raw.get("home_deg", [0.] * 6))
     if len(home) != 6 or any(not isfinite(v) or abs(v) > (2. if arm == "dm" else 0.) for v in home):
         raise ValueError("Expected six bounded parking angles (RS zero, DM within ±2 degrees)")
+    home_tol = 2. if home_tolerance_deg is None else home_tolerance_deg
+    if type(home_tol) not in (int, float) or not isfinite(home_tol) or not 0 < home_tol <= 10.:
+        raise ValueError("home_tolerance_deg must be within (0, 10] degrees")
+    home_tol = float(home_tol)
     guide = None
     if "gravity_compensation" in raw:
         guide = GravityCompensationConfig(**raw["gravity_compensation"])
@@ -195,4 +203,4 @@ def load_config(path=DEFAULT_CONFIG):
     if tracking_gains is not None:
         motors = tuple(replace(m, kp=kp, kd=kd) for m, kp, kd in zip(motors, *tracking_gains))
     return HardwareConfig(arm, raw["channel"], rate, urdf, raw["end_effector_frame"], motors, home, guide,
-                          gravity_urdf, rs_tracking, dynamics_yaml, mode, j2_zero)
+                          gravity_urdf, rs_tracking, dynamics_yaml, mode, j2_zero, home_tol)

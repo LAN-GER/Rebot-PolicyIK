@@ -60,17 +60,19 @@ class DMHardware(unittest.TestCase):
             motor.send_pos_vel.assert_not_called()
             motor.close.assert_called_once()
 
-    def test_park_dwell_checks_two_degree_envelope_around_home_target(self):
+    def test_park_dwell_checks_configured_tolerance_around_home_target(self):
         from rebot_policyik_sdk.motion import JointSegment
         from rebot_policyik_sdk.servo_io import CONTROL_DT
-        target = np.deg2rad(load_config("rebotarm_dm.yaml").home_deg)
-        segment = JointSegment(target, 0.1, target)
+        cfg = load_config("rebotarm_dm.yaml")
+        target = np.deg2rad(cfg.home_deg)
+        tol = np.deg2rad(cfg.home_tolerance_deg)
+        segment = JointSegment(target, 0.1, target, home_tolerance=tol)
         outside = target.copy()
-        outside[2] = np.deg2rad(-3.1)  # 2.1 deg away from -1 deg parking target
+        outside[2] -= tol + np.deg2rad(0.1)
         for i in range(15):
             segment.advance(CONTROL_DT, i * CONTROL_DT, outside, np.zeros(6))
         self.assertFalse(segment.done)
-        within = np.deg2rad([-0.99, -1.23, -2.24, -0.3, -0.4, -0.4])
+        within = np.deg2rad([0.1, -1.39, -3.05, -2.13, 0.38, -0.01])
         for i in range(15, 30):
             segment.advance(CONTROL_DT, i * CONTROL_DT, within, np.zeros(6))
         self.assertTrue(segment.done)

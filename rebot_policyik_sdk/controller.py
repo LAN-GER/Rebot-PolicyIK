@@ -797,7 +797,7 @@ class PolicyIK:
                                    f"Reference J1–J6 (deg): {ref_deg}. Measured: {measured_deg}")
             self._require_feedback()
             if (not np.array_equal(self._policy.reference, self._geometry.home)
-                    or np.max(np.abs(self._previous_q - self._geometry.home)) > HOME_TOLERANCE
+                    or np.max(np.abs(self._previous_q - self._geometry.home)) > self._geometry.home_tolerance
                     or np.max(np.abs(self._velocity)) > HOME_REST_SPEED):
                 raise RuntimeError("Home no longer confirmed by the latest encoder sample")
             self._stop.set()

@@ -6,6 +6,8 @@ j2_positive_zero_tolerance_deg: 2.0
 channel: /dev/ttyACM0
 rate: 500
 home_deg: [0, -1, -1, 0, 0, 0]
+# 回零判稳允许的各轴偏差，单位为度 / Per-axis parking settle tolerance around home_deg in degrees.
+home_tolerance_deg: 5.0
 urdf: ../models/dm/b601_dm.urdf
 end_effector_frame: end_link
 # 手动拖动 / Hand guiding (example 9)
@@ -38,18 +40,18 @@ joints:
     model: "4310"
     kp: 18
     kd: 2
-    pos_vel: {vel_kp: 0.0008, vel_ki: 0.002, pos_kp: 70.0, pos_ki: 1.0, vlim: 3.0}
+    pos_vel: {vel_kp: 0.0090, vel_ki: 0.004, pos_kp: 80.0, pos_ki: 1.0, vlim: 3.0}
   - name: joint5
     motor_id: 0x05
     feedback_id: 0x15
     model: "4310"
     kp: 18
     kd: 2
-    pos_vel: {vel_kp: 0.0008, vel_ki: 0.002, pos_kp: 60.0, pos_ki: 1.0, vlim: 3.0}
+    pos_vel: {vel_kp: 0.0080, vel_ki: 0.008, pos_kp: 80.0, pos_ki: 1.0, vlim: 3.0}
   - name: joint6
     motor_id: 0x06
     feedback_id: 0x16
     model: "4310"
     kp: 18
     kd: 2
-    pos_vel: {vel_kp: 0.0008, vel_ki: 0.002, pos_kp: 60.0, pos_ki: 1.0, vlim: 3.0}
+    pos_vel: {vel_kp: 0.0040, vel_ki: 0.006, pos_kp: 80.0, pos_ki: 1.0, vlim: 3.0}

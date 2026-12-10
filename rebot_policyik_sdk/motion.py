@@ -54,6 +54,7 @@ class RefinementStalled(MotionRejected):
 class HardwareGeometry:
     def __init__(self, policy):
         self.home = np.deg2rad(policy.config.home_deg)
+        self.home_tolerance = np.deg2rad(policy.config.home_tolerance_deg)
         self.model = mujoco.MjModel.from_xml_path(str(policy.config.collision_model))
         self.data = mujoco.MjData(self.model)
         self.tcp = self.data.site("tcp")
@@ -153,12 +154,13 @@ class JointSegment:
     """Synchronized minimum-jerk reference with measured arrival and speed bounds."""
 
     def __init__(self, reference, speed, target=None, *, parking=True, homing=False,
-                 waypoint_tolerance=WAYPOINT_TOLERANCE, rest_speed=ARRIVAL_SPEED):
+                 waypoint_tolerance=WAYPOINT_TOLERANCE, rest_speed=ARRIVAL_SPEED,
+                 home_tolerance=HOME_TOLERANCE):
         self.start = reference.copy()
         self.target = np.zeros(6) if target is None else target.copy()
         self.rest_speed = HOME_REST_SPEED if parking else rest_speed
         self.parking = parking
-        self.position_tolerance = HOME_TOLERANCE if parking else waypoint_tolerance
+        self.position_tolerance = home_tolerance if parking else waypoint_tolerance
         self.duration = segment_duration(reference, self.target, speed, homing or parking)
         self.pace = 1.
         self.applied_pace = 0.
@@ -243,7 +245,8 @@ class PlannedMotion:
         self.segment = JointSegment(self.policy.reference, self.speed, self.waypoints[self.index],
                                     parking=last and self.goal is None, homing=self.goal is None,
                                     rest_speed=HANDOFF_SPEED if handoff else ARRIVAL_SPEED,
-                                    waypoint_tolerance=HANDOFF_JOINT_TOLERANCE if handoff else WAYPOINT_TOLERANCE)
+                                    waypoint_tolerance=HANDOFF_JOINT_TOLERANCE if handoff else WAYPOINT_TOLERANCE,
+                                    home_tolerance=self.geometry.home_tolerance)
 
     @property
     def traversing(self):
