@@ -1,0 +1,227 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="rebot_dm_calibrated">
+  <link name="base_link">
+    <inertial>
+      <origin xyz="-7.849E-06 -1.1531E-06 0.029841" rpy="0 0 0" />
+      <mass value="0.83660000" />
+      <inertia ixx="0.00133040" ixy="0.00000001" ixz="0.00000000" iyy="0.00213119" iyz="0.00000000" izz="0.00275877" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/base_link.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.62745 0.62745 0.62745 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/base_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="link1">
+    <inertial>
+      <origin xyz="0.000113614552952 -0.000616319527051 0.0236476372671" rpy="0 0 0" />
+      <mass value="0.1613" />
+      <inertia ixx="0.000251576836924" ixy="0" ixz="-2.82862491586e-05" iyy="0.000154544543662" iyz="0" izz="0.000233599342959" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/link1.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.627450980392157 0.627450980392157 0.627450980392157 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/link1.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="joint1" type="revolute">
+    <origin xyz="-8.416E-05 0 0.08465" rpy="0 0 0" />
+    <parent link="base_link" />
+    <child link="link1" />
+    <axis xyz="0 0 1" />
+    <limit lower="-2.8" upper="2.8" effort="27" velocity="50" />
+  </joint>
+  <link name="link2">
+    <inertial>
+      <origin xyz="-0.134293480648 -0.020541489732 -0.0308306892551" rpy="0 0 0" />
+      <mass value="1.32660032047" />
+      <inertia ixx="0.000730341157592" ixy="-3.7178914752e-05" ixz="7.52998599211e-06" iyy="0.0121076038434" iyz="1.28605939001e-06" izz="0.0123602132165" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/link2.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.627450980392157 0.627450980392157 0.627450980392157 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/link2.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="joint2" type="revolute">
+    <origin xyz="0.020084 0.031625 0.05555" rpy="-1.5708 0 0" />
+    <parent link="link1" />
+    <child link="link2" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-3.14" upper="0" effort="27" velocity="50" />
+  </joint>
+  <link name="link3">
+    <inertial>
+      <origin xyz="0.145974436867 -0.0146310377668 -0.0304548176134" rpy="0 0 0" />
+      <mass value="0.850631099628" />
+      <inertia ixx="0.00047739316735" ixy="-3.35870580036e-05" ixz="-4.17550405784e-05" iyy="0.00624431327462" iyz="1.54412586406e-07" izz="0.00640406199039" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/link3.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.627450980392157 0.627450980392157 0.627450980392157 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/link3.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="joint3" type="revolute">
+    <origin xyz="-0.264 0 0" rpy="0 0 0" />
+    <parent link="link2" />
+    <child link="link3" />
+    <axis xyz="0 0 1" />
+    <limit lower="-3.14" upper="0" effort="27" velocity="50" />
+  </joint>
+  <link name="link4">
+    <inertial>
+      <origin xyz="0.0475107016738 -0.0313004600826 -0.0259726105277" rpy="0 0 0" />
+      <mass value="0.606628219665" />
+      <inertia ixx="0.000531004186069" ixy="0.000275959723476" ixz="-7.53656212605e-06" iyy="0.000863897259758" iyz="-6.1712531124e-06" izz="0.000762705887693" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/link4.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.627450980392157 0.627450980392157 0.627450980392157 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/link4.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="joint4" type="revolute">
+    <origin xyz="0.2426 -0.054 -0.001625" rpy="0 0 0" />
+    <parent link="link3" />
+    <child link="link4" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.87" upper="1.57" effort="7" velocity="200" />
+  </joint>
+  <link name="link5">
+    <inertial>
+      <origin xyz="-0.00739658567455 -0.00189940065757 0.0487655546136" rpy="0 0 0" />
+      <mass value="0.392098037931" />
+      <inertia ixx="0.000200215468331" ixy="-6.30641544299e-07" ixz="-2.40104286889e-05" iyy="0.000219261477598" iyz="3.62107929145e-07" izz="0.000171600080603" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/link5.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.627450980392157 0.627450980392157 0.627450980392157 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/link5.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="joint5" type="revolute">
+    <origin xyz="0.078308 -0.0375 -0.03" rpy="-1.5708 0 0" />
+    <parent link="link4" />
+    <child link="link5" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.57" upper="1.57" effort="7" velocity="200" />
+  </joint>
+  <link name="link6">
+    <inertial>
+      <origin xyz="-0.00154802707298 0.00230500820959 0.0211716860617" rpy="0 0 0" />
+      <mass value="0.392232479748" />
+      <inertia ixx="0.000162902392963" ixy="5.5146123915e-08" ixz="-4.62768707171e-07" iyy="0.000164179292023" iyz="2.71659396369e-07" izz="0.000148240191001" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/link6.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.627450980392157 0.627450980392157 0.627450980392157 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/link6.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="joint6" type="revolute">
+    <origin xyz="0.028008 0 0.04" rpy="0 1.5708 0" />
+    <parent link="link5" />
+    <child link="link6" />
+    <axis xyz="0 0 1" />
+    <limit lower="-3.14" upper="3.14" effort="7" velocity="200" />
+  </joint>
+  <link name="end_link">
+    <inertial>
+      <origin xyz="-0.0743836329911 -0.00238736347958 -0.00153130269097" rpy="0 0 0" />
+      <mass value="0.461540659324" />
+      <inertia ixx="0.00035590490713" ixy="-1.72763818289e-06" ixz="1.81370220436e-07" iyy="0.000158160690118" iyz="3.15683813651e-06" izz="0.000433772929021" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/end_link.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.627450980392157 0.627450980392157 0.627450980392157 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="/home/lan/code/rebot-dynamics-id/robots/rebot_dm/model/meshes/end_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="end_joint" type="fixed">
+    <origin xyz="0 0 0.15539" rpy="0 -1.5708 3.1415" />
+    <parent link="link6" />
+    <child link="end_link" />
+    <axis xyz="0 0 0" />
+  </joint>
+</robot>

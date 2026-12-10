@@ -48,6 +48,33 @@ class HardwareConfiguration(unittest.TestCase):
                 PolicyIK(config_path=path)
             driver.assert_not_called()
 
+    def test_dm_dynamics_profile_uses_pos_vel_and_allows_wrapper_override(self):
+        from rebot_policyik_sdk.hardware_config import load_config
+
+        cfg = load_config("rebotarm_dm_dynamics.yaml")
+        self.assertEqual((cfg.arm, cfg.arm_control_mode), ("dm", "posvel"))
+        self.assertEqual(cfg.gravity_urdf, (DEFAULT_CONFIG.parent / "dm_calibration/rebot_dm.urdf").resolve())
+        self.assertEqual(cfg.dynamics_yaml, (DEFAULT_CONFIG.parent / "dm_calibration/joint_dynamics.yaml").resolve())
+        arm = PolicyIK(config_path="rebotarm_dm_dynamics.yaml")
+        self.assertEqual(arm.arm_control_mode, "posvel")
+        self.assertIsNotNone(arm._bus.pos_vel_speed)
+
+        guided = PolicyIK(config_path="rebotarm_dm_dynamics.yaml", hand_guiding=True)
+        self.assertEqual(guided.arm_control_mode, "mit")
+        self.assertEqual(guided._policy.feedforward.urdf_path, cfg.gravity_urdf)
+
+        profile = DEFAULT_CONFIG.parent / "rebotarm_dm_dynamics.yaml"
+        with TemporaryDirectory() as tmp:
+            selector = Path(tmp) / "dm_mit.yaml"
+            selector.write_text(yaml.safe_dump(dict(hardware_yaml=str(profile), arm_control_mode="mit")))
+            self.assertEqual(load_config(selector).arm_control_mode, "mit")
+
+            bad = Path(tmp) / "rs_posvel.yaml"
+            bad.write_text(yaml.safe_dump(dict(hardware_yaml=str(DEFAULT_CONFIG.parent / "rebotarm_rs.yaml"),
+                                               arm_control_mode="posvel")))
+            with self.assertRaisesRegex(ValueError, "Unsupported RS arm_control_mode"):
+                load_config(bad)
+
     def test_dm_tracking_gains_reach_mit_packets(self):
         from time import monotonic
         from unittest.mock import Mock

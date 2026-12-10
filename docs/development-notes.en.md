@@ -56,7 +56,7 @@ Both physical arms use the same pose example.
 .venv-hardware/bin/python examples/7_arm_ik_control.py
 ```
 
-**Parking.** DM targets `[0, -1, -1, 0, 0, 0]°`. Its exact zero pose falls below the model's 1.5 mm combined collision clearance. The controller checks the measured start, the parking pose and the path. Before disabling, all six measured angles must be within ±2° of zero and stable at low speed for 0.2 s. RS targets six zeros. The negative J2/J3 zero-feedback allowances apply only to RS.
+**Parking.** DM targets `[0, -1, -1, 0, 0, 0]°`. Its exact zero pose falls below the model's 1.5 mm combined collision clearance. The controller checks the measured start, the parking pose and the path. Before disabling, all six measured angles must be within ±2° of the configured `home_deg` target and stable at low speed for 0.2 s. RS targets six zeros. The negative J2/J3 zero-feedback allowances apply only to RS.
 
 The DM transport and feedback have been tested with memory-backed drives and MuJoCo. Physical DM validation is pending. To read real encoders and rehearse a 5 mm lift on simulated motors, run the preflight for your profile.
 
@@ -87,7 +87,7 @@ Example 7 accepts three or six numbers. Three retain the measured orientation. S
 
 - **Rejected goal.** The terminal gives the reason. The controller maintains the previous hold and accepts another goal.
 - **Interrupted or timed-out move.** The controller cancels the goal and holds a verified position. Enter the next target there.
-- **Exit.** Enter `q` to plan a return to the configured parking pose. The drives disable after all axes settle within ±2° of zero.
+- **Exit.** Enter `q` to plan a return to the configured parking pose `home_deg`. The drives disable after all axes settle within ±2° of `home_deg`.
 - **Repeated feedback sequence.** The active goal is cancelled. The joint name is reported. While feedback is fresh and a hold can be verified and sent, the controller maintains joint references and gravity compensation. New frames allow new goals. Freshness is measured from the first observation of that sequence, with a two-cycle limit of about 66.7 ms.
 - **Drive or communication fault.** If a hold cannot be verified or maintained, the controller reports the fault and attempts to disable the drives.
 
@@ -143,7 +143,7 @@ python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
 ```
 
-In the base hardware profiles, `channel` selects the SocketCAN interface or DM serial device, `rate` sets the command rate (500 Hz by default), and `joints` lists motor IDs, models and gains in J1–J6 order. Feedback and policy updates run at 30 Hz. Examples 7 and 9, the position-only example, and hardware preflight accept `--config`. In Python, use `PolicyIK(config_path=...)`. Relative paths resolve from the YAML file that declares them. [RS profile](../config/rebotarm_rs.yaml) · [DM profile](../config/rebotarm_dm.yaml)
+In the base hardware profiles, `channel` selects the SocketCAN interface or DM serial device, `rate` sets the command rate (500 Hz by default), and `joints` lists motor IDs, models and gains in J1–J6 order. Feedback and policy updates run at 30 Hz. Examples 7, 9 and 10, the position-only example, and hardware preflight accept `--config`. In Python, use `PolicyIK(config_path=...)`. Relative paths resolve from the YAML file that declares them, and wrapper profiles may explicitly set or override `arm_control_mode`. [RS profile](../config/rebotarm_rs.yaml) · [DM profile](../config/rebotarm_dm.yaml)
 
 ```python
 from rebot_policyik_sdk import MotionRejected, PolicyIK
@@ -165,7 +165,7 @@ with PolicyIK() as arm:
 - Startup reads the axes and enables them in sequence. After each acknowledgement it refreshes all six positions, checks them against the hold reference and updates gravity compensation. Feedback used for take-over must be fresh within 66.7 ms. Live startup can send hold commands before the first goal.
 - `move_to_ik(x, y, z, *, tolerance=0.001, timeout=15.0)` blocks for solving, planning and execution. It returns `True` after stable arrival, or `False` on timeout while holding. A recoverable motion failure raises `MotionRejected`. Planning runs in the caller while the servo loop continues holding.
 - `get_position()` returns XYZ from the latest valid feedback.
-- `end()` plans to the model's parking reference. A quintic interpolation follows each segment, with a smooth bridge from the hold reference if needed. The default direct SDK home speed is 0.05 rad/s, capped by the joint speed limit. Final feedback gets a further 3 s. All axes must remain within ±2° of zero and at or below 0.05 rad/s for 0.2 s before disabling. Provide clearance and support at park.
+- `end()` plans to the model's parking reference `home_deg`. A quintic interpolation follows each segment, with a smooth bridge from the hold reference if needed. The default direct SDK home speed is 0.05 rad/s, capped by the joint speed limit. Final feedback gets a further 3 s. All axes must remain within ±2° of `home_deg` and at or below 0.05 rad/s for 0.2 s before disabling. Provide clearance and support at park.
 - An application exception leaving an active context can raise `PositionHoldingError` while the servo loop continues holding. Catch it outside the context and keep the controller available. Blocked homing can raise `HomeHoldingError`. Retry `end()` after clearing the path, or support the arm before explicitly calling `end(home=False)`. In the supplied examples Ctrl+C requests home. When a hold becomes impossible the software attempts to disable the drives.
 - `PolicyIK(actor_path=..., max_joint_speed=...)` accepts a compatible actor and a speed limit. The direct SDK defaults to its bundled actor and 0.05 rad/s per joint.
 
@@ -183,17 +183,17 @@ Enter `q` once the path is clear and the parking pose is supported. Ctrl+D also 
 
 DM sets `j2_positive_zero_tolerance_deg` to 2° by default. This widens only the J2 encoder feedback range near the 0° upper stop. The first commanded J2 angle is capped at 0°, and takeover checks collisions from the measured angle to the hold target. Preflight records tolerated positive readings in `tolerated_zero_readings`. [DM profile](../config/rebotarm_dm.yaml)
 
-- **RS.** The dynamics profile inherits the RS device settings through `hardware_yaml` and loads one identified URDF and one joint dynamics YAML from `calibration_dir`. Example 10 selects this profile. Its `--check-only` option prints the resolved files and mode and exits offline. [RS dynamics profile](../config/rebotarm_rs_dynamics.yaml) · [Calibration workflow](../README.en.md#dynamics-profiles-and-calibration-files)
-- **DM.** The base profile selects position–velocity control with `arm_control_mode: posvel`. Before enabling the motors, the SDK writes the per-axis `joints[].pos_vel` position and velocity gains to each drive and confirms the mode. Each command uses the lower of the configured `vlim` and the session joint speed limit, in rad/s. [DM profile](../config/rebotarm_dm.yaml) · [Seeed implementation](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/actuator/rebotarm.py)
+- **RS.** The dynamics profile inherits the RS device settings through `hardware_yaml` and loads one identified URDF and one joint dynamics YAML from `calibration_dir` (`rs_calibration`). Example 10 selects this profile by default. Its `--check-only` option prints the resolved files and mode and exits offline. [RS dynamics profile](../config/rebotarm_rs_dynamics.yaml) · [Calibration workflow](../README.en.md#dynamics-profiles-and-calibration-files)
+- **DM.** Both the base and dynamics profiles select position–velocity control with `arm_control_mode: posvel`. Before enabling the motors, the SDK writes the per-axis `joints[].pos_vel` position and velocity gains to each drive and confirms the mode. Each command uses the lower of the configured `vlim` and the session joint speed limit, in rad/s. [DM dynamics profile](../config/rebotarm_dm_dynamics.yaml) loads the identified DM URDF and joint dynamics YAML from `calibration_dir: dm_calibration`; passing `--config rebotarm_dm_dynamics.yaml` to example 10 runs DM in `POS_VEL` mode, and `--check-only` validates both files offline. [DM profile](../config/rebotarm_dm.yaml) · [Seeed implementation](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/actuator/rebotarm.py)
 - **Gains.** Each dynamics profile’s `tracking_gains.kp` and `tracking_gains.kd` override the base `joints` gains. Each list takes six finite, nonnegative numbers in J1–J6 order. Changes apply on restart. RS defaults to the rectangle gains. DM’s MIT gains apply to MIT sessions such as example 9. Position–velocity control uses the drive’s loop gains. Example 9 reads compliance gains from `gravity_compensation` in the base profile.
 
-For RS, `rs_tracking: auto` selects `full_dynamic` for a physical-only export and `full_dynamic_ripple` when the YAML supplies complete six-axis offsets and ripple coefficients. The motor offsets and ripple terms apply to the calibrated unit and encoder zeros. Set `rs_tracking: full_dynamic` explicitly to use the physical parameters alone. RS profile loading fails if either file is missing or the directory has more than one file of either type.
+For RS, `rs_tracking: auto` selects `full_dynamic` for a physical-only export and `full_dynamic_ripple` when the YAML supplies complete six-axis offsets and ripple coefficients. The motor offsets and ripple terms apply to the calibrated unit and encoder zeros. Set `rs_tracking: full_dynamic` explicitly to use the physical parameters alone. Profile loading fails if a `calibration_dir` is missing either file or contains more than one file of either type.
 
-RS tracking evaluates torque in the MIT send loop using measured joint angles and the reference velocity and acceleration from the quintic trajectory. Its bounded outer integral updates with feedback. DM position–velocity commands carry only target angles and speed limits. Example 9 starts a separate MIT session for either arm and sends gravity torque. Pass `rebotarm_dm_dynamics.yaml` to example 9 to select the nominal DM gravity URDF. Kinematics, collision checks and PPO weights use the base arm profile. [DM gravity profile](../config/rebotarm_dm_dynamics.yaml) · [Reserved DM calibration directory](../config/dm_calibration/)
+RS tracking evaluates torque in the MIT send loop using measured joint angles and the reference velocity and acceleration from the quintic trajectory. Its bounded outer integral updates with feedback. DM position–velocity commands carry only target angles and speed limits. Example 9 starts a separate MIT session for either arm and sends gravity torque. Pass `rebotarm_dm_dynamics.yaml` to example 9 to load the calibrated DM URDF in [config/dm_calibration/](../config/dm_calibration/) as the gravity model. Kinematics, collision checks and PPO weights use the base arm profile. [DM dynamics profile](../config/rebotarm_dm_dynamics.yaml) · [DM calibration directory](../config/dm_calibration/)
 
 ### Interactive hardware poses
 
-RS defaults to 0.2° and 2° negative zero-feedback allowances on J2 and J3. Command lower limits remain 0°. At exit, all six encoders must settle within ±2° of zero before disable.
+RS defaults to 0.2° and 2° negative zero-feedback allowances on J2 and J3. Command lower limits remain 0°. At exit, all six encoders must settle within ±2° of `home_deg` before disable.
 
 ```bash
 .venv-hardware/bin/python examples/7_arm_ik_control.py

@@ -200,8 +200,6 @@ class JointSegment:
         self.advance_reference(interval, q)
         at_target = np.all((self.target - self.position_tolerance <= q) &
                            (q <= self.target + self.position_tolerance))
-        if self.parking:
-            at_target = at_target and np.max(np.abs(q)) <= HOME_TOLERANCE
         self.max_axis_speed = np.max(np.abs(velocity))
         at_rest = self.max_axis_speed <= self.rest_speed
         if interval > 2 * CONTROL_DT:

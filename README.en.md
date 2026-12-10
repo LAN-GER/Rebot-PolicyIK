@@ -50,24 +50,29 @@ The read-only preflight samples all six encoders and rehearses a 5 mm lift on si
 
 ### Dynamics profiles and calibration files
 
-Install the feedforward dependency once to use calibrated RS dynamics.
+Install the feedforward dependency once to use calibrated dynamics or gravity feedforward.
 
 ```bash
 .venv-hardware/bin/python -m pip install -e "./rebot_policyik_sdk[dynamics]"
 ```
 
-**RS calibrated dynamics (example 10)**
+**Calibrated pose control (example 10)**
 
-After identification, stop the controller and replace the previous pair in [config/rs_calibration/](config/rs_calibration/) with one URDF and one joint dynamics YAML from the same run. Keep the original export names. The example loads the pair at startup and prints both paths and the selected mode.
+After identification, stop the controller and replace the previous pair in [config/rs_calibration/](config/rs_calibration/) (RS) or [config/dm_calibration/](config/dm_calibration/) (DM) with one URDF and one joint dynamics YAML from the same run. Keep the original export names. The example loads the pair at startup and prints both paths and the active control mode.
 
 ```bash
+# RS (default)
 .venv-hardware/bin/python examples/10_rs_calibrated_pose.py --check-only
 .venv-hardware/bin/python examples/10_rs_calibrated_pose.py
+
+# DM (loads config/dm_calibration/, POS_VEL control)
+.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm_dynamics.yaml --check-only
+.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm_dynamics.yaml
 ```
 
-Use `--check-only` to load the files offline. In a hardware session, targets and homing work as in example 7. To use the same calibration and gains with example 7, pass `--config rebotarm_rs_dynamics.yaml`.
+Use `--check-only` to load and validate the calibration files offline. In a hardware session, targets and homing work as in example 7. You can also pass `--config rebotarm_rs_dynamics.yaml` or `--config rebotarm_dm_dynamics.yaml` directly to example 7.
 
-To tune the RS MIT gains, edit `tracking_gains.kp` and `tracking_gains.kd` in J1–J6 order and restart. [RS dynamics profile](config/rebotarm_rs_dynamics.yaml)
+To tune the RS MIT gains, edit `tracking_gains.kp` and `tracking_gains.kd` in J1–J6 order and restart. [RS dynamics profile](config/rebotarm_rs_dynamics.yaml) · [DM dynamics profile](config/rebotarm_dm_dynamics.yaml)
 
 ### DM position–velocity control
 
@@ -75,9 +80,9 @@ To tune the RS MIT gains, edit `tracking_gains.kp` and `tracking_gains.kd` in J1
 .venv-hardware/bin/python examples/7_arm_ik_control.py --config rebotarm_dm.yaml
 ```
 
-DM uses `POS_VEL` by default for six-axis IK, holding and homing. The base DM profile configures the inner position and velocity loops and each joint’s speed limit under `joints[].pos_vel`. Each command carries a target angle and a speed limit. The DM calibration directory is reserved for future exports. [DM profile](config/rebotarm_dm.yaml) · [DM calibration directory](config/dm_calibration/) · [Development notes](docs/development-notes.en.md#dynamics-profiles-and-gains)
+DM uses `POS_VEL` by default for six-axis IK, holding and homing (both [rebotarm_dm.yaml](config/rebotarm_dm.yaml) and [rebotarm_dm_dynamics.yaml](config/rebotarm_dm_dynamics.yaml) set `arm_control_mode: posvel`). The base DM profile configures the inner position and velocity loops and each joint’s speed limit under `joints[].pos_vel`. Each command carries only a target angle and a speed limit. The calibrated DM dynamics files in [config/dm_calibration/](config/dm_calibration/) supply the gravity model for example 9 (MIT hand guiding) and can be verified offline with example 10 `--check-only`. [DM profile](config/rebotarm_dm.yaml) · [DM calibration directory](config/dm_calibration/) · [Development notes](docs/development-notes.en.md#dynamics-profiles-and-gains)
 
-DM accepts J2 zero-position readings up to +2° by default. The initial hold target is capped at 0°. The controller collision-checks the sweep from the measured angle to the hold target.
+DM accepts J2 zero-position readings up to +2° by default. The initial hold target is capped at 0°. The controller collision-checks the sweep from the measured angle to the hold target. Parking settle confirmation checks that each measured joint angle is within ±2° of its configured `home_deg` target (`[0, -1, -1, 0, 0, 0]°` on DM).
 
 ### Hand guiding with gravity compensation
 
@@ -87,7 +92,7 @@ Example 9 starts a separate MIT session for either arm and computes the joint gr
 .venv-hardware/bin/python examples/9_gravity_compensation.py --config rebotarm_rs_dynamics.yaml
 ```
 
-Enter `tau` to show the six model feedforward torques in N·m, `hold` to hold the current posture, or `guide` to resume hand guiding. With the arm still and the return path clear, enter `q` to park the selected arm at a reference speed of up to 15°/s per joint and disable after settling. Hand guiding uses the compliance gains under `gravity_compensation` in the base device profile. Holding restores the selected profile’s per-joint MIT gains. To use the separate nominal gravity URDF and MIT holding gains on DM, install the feedforward dependency and pass `--config rebotarm_dm_dynamics.yaml` to example 9.
+Enter `tau` to show the six model feedforward torques in N·m, `hold` to hold the current posture, or `guide` to resume hand guiding. With the arm still and the return path clear, enter `q` to park the selected arm at a reference speed of up to 15°/s per joint and disable after settling. Hand guiding uses the compliance gains under `gravity_compensation` in the base device profile. Holding restores the selected profile’s per-joint MIT gains. To use the calibrated DM gravity model from [config/dm_calibration/](config/dm_calibration/) and MIT holding gains on DM, install the feedforward dependency and pass `--config rebotarm_dm_dynamics.yaml` to example 9.
 
 Hand guiding and stationary hold use the measured joint angles directly. On `q`, the controller plans the return within the URDF joint ranges. If the measured pose is outside the homing range, the controller holds it and reports the reason.
 

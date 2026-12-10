@@ -50,24 +50,29 @@ python3.10 -m venv .venv-hardware
 
 ### 动力学配置与辨识文件
 
-使用 RS 全动力学前馈前，在硬件环境安装一次前馈依赖。
+使用辨识动力学或重力前馈前，在硬件环境安装一次前馈依赖。
 
 ```bash
 .venv-hardware/bin/python -m pip install -e "./rebot_policyik_sdk[dynamics]"
 ```
 
-**RS 全动力学前馈（示例 10）**
+**辨识位姿控制（示例 10）**
 
-每次辨识完成后，停止当前控制程序，将同一次导出的 **一个 URDF 和一个关节动力学 YAML** 放入 [config/rs_calibration/](config/rs_calibration/)，替换上一组。可直接保留导出文件名。程序每次启动时读取该目录中的一对文件，并打印实际路径和模式。模型网格、MJCF 和辨识报告无需复制。
+每次辨识完成后，停止当前控制程序，将同一次导出的 **一个 URDF 和一个关节动力学 YAML** 放入 [config/rs_calibration/](config/rs_calibration/)（RS）或 [config/dm_calibration/](config/dm_calibration/)（DM），替换上一组。可直接保留导出文件名。程序每次启动时读取对应目录中的一对文件，并打印实际路径和模式。模型网格、MJCF 和辨识报告无需复制。
 
 ```bash
+# RS（默认）
 .venv-hardware/bin/python examples/10_rs_calibrated_pose.py --check-only
 .venv-hardware/bin/python examples/10_rs_calibrated_pose.py
+
+# DM（加载 config/dm_calibration/，位速模式 POS_VEL）
+.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm_dynamics.yaml --check-only
+.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm_dynamics.yaml
 ```
 
-`--check-only` 会在连接电机前完成加载并退出。正常运行时的目标输入和回零操作与示例 7 相同。用示例 7 时传入 `--config rebotarm_rs_dynamics.yaml`，即可使用同一组辨识文件和增益。
+`--check-only` 会在连接电机前完成加载和离线校验并退出。正常运行时的目标输入和回零操作与示例 7 相同。用示例 7 时也可传入 `--config rebotarm_rs_dynamics.yaml` 或 `--config rebotarm_dm_dynamics.yaml`。
 
-RS 的 MIT 增益在 `tracking_gains.kp` 和 `tracking_gains.kd` 中设置，按 J1–J6 排列，重启后生效。[RS 动力学配置](config/rebotarm_rs_dynamics.yaml)
+RS 的 MIT 增益在 `tracking_gains.kp` 和 `tracking_gains.kd` 中设置，按 J1–J6 排列，重启后生效。[RS 动力学配置](config/rebotarm_rs_dynamics.yaml) · [DM 动力学配置](config/rebotarm_dm_dynamics.yaml)
 
 ### DM 位速控制
 
@@ -75,9 +80,9 @@ RS 的 MIT 增益在 `tracking_gains.kp` 和 `tracking_gains.kd` 中设置，按
 .venv-hardware/bin/python examples/7_arm_ik_control.py --config rebotarm_dm.yaml
 ```
 
-DM 的六轴 IK、保持和回零默认使用 `POS_VEL`。在 DM 基础配置的 `joints[].pos_vel` 中设置位置环、速度环和每轴速度上限。位速指令包含目标角和速度上限。DM 辨识文件夹已预留给将来的导出。[DM 配置](config/rebotarm_dm.yaml) · [DM 辨识目录](config/dm_calibration/) · [开发文档](docs/development-notes.md#动力学配置和增益)
+DM 的六轴 IK、保持和回零默认使用 `POS_VEL`（[DM 配置](config/rebotarm_dm.yaml) 与 [DM 动力学配置](config/rebotarm_dm_dynamics.yaml) 均使用 `arm_control_mode: posvel`）。在 DM 基础配置的 `joints[].pos_vel` 中设置位置环、速度环和每轴速度上限。位速指令只包含目标角和速度上限；[config/dm_calibration/](config/dm_calibration/) 中已包含实测辨识的 DM 动力学文件，会在示例 9（MIT 重力补偿）中作为重力模型加载，并可通过示例 10 `--check-only` 离线校验。[DM 配置](config/rebotarm_dm.yaml) · [DM 辨识目录](config/dm_calibration/) · [开发文档](docs/development-notes.md#动力学配置和增益)
 
-DM 的 J2 零位反馈默认可到 +2°，首次保持指令最高仍为 0°。控制器会用实测角度检查当前位置到保持指令之间的碰撞。
+DM 的 J2 零位反馈默认可到 +2°，首次保持指令最高仍为 0°。控制器会用实测角度检查当前位置到保持指令之间的碰撞。回零停放判稳按配置的停放参考 `home_deg`（DM 为 `[0, -1, -1, 0, 0, 0]°`）检查各轴实测误差在 ±2° 以内。
 
 ### 手动拖动与重力补偿
 
@@ -87,7 +92,7 @@ DM 的 J2 零位反馈默认可到 +2°，首次保持指令最高仍为 0°。�
 .venv-hardware/bin/python examples/9_gravity_compensation.py --config rebotarm_rs_dynamics.yaml
 ```
 
-输入 `tau` 查看 J1–J6 的模型重力力矩（N·m），`hold` 固定当前位置，`guide` 恢复拖动。停稳并清空回程路径后输入 `q`，控制器按所选型号规划回零，每轴参考速度上限为 15°/s，确认停稳到位后失能。拖动时的柔顺增益来自各型号基础配置的 `gravity_compensation`，保持时会恢复所选配置的逐轴 MIT 增益。DM 若要在此示例使用独立的标称重力 URDF 和 MIT 保持增益，安装前馈依赖后传入 `--config rebotarm_dm_dynamics.yaml`。
+输入 `tau` 查看 J1–J6 的模型重力力矩（N·m），`hold` 固定当前位置，`guide` 恢复拖动。停稳并清空回程路径后输入 `q`，控制器按所选型号规划回零，每轴参考速度上限为 15°/s，确认停稳到位后失能。拖动时的柔顺增益来自各型号基础配置的 `gravity_compensation`，保持时会恢复所选配置的逐轴 MIT 增益。DM 若要在此示例使用 [config/dm_calibration/](config/dm_calibration/) 中的辨识重力模型和 MIT 保持增益，安装前馈依赖后传入 `--config rebotarm_dm_dynamics.yaml`。
 
 手动拖动和原位保持直接使用实测关节角。输入 `q` 时，控制器按 URDF 的关节范围规划回零。若当前位置超出回零范围，控制器保持当前位置并提示原因。
 

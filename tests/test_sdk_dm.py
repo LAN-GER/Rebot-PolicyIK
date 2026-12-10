@@ -60,18 +60,19 @@ class DMHardware(unittest.TestCase):
             motor.send_pos_vel.assert_not_called()
             motor.close.assert_called_once()
 
-    def test_park_dwell_requires_absolute_two_degree_envelope(self):
+    def test_park_dwell_checks_two_degree_envelope_around_home_target(self):
         from rebot_policyik_sdk.motion import JointSegment
         from rebot_policyik_sdk.servo_io import CONTROL_DT
         target = np.deg2rad(load_config("rebotarm_dm.yaml").home_deg)
         segment = JointSegment(target, 0.1, target)
         outside = target.copy()
-        outside[1] = np.deg2rad(-2.5)
+        outside[2] = np.deg2rad(-3.1)  # 2.1 deg away from -1 deg parking target
         for i in range(15):
             segment.advance(CONTROL_DT, i * CONTROL_DT, outside, np.zeros(6))
         self.assertFalse(segment.done)
+        within = np.deg2rad([-0.99, -1.23, -2.24, -0.3, -0.4, -0.4])
         for i in range(15, 30):
-            segment.advance(CONTROL_DT, i * CONTROL_DT, target, np.zeros(6))
+            segment.advance(CONTROL_DT, i * CONTROL_DT, within, np.zeros(6))
         self.assertTrue(segment.done)
 
     def test_pos_vel_packets_apply_each_drive_speed_cap(self):

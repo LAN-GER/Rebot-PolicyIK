@@ -94,6 +94,7 @@ def _tracking_gains(values):
 def load_config(path=DEFAULT_CONFIG):
     path = config_path(path)
     visited = set()
+    arm_control_mode = None
     rs_tracking = None
     tracking_gains = None
     gravity_urdf = None
@@ -103,6 +104,8 @@ def load_config(path=DEFAULT_CONFIG):
             raise ValueError(f"Circular hardware_yaml reference at {path}")
         visited.add(path)
         raw = yaml.safe_load(path.read_text())
+        if arm_control_mode is None and "arm_control_mode" in raw:
+            arm_control_mode = raw["arm_control_mode"]
         if rs_tracking is None:
             rs_tracking = raw.get("rs_tracking")
         if tracking_gains is None and "tracking_gains" in raw:
@@ -118,7 +121,7 @@ def load_config(path=DEFAULT_CONFIG):
     if arm not in ("dm", "rs"):
         raise ValueError(f"Unknown B601 arm: {arm}")
     models = ("4340P", "4310") if arm == "dm" else ("rs-06", "rs-00")
-    mode = raw.get("arm_control_mode", "mit")
+    mode = "mit" if arm_control_mode is None else arm_control_mode
     if mode != "mit" and (arm, mode) != ("dm", "posvel"):
         raise ValueError(f"Unsupported {arm.upper()} arm_control_mode: {mode}")
     j2_zero = raw.get("j2_positive_zero_tolerance_deg", 0.)
@@ -171,8 +174,8 @@ def load_config(path=DEFAULT_CONFIG):
         calibration_dir = DEFAULT_CONFIG.parent / "rs_calibration"
         gravity_urdf = None
     if calibration_dir is not None:
-        if arm != "rs" or gravity_urdf is not None:
-            raise ValueError("calibration_dir supplies both files for an RS profile")
+        if gravity_urdf is not None:
+            raise ValueError("calibration_dir supplies both files and cannot be combined with gravity_urdf")
         gravity_urdf = _calibration_file(calibration_dir, (".urdf",))
         dynamics_yaml = _calibration_file(calibration_dir, (".yaml", ".yml"))
     if gravity_urdf is not None and not gravity_urdf.is_file():

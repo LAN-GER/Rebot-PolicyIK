@@ -1,6 +1,8 @@
 hardware_yaml: rebotarm_dm.yaml
-gravity_urdf: ../models/dm/gravity.urdf
-# 示例 9 的 MIT 保持增益 / MIT holding gains for example 9.
+arm_control_mode: posvel
+calibration_dir: dm_calibration
+# 示例 9（手动拖动 MIT 会话）的保持增益；位姿控制沿用 rebotarm_dm.yaml 的 POS_VEL 参数。
+# MIT holding gains for example 9 (hand guiding); pose control uses POS_VEL from rebotarm_dm.yaml.
 tracking_gains:
   kp: [120, 120, 120, 18, 18, 18]
   kd: [8, 8, 8, 2, 2, 2]
