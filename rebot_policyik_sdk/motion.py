@@ -24,12 +24,17 @@ HOME_TOLERANCE = np.deg2rad(2.)  # per-axis measured error at the final zero ref
 HOME_REST_SPEED = .05  # rad/s per joint
 HOME_SETTLE_TIMEOUT = 3.  # seconds holding the final zero reference
 REFERENCE_LEAD = .04  # rad; pace new references, never trip or disable on encoder lag
+QUINTIC_AMAX = 5.773502691896258  # peak |s''(u)| of 10u^3 - 15u^4 + 6u^5
+MAX_JOINT_ACCEL = 1.4  # rad/s^2 (~80 deg/s^2); keeps starts and stops smooth at high speeds
 
 
 def segment_duration(start, target, speed, homing):
     # Seeed safe_home ramps for twice the longest joint travel / max_vel.
+    delta = float(np.max(np.abs(target - start)))
     factor = 2. if homing else 1.875
-    return max(CONTROL_DT, factor * np.max(np.abs(target - start)) / speed)
+    t_vel = factor * delta / speed
+    t_acc = float(np.sqrt(QUINTIC_AMAX * delta / MAX_JOINT_ACCEL)) if delta > 0. else 0.
+    return max(CONTROL_DT, t_vel, t_acc)
 
 
 def _axis_fractions(q, previous, step):
@@ -166,10 +171,10 @@ class JointSegment:
         self.settled_since = None
         self.done = False
 
-    def pace_from_feedback(self, q):
+    def pace_from_feedback(self, q, period=CONTROL_DT):
         # Spread the remaining lead over the next feedback period. Keep the
         # per-send bound below as well, including when fresh samples are late.
-        fractions = _axis_fractions(q, self.reference, self.peak_velocity * CONTROL_DT)
+        fractions = _axis_fractions(q, self.reference, self.peak_velocity * period)
         axis = int(np.argmin(fractions))
         self.pace = float(fractions[axis])
         self.limiting_axis = axis if self.pace < 1. else None

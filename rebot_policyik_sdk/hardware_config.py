@@ -58,6 +58,8 @@ class HardwareConfig:
     arm_control_mode: str = "mit"
     j2_positive_zero_tolerance_deg: float = 0.
     home_tolerance_deg: float = 2.
+    friction_scale: float = .5
+    ki_scale: float = 1.
 
     @property
     def actor(self):
@@ -100,6 +102,8 @@ def load_config(path=DEFAULT_CONFIG):
     home_tolerance_deg = None
     rs_tracking = None
     tracking_gains = None
+    friction_scale = None
+    ki_scale = None
     gravity_urdf = None
     calibration_dir = None
     while True:
@@ -115,6 +119,10 @@ def load_config(path=DEFAULT_CONFIG):
             rs_tracking = raw.get("rs_tracking")
         if tracking_gains is None and "tracking_gains" in raw:
             tracking_gains = _tracking_gains(raw["tracking_gains"])
+        if friction_scale is None and "friction_scale" in raw:
+            friction_scale = raw["friction_scale"]
+        if ki_scale is None and "ki_scale" in raw:
+            ki_scale = raw["ki_scale"]
         if gravity_urdf is None and "gravity_urdf" in raw:
             gravity_urdf = (path.parent / raw["gravity_urdf"]).resolve()
         if calibration_dir is None and "calibration_dir" in raw:
@@ -213,5 +221,14 @@ def load_config(path=DEFAULT_CONFIG):
             tracking_gains = _tracking_gains(yaml.safe_load(preset.read_text()).get("tracking_gains"))
     if tracking_gains is not None:
         motors = tuple(replace(m, kp=kp, kd=kd) for m, kp, kd in zip(motors, *tracking_gains))
+    if friction_scale is None:
+        friction_scale = .5
+    if type(friction_scale) not in (int, float) or not isfinite(friction_scale) or not 0. <= friction_scale <= 1.:
+        raise ValueError("friction_scale must be a finite number in [0, 1]")
+    if ki_scale is None:
+        ki_scale = 1.
+    if type(ki_scale) not in (int, float) or not isfinite(ki_scale) or not 0. <= ki_scale <= 2.:
+        raise ValueError("ki_scale must be a finite number in [0, 2]")
     return HardwareConfig(arm, raw["channel"], rate, urdf, raw["end_effector_frame"], motors, home, guide,
-                          gravity_urdf, rs_tracking, dynamics_yaml, mode, j2_zero, home_tol)
+                          gravity_urdf, rs_tracking, dynamics_yaml, mode, j2_zero, home_tol,
+                          float(friction_scale), float(ki_scale))

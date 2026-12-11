@@ -54,8 +54,10 @@ class JointPolicy:
                 from .rs_tracking import RSTracking
                 calibration = config.dynamics_yaml
                 self.feedforward = FeedforwardCompensator(mode="full_dynamic", urdf_path=config.gravity_urdf,
-                                                          dyn_config_path=calibration, friction_scale=1.)
-                self.tracking = RSTracking(self.feedforward, calibration, config.rs_tracking)
+                                                          dyn_config_path=calibration,
+                                                          friction_scale=config.friction_scale)
+                self.tracking = RSTracking(self.feedforward, calibration, config.rs_tracking,
+                                           ki_scale=config.ki_scale)
             else:
                 self.feedforward = FeedforwardCompensator(mode="urdf_gravity", urdf_path=config.gravity_urdf)
             model = self.feedforward.model

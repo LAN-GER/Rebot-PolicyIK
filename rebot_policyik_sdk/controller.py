@@ -16,6 +16,7 @@ from .rs_bus import DMBus, DriveFeedbackFault, RSBus
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
 
 
+PATH_FEEDBACK_DT = .01  # 100 Hz feedback, pacing, and outer-loop integral during path/homing
 GUIDE_DT = .01  # 100 Hz feedback and gravity update during hand guiding
 GUIDE_HOME_SETTLE = .5  # seconds to hold home after guided minimum-jerk return
 
@@ -588,7 +589,7 @@ class PolicyIK:
         # Walk the checked joint-space edge at the MIT send rate. Arrival,
         # transfer to the next waypoint and policy inference require new feedback.
         if motion.traversing and not sending and motion.goal is not None:
-            motion.segment.pace_from_feedback(self._previous_q)
+            motion.segment.pace_from_feedback(self._previous_q, self._feedback_dt())
         if motion.traversing != sending or motion.done:
             return
         if sending:
@@ -615,7 +616,9 @@ class PolicyIK:
             if (self._policy.tracking is not None and not self._geometry.hand_guiding
                     and self._hold_reason is None):
                 velocity, acceleration = self._tracking_derivatives()
-                tau = self._policy.tracking_torque(self._previous_q, self._policy.reference, velocity, acceleration)
+                motion = self._home if self._home is not None else (self._motion if self._goal is not None else None)
+                q_ff = self._policy.reference if (motion is not None and not motion.done and motion.traversing) else self._previous_q
+                tau = self._policy.tracking_torque(q_ff, self._policy.reference, velocity, acceleration)
                 self._bus.send(self._policy.reference, tau, self._stamp,
                                velocity=np.clip(velocity, -1.5, 1.5))
             elif self._guide_origin is None:
@@ -629,6 +632,14 @@ class PolicyIK:
                 self._move_trace.observe(self._previous_q, self._policy.reference, self._xyz,
                                          self._rotation, self._velocity, self._motor_velocity)
         return now
+
+    def _feedback_dt(self):
+        if self._guide_origin is not None:
+            return GUIDE_DT
+        motion = self._home if self._home is not None else (self._motion if self._goal is not None else None)
+        if motion is not None and not motion.fine:
+            return PATH_FEEDBACK_DT
+        return CONTROL_DT
 
     def _loop(self):
         try:
@@ -657,7 +668,7 @@ class PolicyIK:
                         next_read = tick
                         read_due = True
                     if read_due and self._ready:
-                        step_dt = GUIDE_DT if self._guide_origin is not None else CONTROL_DT
+                        step_dt = self._feedback_dt()
                         next_read += step_dt
                         if next_read <= tick:
                             next_read = tick + step_dt

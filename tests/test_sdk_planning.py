@@ -521,7 +521,8 @@ class HardwarePaths(unittest.TestCase):
         self.assertTrue(motion.has_start_bridge)
         self.assertEqual(motion.index, 0)
         # Advance the bridge to elapsed == duration while J3 keeps its -0.46 deg offset (> 0.115 deg).
-        motion.stream_path(motion.segment.duration + .01, q, np.zeros(6))
+        while motion.traversing:
+            motion.stream_path(CONTROL_DT, q, np.zeros(6))
         pos, rot, _ = arm._policy.fk(q)
         motion.advance(CONTROL_DT, 1., q, np.zeros(6), pos, rot, tolerance=.001)
         self.assertEqual(motion.index, 1)

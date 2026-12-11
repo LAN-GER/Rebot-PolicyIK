@@ -50,6 +50,9 @@ class HandGuiding(unittest.TestCase):
     @unittest.skipUnless(find_spec("rebot_dynamics_id"), "requires the dynamics extra")
     def test_rs_dynamic_torque_matches_reference_controller(self):
         from rebot_dynamics_id import FeedforwardCompensator
+        from rebot_policyik_sdk.rs_tracking import (
+            INTEGRAL_DEADBAND, INTEGRAL_DECAY_RATE, INTEGRAL_GATE_SPEED, KI,
+        )
 
         policy = PolicyIK(config_path="rebotarm_rs_dynamics.yaml")._policy
         cfg = policy.config
@@ -58,7 +61,7 @@ class HandGuiding(unittest.TestCase):
         vel = np.array([.11, .2, -.12, -.06, .03, .16])
         acc = np.array([.3, -.5, -.1, .1, -.3, .05])
         comp = FeedforwardCompensator(mode="full_dynamic", urdf_path=cfg.gravity_urdf,
-                                      dyn_config_path=cfg.dynamics_yaml, friction_scale=1.)
+                                      dyn_config_path=cfg.dynamics_yaml, friction_scale=cfg.friction_scale)
         expected = comp.compute(q, ref, vel, acc)
         if policy.tracking.unit_terms is not None:
             offset, order, cosine, sine = policy.tracking.unit_terms
@@ -66,11 +69,12 @@ class HandGuiding(unittest.TestCase):
             expected = expected + offset + cosine * np.cos(phase) + sine * np.sin(phase)
         np.testing.assert_allclose(policy.tracking_torque(q, ref, vel, acc), expected, atol=1e-8)
         policy.tracking.update_integral(q, ref, vel, .03)
-        integral = np.array([200., 380., 340., 90., 28., 22.]) * (
-            ref - q - np.sign(ref - q) * .00035) * .03
+        gate = np.clip(np.abs(vel) / INTEGRAL_GATE_SPEED, 0., 1.)
+        residual = np.sign(ref - q) * np.maximum(np.abs(ref - q) - INTEGRAL_DEADBAND, 0.)
+        integral = KI * cfg.ki_scale * gate * residual * .03
         np.testing.assert_allclose(policy.tracking_torque(q, ref, vel, acc), expected + integral, atol=1e-8)
         policy.tracking.update_integral(q, ref, np.zeros(6), .03)
-        np.testing.assert_allclose(policy.tracking.integral, integral * np.exp(-.03))
+        np.testing.assert_allclose(policy.tracking.integral, integral * np.exp(-.03 * INTEGRAL_DECAY_RATE))
 
     @unittest.skipUnless(find_spec("rebot_dynamics_id"), "requires the dynamics extra")
     @patch("rebot_policyik_sdk.rs_bus.Controller")

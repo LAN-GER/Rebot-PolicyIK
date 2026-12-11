@@ -1,5 +1,5 @@
-"""围绕指定 TCP 中心做 X/Y/Z/Roll/Pitch/Yaw 六轴往复运动，用于观察跟踪与稳定效果。
-Sweep TCP back and forth along X, Y, Z, Roll, Pitch, Yaw around a center pose (default 0.3 0 0.5).
+"""围绕指定 TCP 中心做 X/Y/Z/Roll/Pitch/Yaw 六轴大行程平滑往复运动，用于观察跟踪与稳定效果。
+Smoothly sweep TCP back and forth along X, Y, Z, Roll, Pitch, Yaw around (0.3, 0, 0.5).
 """
 
 from math import isfinite, radians
@@ -9,30 +9,34 @@ from time import sleep
 import numpy as np
 import pinocchio as pin
 
+from rebot_policyik_sdk import MotionRejected
 from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli, short_reason
 from rebot_policyik_sdk.console import print_device, print_motion_report, run_console_session
-from rebot_policyik_sdk.controllers import RebotArmEndPose
 from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/rebotarm_rs_dynamics.yaml"
 AXES = ("x", "y", "z", "roll", "pitch", "yaw")
 MAX_JOINT_SPEED_DEG_S = 90.
-DEFAULT_SPEED_DEG_S = 60.
+DEFAULT_SPEED_DEG_S = 25.
 FINE_SPEED_DEG_S = 15.
 HOME_SPEED_DEG_S = 45.
 
 
-def _build_steps(center_xyz, center_rpy, pos_amp, rot_amp, axes):
+def _build_steps(center_xyz, center_rpy, pos_amp, rot_amps, axes):
     cx, cy, cz = center_xyz
     cr, cp, cyaw = center_rpy
     center = (cx, cy, cz, cr, cp, cyaw)
+    amps = {
+        "x": pos_amp, "y": pos_amp, "z": pos_amp,
+        "roll": rot_amps[0], "pitch": rot_amps[1], "yaw": rot_amps[2],
+    }
     axis_index = {name: i for i, name in enumerate(AXES)}
     steps = []
     for axis in axes:
         idx = axis_index[axis]
-        amp = pos_amp if idx < 3 else rot_amp
+        amp = amps[axis]
         pos_pose = list(center)
         neg_pose = list(center)
         pos_pose[idx] += amp
@@ -44,10 +48,18 @@ def _build_steps(center_xyz, center_rpy, pos_amp, rot_amp, axes):
     return center, steps
 
 
-def _run_step(ctrl, label, pose, *, hold_s, details, stats):
+def _run_step(policy, label, pose, *, tolerance, timeout, hold_s, details, stats):
     report = {}
-    reached = ctrl.move_to_ik(*pose, diagnostics=report)
-    status = "ok" if reached else f"failed ({short_reason(ctrl.last_error or 'unknown')})"
+    error = None
+    try:
+        reached = policy.move_to_pose(*pose, tolerance=tolerance, timeout=timeout, diagnostics=report)
+    except MotionRejected as exc:
+        reached = False
+        error = str(exc)
+    else:
+        if not reached:
+            error = "目标超时"
+    status = "ok" if reached else f"failed ({short_reason(error or 'unknown')})"
     pos_err = report.get("position_error_mm")
     rot_err = report.get("rotation_error_deg")
     elapsed = report.get("elapsed_s")
@@ -62,6 +74,15 @@ def _run_step(ctrl, label, pose, *, hold_s, details, stats):
     if track:
         worst = max(range(len(track)), key=lambda i: abs(track[i]))
         parts.append(f"track J{worst + 1} {track[worst]:+.2f}°")
+    fine_evals = report.get("policy_evaluations") or 0
+    if fine_evals:
+        parts.append(f"fine={fine_evals}")
+    paced = report.get("tracking_limited_frames") or 0
+    if paced:
+        parts.append(f"pace={paced}")
+    gap_ms = report.get("max_path_send_gap_ms") or 0.
+    if gap_ms > 4.0:
+        parts.append(f"gap={gap_ms:.1f}ms")
     print(" · ".join(parts), flush=True)
     if details or not reached:
         print_motion_report(report, details=details)
@@ -79,13 +100,13 @@ def _run_step(ctrl, label, pose, *, hold_s, details, stats):
     return reached
 
 
-def _check_offline(arm, center, steps):
+def _check_offline(arm, center, steps, tolerance):
     geometry = arm.policy._geometry
     start = np.deg2rad([0, 80, 75, 0, 0, 0] if arm.policy.hardware_config.arm == "rs" else [0, -80, -75, 0, 0, 0])
-    _, q_center = geometry.plan(start, np.asarray(center[:3]), 0.001, None, pin.rpy.rpyToMatrix(*center[3:]))
+    _, q_center = geometry.plan(start, np.asarray(center[:3]), tolerance, None, pin.rpy.rpyToMatrix(*center[3:]))
     q_cur = q_center
-    for label, pose in steps:
-        _, q_cur = geometry.plan(q_cur, np.asarray(pose[:3]), 0.001, None, pin.rpy.rpyToMatrix(*pose[3:]))
+    for _, pose in steps:
+        _, q_cur = geometry.plan(q_cur, np.asarray(pose[:3]), tolerance, None, pin.rpy.rpyToMatrix(*pose[3:]))
     print(f"离线规划通过 / Offline planning passed · 中心/Center {center[:3]} · 路点/Steps {len(steps) + 1}", flush=True)
 
 
@@ -95,18 +116,24 @@ def main(argv=None):
                         help="硬件/动力学配置 / Hardware or dynamics YAML (default: rebotarm_rs_dynamics.yaml)")
     parser.add_argument("--center", nargs=3, type=float, default=[0.3, 0.0, 0.5], metavar=("X", "Y", "Z"),
                         help="TCP 中心坐标 (m) / Center XYZ in metres (default: 0.3 0 0.5)")
-    parser.add_argument("--center-rpy-deg", nargs=3, type=float, default=[0.0, 0.0, 0.0], metavar=("R", "P", "Y"),
-                        help="中心姿态 (度) / Center RPY in degrees (default: 0 0 0)")
-    parser.add_argument("--pos-amp", type=float, default=0.05, metavar="M",
-                        help="X/Y/Z 单边行程 (m) / Translation amplitude per axis (default: 0.05)")
-    parser.add_argument("--rot-amp-deg", type=float, default=20.0, metavar="DEG",
-                        help="Roll/Pitch/Yaw 单边摆幅 (度) / Rotation amplitude per axis (default: 20)")
+    parser.add_argument("--center-rpy-deg", nargs=3, type=float, default=[0.0, -15.0, 0.0], metavar=("R", "P", "Y"),
+                        help="中心姿态 (度) / Center RPY in degrees (default: 0 -15 0)")
+    parser.add_argument("--pos-amp", type=float, default=0.10, metavar="M",
+                        help="X/Y/Z 单边行程 (m) / Translation amplitude per axis (default: 0.10)")
+    parser.add_argument("--roll-amp-deg", type=float, default=50.0, metavar="DEG",
+                        help="Roll 单边摆幅 (度) / Roll amplitude (default: 50)")
+    parser.add_argument("--pitch-amp-deg", type=float, default=35.0, metavar="DEG",
+                        help="Pitch 单边摆幅 (度) / Pitch amplitude (default: 35)")
+    parser.add_argument("--yaw-amp-deg", type=float, default=40.0, metavar="DEG",
+                        help="Yaw 单边摆幅 (度) / Yaw amplitude (default: 40)")
     parser.add_argument("--axes", nargs="+", choices=AXES, default=list(AXES),
                         help="测试轴顺序 / Axes to sweep (default: x y z roll pitch yaw)")
     parser.add_argument("--cycles", type=int, default=1,
                         help="往复轮数（0 为循环直到 Ctrl+C）/ Sweep cycles, 0 to loop until Ctrl+C (default: 1)")
-    parser.add_argument("--hold-s", type=float, default=0.5,
-                        help="每个端点停顿观察秒数 / Pause at each endpoint in seconds (default: 0.5)")
+    parser.add_argument("--hold-s", type=float, default=0.0,
+                        help="每个端点额外停顿秒数 / Extra pause at each endpoint in seconds (default: 0)")
+    parser.add_argument("--tolerance", type=float, default=0.002, metavar="M",
+                        help="到位位置容差 (m) / Arrival position tolerance in metres (default: 0.002)")
     parser.add_argument("--max-joint-speed-deg-s", type=float, default=DEFAULT_SPEED_DEG_S, metavar="DEG/S",
                         help="每轴路径速度上限 / Joint speed limit (°/s, default: %(default)g)")
     parser.add_argument("--timeout", type=float, default=20.0, help="单段目标时限 / Timeout per move (s)")
@@ -116,15 +143,19 @@ def main(argv=None):
     args = parser.parse_args(argv)
     quiet_planner()
 
-    if not all(map(isfinite, (*args.center, *args.center_rpy_deg, args.pos_amp, args.rot_amp_deg, args.hold_s, args.timeout))):
+    numerics = (*args.center, *args.center_rpy_deg, args.pos_amp, args.roll_amp_deg,
+                args.pitch_amp_deg, args.yaw_amp_deg, args.hold_s, args.tolerance, args.timeout)
+    if not all(map(isfinite, numerics)):
         parser.error("所有数值参数必须为有限数 / All numeric arguments must be finite")
-    if args.pos_amp <= 0 or args.rot_amp_deg <= 0 or args.hold_s < 0 or args.timeout <= 0 or args.cycles < 0:
-        parser.error("幅值与时限须为正数，停顿与轮数须非负 / Use positive amplitudes/timeout and nonnegative hold/cycles")
+    if (args.pos_amp <= 0 or args.roll_amp_deg <= 0 or args.pitch_amp_deg <= 0 or args.yaw_amp_deg <= 0
+            or args.hold_s < 0 or args.tolerance <= 0 or args.timeout <= 0 or args.cycles < 0):
+        parser.error("幅值、容差与时限须为正数，停顿与轮数须非负")
     if not 0. < args.max_joint_speed_deg_s <= MAX_JOINT_SPEED_DEG_S:
         parser.error(f"--max-joint-speed-deg-s 有效范围 / Range: 0 < v ≤ {MAX_JOINT_SPEED_DEG_S:g}°/s")
 
     center_rpy = tuple(radians(v) for v in args.center_rpy_deg)
-    center, steps = _build_steps(tuple(args.center), center_rpy, args.pos_amp, radians(args.rot_amp_deg), args.axes)
+    rot_amps = (radians(args.roll_amp_deg), radians(args.pitch_amp_deg), radians(args.yaw_amp_deg))
+    center, steps = _build_steps(tuple(args.center), center_rpy, args.pos_amp, rot_amps, args.axes)
     fine_deg_s = min(args.max_joint_speed_deg_s, FINE_SPEED_DEG_S)
 
     arm = RebotArm(args.config, max_joint_speed=radians(args.max_joint_speed_deg_s),
@@ -138,21 +169,21 @@ def main(argv=None):
     elif config.rs_tracking:
         print(f"RS · {config.rs_tracking} · kp={[j.kp for j in config.joints]} kd={[j.kd for j in config.joints]}")
     print(f"中心/Center XYZ={args.center} m  RPY={args.center_rpy_deg}° · "
-          f"幅值/Amp ±{args.pos_amp*1000:.0f} mm / ±{args.rot_amp_deg:g}° · 轴/Axes {' '.join(args.axes)}",
-          flush=True)
+          f"幅值/Amp XYZ ±{args.pos_amp*1000:.0f} mm · R/P/Y ±{args.roll_amp_deg:g}°/±{args.pitch_amp_deg:g}°/±{args.yaw_amp_deg:g}° · "
+          f"速度/Speed {args.max_joint_speed_deg_s:g}°/s", flush=True)
 
     if args.check_only:
-        _check_offline(arm, center, steps)
+        _check_offline(arm, center, steps, args.tolerance)
         return 0
 
-    ctrl = RebotArmEndPose(arm, timeout=args.timeout)
+    policy = arm.policy
     stats = dict(total=0, reached=0, max_pos_mm=0., max_rot_deg=0., max_track_deg=0.)
 
     def session():
-        with ctrl:
-            ctrl.start()
+        with policy:
             print("\n移动到中心点 / Moving to center...", flush=True)
-            if not _run_step(ctrl, "CENTER", center, hold_s=args.hold_s, details=args.details, stats=stats):
+            if not _run_step(policy, "CENTER", center, tolerance=args.tolerance, timeout=args.timeout,
+                             hold_s=args.hold_s, details=args.details, stats=stats):
                 return 1
             cycle = 0
             while args.cycles == 0 or cycle < args.cycles:
@@ -160,12 +191,13 @@ def main(argv=None):
                 tag = f"{cycle}/{args.cycles}" if args.cycles else f"{cycle}/∞"
                 print(f"\n--- 第 {tag} 轮 / Cycle {tag} (Ctrl+C 回零退出 / Ctrl+C to home and exit) ---", flush=True)
                 for label, pose in steps:
-                    _run_step(ctrl, label, pose, hold_s=args.hold_s, details=args.details, stats=stats)
+                    _run_step(policy, label, pose, tolerance=args.tolerance, timeout=args.timeout,
+                              hold_s=args.hold_s, details=args.details, stats=stats)
             print("\n测试完成，正在回零 / Sweep finished, homing...", flush=True)
             return 0
 
     try:
-        return run_console_session(arm.policy, session)
+        return run_console_session(policy, session)
     finally:
         if stats["total"]:
             print(f"汇总/Summary · 到位 {stats['reached']}/{stats['total']} · "

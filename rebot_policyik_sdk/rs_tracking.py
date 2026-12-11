@@ -6,8 +6,12 @@ import yaml
 from .hardware_config import JOINTS
 
 
-KI = np.array([200., 380., 340., 90., 28., 22.])
-I_LIMIT = np.array([1.2, 1.5, 1.5, .5, .3, .4])
+KI = np.array([35., 60., 55., 18., 10., 8.])
+I_LIMIT = np.array([.6, .8, .8, .3, .2, .2])
+INTEGRAL_DEADBAND = .00175  # ~0.10 deg; avoids integrating encoder noise or cogging ripple
+INTEGRAL_GATE_SPEED = .05   # rad/s (~2.9 deg/s); keeps integral gentle at slow speeds
+INTEGRAL_DECAY_RATE = 4.    # 1/s when stopped
+INTEGRAL_REVERSE_DECAY = 8.  # 1/s when reference reverses against stored windup
 
 
 def _load_joint_rows(path):
@@ -37,8 +41,9 @@ def resolve_tracking_mode(path, requested):
 
 
 class RSTracking:
-    def __init__(self, compensator, calibration, mode):
+    def __init__(self, compensator, calibration, mode, *, ki_scale=1.):
         self.compensator = compensator
+        self.ki = KI * float(ki_scale)
         self.unit_terms = None
         if mode == "full_dynamic_ripple":
             rows = _load_joint_rows(calibration)
@@ -55,11 +60,13 @@ class RSTracking:
 
     def update_integral(self, q, reference, velocity, elapsed):
         dt = np.clip(elapsed, 0., .05)
-        gate = np.clip(np.abs(velocity) / .005, 0., 1.)
+        gate = np.clip(np.abs(velocity) / INTEGRAL_GATE_SPEED, 0., 1.)
         error = reference - q
-        residual = np.sign(error) * np.maximum(np.abs(error) - .00035, 0.)
-        self.integral *= np.exp(-dt * (1. - gate))
-        self.integral += KI * gate * residual * dt
+        residual = np.sign(error) * np.maximum(np.abs(error) - INTEGRAL_DEADBAND, 0.)
+        reversing = (velocity * self.integral) < 0.
+        decay = np.where(reversing, INTEGRAL_REVERSE_DECAY, INTEGRAL_DECAY_RATE * (1. - gate))
+        self.integral *= np.exp(-dt * decay)
+        self.integral += self.ki * gate * residual * dt
         np.clip(self.integral, -I_LIMIT, I_LIMIT, out=self.integral)
 
     def torque(self, q, reference, velocity, acceleration):
