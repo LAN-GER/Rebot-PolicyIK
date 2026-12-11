@@ -3,9 +3,9 @@ calibration_dir: rs_calibration
 rs_tracking: auto
 # 摩擦前馈比例 (0.0~1.0)；0.0 为纯重力 + 惯量前馈，低速建议 0.0~0.5 / Friction FF scale (0.0–1.0).
 friction_scale: 0.0
-# 外环积分比例 (0.0~2.0)；0.0 可关闭外环积分，低速建议 0.0~0.5 / Outer integral scale (0.0–2.0).
-ki_scale: 0.5
+# 外环积分比例 (0.0~2.0)；0.0 可关闭外环积分，低速建议 0.0~0.3 / Outer integral scale (0.0–2.0).
+ki_scale: 0.2
 # MIT 跟踪增益，按 J1–J6 排列 / MIT tracking gains in J1–J6 order.
 tracking_gains:
-  kp: [80.0, 140.0, 130.0, 55.0, 80.0, 75.0]
-  kd: [5.5, 11.0, 10.0, 4.5, 4.2, 3.5]
+  kp: [135.0, 170.0, 180.0, 70.0, 90.0, 85.0]
+  kd: [10.5, 15.0, 17.0, 4.8, 5.0, 4.2]

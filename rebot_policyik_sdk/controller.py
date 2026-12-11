@@ -9,8 +9,8 @@ import numpy as np
 from .hardware_config import DEFAULT_CONFIG, load_config
 from .policy import JOINTS, JointPolicy, six
 import pinocchio as pin
-from .motion import (HardwareGeometry, HOME_REST_SPEED, HOME_SETTLE_TIMEOUT, HOME_TOLERANCE,
-                     MotionRejected, PlannedMotion, WAYPOINT_TOLERANCE)
+from .motion import (ContinuousTrajectoryMotion, HardwareGeometry, HOME_REST_SPEED, HOME_SETTLE_TIMEOUT,
+                     HOME_TOLERANCE, MotionRejected, PlannedMotion, WAYPOINT_TOLERANCE)
 from .motion_planner import rotation_error
 from .rs_bus import DMBus, DriveFeedbackFault, RSBus
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
@@ -346,6 +346,130 @@ class PolicyIK:
         """Reach end-effector XYZ and base-frame RPY. Angular tolerance is one degree."""
         return self._move(x, y, z, (roll, pitch, yaw), tolerance, timeout, diagnostics)
 
+    def follow_joint_trajectory(self, waypoints, *, speed=None, timeout=None, diagnostics=None):
+        """Stream a continuous, collision-verified 6-joint spline without stopping at interior knots."""
+        if not self._request.acquire(blocking=False):
+            raise RuntimeError("A move is already active")
+        try:
+            with self._changed:
+                self._check_can_move()
+                if self._guide_origin is not None:
+                    raise MotionRejected("请先停止拖动 / End hand guiding before moving")
+                session = self._session
+            try:
+                return self._execute_trajectory(waypoints, speed, timeout, diagnostics, session)
+            except ControlFault:
+                raise
+            except Exception as exc:
+                with self._changed:
+                    self._check_can_move()
+                    if self._session != session:
+                        raise RuntimeError("PolicyIK session ended") from exc
+                if isinstance(exc, MotionRejected):
+                    raise
+                raise MotionRejected(str(exc)) from exc
+        finally:
+            self._request.release()
+
+    def _execute_trajectory(self, waypoints, speed, timeout, diagnostics, session):
+        if diagnostics is not None:
+            if not isinstance(diagnostics, dict):
+                raise TypeError("diagnostics must be a dict")
+            diagnostics.clear()
+        pts = np.asarray(waypoints, dtype=float)
+        if pts.ndim != 2 or pts.shape[1] != 6 or len(pts) < 2 or not np.isfinite(pts).all():
+            raise ValueError("waypoints must be an (N, 6) array of finite joint angles in radians (N >= 2)")
+        use_speed = self._speed if speed is None else float(speed)
+        if not np.isfinite(use_speed) or use_speed <= 0:
+            raise ValueError("speed must be finite and positive (rad/s)")
+        trace = None
+        goal = rotation = None
+        try:
+            with self._changed:
+                self._check_can_move()
+                if not self._ready:
+                    raise RuntimeError("PolicyIK has not acquired feedback")
+                if session != self._session:
+                    raise RuntimeError("PolicyIK session ended")
+                if self._xyz is None:
+                    raise MotionRejected(self._hold_reason or "末端位姿不可用")
+                if self._geometry.hand_guiding:
+                    self._policy.check_feedback_limits(self._previous_q)
+                    ref = self._policy.reference
+                    if np.any(ref < self._geometry.ik_low) or np.any(ref > self._geometry.ik_high):
+                        raise MotionRejected("拖动到 IK 范围内再运动 / Guide inside IK limits before moving")
+                    self._geometry.set_hand_guiding(False)
+                epoch = self._hold_epoch
+                measured = self._previous_q.copy()
+                reference = self._policy.reference.copy()
+                if diagnostics is not None:
+                    trace = self._move_trace = _MoveTrace(measured, reference, self._xyz, self._rotation,
+                                                          self._velocity, self._motor_velocity)
+            knots = pts if np.max(np.abs(pts[0] - reference)) <= 1e-6 else np.vstack([reference, pts])
+            with self._geometry.plan_lock:
+                planner = self._geometry.planner
+                planner.sync()
+                if not planner.valid(knots[0]):
+                    raise MotionRejected("Starting pose violates the collision model")
+                for a, b in zip(knots, knots[1:]):
+                    if not planner.edge_valid(a, b):
+                        raise MotionRejected("Trajectory violates joint limits or collision model")
+            goal, rotation, _ = self._policy.fk(knots[-1])
+            motion = ContinuousTrajectoryMotion(self._geometry, self._policy, knots, use_speed, goal, rotation)
+            with self._geometry.plan_lock:
+                planner = self._geometry.planner
+                for u in np.linspace(0., 1., max(60, len(knots) * 2)):
+                    if not planner.valid(np.asarray(motion.segment.spline(u), dtype=float)):
+                        raise MotionRejected("Spline interior violates joint limits or collision model")
+            use_timeout = motion.timeout if timeout is None else float(timeout)
+            if not np.isfinite(use_timeout) or use_timeout <= 0:
+                raise ValueError("timeout must be positive")
+            with self._changed:
+                self._check_can_move()
+                if self._session != session:
+                    raise RuntimeError("PolicyIK session ended during planning")
+                if self._hold_epoch != epoch:
+                    raise MotionRejected(self._hold_reason or "规划期间进入保持")
+                self._bus.require_fresh(self._stamp, "After trajectory verification")
+                if np.max(np.abs(self._previous_q - measured)) > .04:
+                    raise MotionRejected("Measured pose changed during planning")
+                self._hold_reason = self._hold_notice = None
+                self._motion = motion
+                if trace is not None:
+                    trace.motion = motion
+                self._goal, self._tolerance = goal, .002
+                self._deadline = monotonic() + use_timeout
+                self._motion_error, self._reached = None, False
+                try:
+                    self._changed.wait_for(lambda: self._goal is None or not self._running
+                                           or self._session != session, max(0., self._deadline - monotonic()))
+                    if self._session != session:
+                        raise RuntimeError("PolicyIK session ended")
+                    self._check_can_move()
+                    if self._motion_error is not None:
+                        raise self._motion_error
+                    return self._reached
+                finally:
+                    if self._session == session:
+                        self._goal = self._motion = None
+                        if (not self._reached and self._motion_error is None and self._running
+                                and not self._closing and not self._stop.is_set()):
+                            try:
+                                self._hold_measured()
+                            except Exception as exc:
+                                self._fault = f"Cannot verify hold after interrupted trajectory: {exc}"
+                                self._running = False
+                                self._stop.set()
+                                self._changed.notify_all()
+                                raise ControlFault(self._fault) from exc
+        finally:
+            if trace is not None:
+                with self._changed:
+                    if self._move_trace is trace:
+                        self._move_trace = None
+                    if goal is not None:
+                        diagnostics.update(trace.report(goal, rotation))
+
     def _move(self, x, y, z, rpy, tolerance, timeout, diagnostics):
         if not self._request.acquire(blocking=False):
             raise RuntimeError("A move is already active")
@@ -645,7 +769,7 @@ class PolicyIK:
         try:
             # Only report ready on streamed feedback newer than the register handoff.
             send_period = 1 / self._bus.rate
-            handoff = next_read = last_send = monotonic()
+            handoff = next_read = next_send = last_send = monotonic()
             while not self._stop.is_set():
                 tick = monotonic()
                 with self._changed:
@@ -664,7 +788,7 @@ class PolicyIK:
                             raise  # Six-axis streaming takeover is not confirmed yet.
                         self._move_trace = self._xyz = None
                         self._pause_motion(exc, refresh=True)
-                        last_send = monotonic()
+                        last_send = next_send = monotonic()
                         next_read = tick
                         read_due = True
                     if read_due and self._ready:
@@ -672,7 +796,12 @@ class PolicyIK:
                         next_read += step_dt
                         if next_read <= tick:
                             next_read = tick + step_dt
-                self._stop.wait(max(0, send_period - (monotonic() - tick)))
+                next_send += send_period
+                now = monotonic()
+                if next_send <= now:
+                    next_send = now
+                else:
+                    self._stop.wait(next_send - now)
         except Exception as exc:
             with self._changed:
                 self._fault, self._running = str(exc) or type(exc).__name__, False

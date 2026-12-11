@@ -2,9 +2,11 @@
 Smoothly sweep TCP back and forth along X, Y, Z, Roll, Pitch, Yaw around (0.3, 0, 0.5).
 """
 
+import csv
 from math import isfinite, radians
 from pathlib import Path
-from time import sleep
+from threading import Event, Thread
+from time import monotonic, sleep
 
 import numpy as np
 import pinocchio as pin
@@ -19,12 +21,12 @@ from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/rebotarm_rs_dynamics.yaml"
 AXES = ("x", "y", "z", "roll", "pitch", "yaw")
 MAX_JOINT_SPEED_DEG_S = 90.
-DEFAULT_SPEED_DEG_S = 25.
+DEFAULT_SPEED_DEG_S = 90.
 FINE_SPEED_DEG_S = 15.
 HOME_SPEED_DEG_S = 45.
 
 
-def _build_steps(center_xyz, center_rpy, pos_amp, rot_amps, axes):
+def _build_steps(center_xyz, center_rpy, pos_amp, rot_amps, axes, repeats=2):
     cx, cy, cz = center_xyz
     cr, cp, cyaw = center_rpy
     center = (cx, cy, cz, cr, cp, cyaw)
@@ -42,8 +44,10 @@ def _build_steps(center_xyz, center_rpy, pos_amp, rot_amps, axes):
         pos_pose[idx] += amp
         neg_pose[idx] -= amp
         label = axis.upper()
-        steps.append((f"+{label}", tuple(pos_pose)))
-        steps.append((f"-{label}", tuple(neg_pose)))
+        for rep in range(1, repeats + 1):
+            suffix = f"#{rep}" if repeats > 1 else ""
+            steps.append((f"+{label}{suffix}", tuple(pos_pose)))
+            steps.append((f"-{label}{suffix}", tuple(neg_pose)))
         steps.append((f"center({label})", center))
     return center, steps
 
@@ -81,7 +85,8 @@ def _run_step(policy, label, pose, *, tolerance, timeout, hold_s, details, stats
     if paced:
         parts.append(f"pace={paced}")
     gap_ms = report.get("max_path_send_gap_ms") or 0.
-    if gap_ms > 4.0:
+    gap_warn_ms = max(4.0, 1500.0 / policy.hardware_config.rate)
+    if gap_ms > gap_warn_ms:
         parts.append(f"gap={gap_ms:.1f}ms")
     print(" · ".join(parts), flush=True)
     if details or not reached:
@@ -128,6 +133,8 @@ def main(argv=None):
                         help="Yaw 单边摆幅 (度) / Yaw amplitude (default: 40)")
     parser.add_argument("--axes", nargs="+", choices=AXES, default=list(AXES),
                         help="测试轴顺序 / Axes to sweep (default: x y z roll pitch yaw)")
+    parser.add_argument("--repeats-per-axis", type=int, default=2,
+                        help="每轴连续往复次数 / Back-and-forth sweeps per axis (default: 2)")
     parser.add_argument("--cycles", type=int, default=1,
                         help="往复轮数（0 为循环直到 Ctrl+C）/ Sweep cycles, 0 to loop until Ctrl+C (default: 1)")
     parser.add_argument("--hold-s", type=float, default=0.0,
@@ -138,6 +145,8 @@ def main(argv=None):
                         help="每轴路径速度上限 / Joint speed limit (°/s, default: %(default)g)")
     parser.add_argument("--timeout", type=float, default=20.0, help="单段目标时限 / Timeout per move (s)")
     parser.add_argument("--details", action="store_true", help="显示逐轴运动诊断 / Show detailed motion diagnostics")
+    parser.add_argument("--log-csv", type=Path, default=None, metavar="PATH",
+                        help="按 100 Hz 记录参考/实测角度、速度与力矩 CSV 用于抖动频谱分析")
     parser.add_argument("--check-only", action="store_true", help="仅离线检查路径规划 / Plan all waypoints offline")
     add_zero_tolerance_arguments(parser)
     args = parser.parse_args(argv)
@@ -148,14 +157,16 @@ def main(argv=None):
     if not all(map(isfinite, numerics)):
         parser.error("所有数值参数必须为有限数 / All numeric arguments must be finite")
     if (args.pos_amp <= 0 or args.roll_amp_deg <= 0 or args.pitch_amp_deg <= 0 or args.yaw_amp_deg <= 0
-            or args.hold_s < 0 or args.tolerance <= 0 or args.timeout <= 0 or args.cycles < 0):
-        parser.error("幅值、容差与时限须为正数，停顿与轮数须非负")
+            or args.hold_s < 0 or args.tolerance <= 0 or args.timeout <= 0 or args.cycles < 0
+            or args.repeats_per_axis < 1):
+        parser.error("幅值、容差、时限与每轴往复次数须为正数，停顿与轮数须非负")
     if not 0. < args.max_joint_speed_deg_s <= MAX_JOINT_SPEED_DEG_S:
         parser.error(f"--max-joint-speed-deg-s 有效范围 / Range: 0 < v ≤ {MAX_JOINT_SPEED_DEG_S:g}°/s")
 
     center_rpy = tuple(radians(v) for v in args.center_rpy_deg)
     rot_amps = (radians(args.roll_amp_deg), radians(args.pitch_amp_deg), radians(args.yaw_amp_deg))
-    center, steps = _build_steps(tuple(args.center), center_rpy, args.pos_amp, rot_amps, args.axes)
+    center, steps = _build_steps(tuple(args.center), center_rpy, args.pos_amp, rot_amps, args.axes,
+                                 repeats=args.repeats_per_axis)
     fine_deg_s = min(args.max_joint_speed_deg_s, FINE_SPEED_DEG_S)
 
     arm = RebotArm(args.config, max_joint_speed=radians(args.max_joint_speed_deg_s),
@@ -167,7 +178,7 @@ def main(argv=None):
     if config.arm_control_mode == "posvel":
         print(f"DM · POS_VEL 位速控制 / Position–velocity control · {config.rate:g} Hz")
     elif config.rs_tracking:
-        print(f"RS · {config.rs_tracking} · kp={[j.kp for j in config.joints]} kd={[j.kd for j in config.joints]}")
+        print(f"RS · {config.rs_tracking} · {config.rate:g} Hz · kp={[j.kp for j in config.joints]} kd={[j.kd for j in config.joints]}")
     print(f"中心/Center XYZ={args.center} m  RPY={args.center_rpy_deg}° · "
           f"幅值/Amp XYZ ±{args.pos_amp*1000:.0f} mm · R/P/Y ±{args.roll_amp_deg:g}°/±{args.pitch_amp_deg:g}°/±{args.yaw_amp_deg:g}° · "
           f"速度/Speed {args.max_joint_speed_deg_s:g}°/s", flush=True)
@@ -178,23 +189,75 @@ def main(argv=None):
 
     policy = arm.policy
     stats = dict(total=0, reached=0, max_pos_mm=0., max_rot_deg=0., max_track_deg=0.)
+    active_step = ["INIT"]
+
+    def _start_logger(log_path):
+        stop = Event()
+        rows = []
+        t0 = monotonic()
+
+        def sample():
+            while not stop.is_set():
+                try:
+                    with policy._changed:
+                        if policy._ready:
+                            t = monotonic() - t0
+                            q_ref = policy._policy.reference.copy()
+                            q_meas = policy._previous_q.copy()
+                            vel = (policy._velocity if policy._motor_velocity is None
+                                   else policy._motor_velocity).copy()
+                            tau = policy._bus.torques.copy()
+                            rows.append((t, active_step[0], *q_ref, *q_meas, *vel, *tau))
+                except Exception:
+                    pass
+                stop.wait(0.01)
+
+        thread = Thread(target=sample, name="sweep-csv-logger", daemon=True)
+        thread.start()
+
+        def finish():
+            stop.set()
+            thread.join(timeout=1.0)
+            header = (["t_s", "step"]
+                      + [f"q_ref_{i}" for i in range(1, 7)]
+                      + [f"q_meas_{i}" for i in range(1, 7)]
+                      + [f"dq_{i}" for i in range(1, 7)]
+                      + [f"tau_{i}" for i in range(1, 7)])
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(header)
+                writer.writerows(rows)
+            print(f"已写入日志 / Saved telemetry CSV: {log_path} ({len(rows)} samples)", flush=True)
+
+        return finish
 
     def session():
+        finish_log = None
         with policy:
-            print("\n移动到中心点 / Moving to center...", flush=True)
-            if not _run_step(policy, "CENTER", center, tolerance=args.tolerance, timeout=args.timeout,
-                             hold_s=args.hold_s, details=args.details, stats=stats):
-                return 1
-            cycle = 0
-            while args.cycles == 0 or cycle < args.cycles:
-                cycle += 1
-                tag = f"{cycle}/{args.cycles}" if args.cycles else f"{cycle}/∞"
-                print(f"\n--- 第 {tag} 轮 / Cycle {tag} (Ctrl+C 回零退出 / Ctrl+C to home and exit) ---", flush=True)
-                for label, pose in steps:
-                    _run_step(policy, label, pose, tolerance=args.tolerance, timeout=args.timeout,
-                              hold_s=args.hold_s, details=args.details, stats=stats)
-            print("\n测试完成，正在回零 / Sweep finished, homing...", flush=True)
-            return 0
+            if args.log_csv is not None:
+                finish_log = _start_logger(args.log_csv)
+            try:
+                print("\n移动到中心点 / Moving to center...", flush=True)
+                active_step[0] = "CENTER"
+                if not _run_step(policy, "CENTER", center, tolerance=args.tolerance, timeout=args.timeout,
+                                 hold_s=args.hold_s, details=args.details, stats=stats):
+                    return 1
+                cycle = 0
+                while args.cycles == 0 or cycle < args.cycles:
+                    cycle += 1
+                    tag = f"{cycle}/{args.cycles}" if args.cycles else f"{cycle}/∞"
+                    print(f"\n--- 第 {tag} 轮 / Cycle {tag} (Ctrl+C 回零退出 / Ctrl+C to home and exit) ---", flush=True)
+                    for label, pose in steps:
+                        active_step[0] = label
+                        _run_step(policy, label, pose, tolerance=args.tolerance, timeout=args.timeout,
+                                  hold_s=args.hold_s, details=args.details, stats=stats)
+                active_step[0] = "HOME"
+                print("\n测试完成，正在回零 / Sweep finished, homing...", flush=True)
+                return 0
+            finally:
+                if finish_log is not None:
+                    finish_log()
 
     try:
         return run_console_session(policy, session)

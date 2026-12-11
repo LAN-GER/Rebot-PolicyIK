@@ -549,3 +549,18 @@ class HardwarePaths(unittest.TestCase):
         self.assertEqual(report["policy_evaluations"], len(attempted))
         np.testing.assert_allclose(self.arm._policy.reference, [m.pos for m in self.motors])
         self.assertFalse(any(m.disabled for m in self.motors))
+
+    def test_follow_joint_trajectory_streams_continuously_and_rejects_collision(self):
+        arm = self.arm
+        arm.start()
+        q0 = self.q.copy()
+        angles = np.linspace(0., 2. * np.pi, 25)
+        knots = np.array([q0 + np.array([0.05 * np.sin(a), 0., 0., 0., 0., 0.]) for a in angles])
+        report = {}
+        self.assertTrue(arm.follow_joint_trajectory(knots, speed=np.deg2rad(30.), diagnostics=report))
+        self.assertEqual(report["policy_evaluations"], 0)
+        np.testing.assert_allclose(arm._policy.reference, knots[-1], atol=1e-6)
+        bad = knots.copy()
+        bad[len(bad) // 2, 1] = 4.0  # Outside joint limits
+        with self.assertRaises(MotionRejected):
+            arm.follow_joint_trajectory(bad, speed=np.deg2rad(30.))

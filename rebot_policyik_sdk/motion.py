@@ -375,3 +375,156 @@ class PlannedMotion:
             else:
                 self.fine = True
                 policy.reset_history()
+
+
+def _scurve(tau, ramp):
+    """C2 quintic-blended S-curve mapping tau in [0, 1] -> (s, ds/dtau, d2s/dtau2)."""
+    tau = float(np.clip(tau, 0., 1.))
+    r = float(np.clip(ramp, 1e-3, .5))
+    vc = 1. / (1. - r)
+    if tau < r:
+        x = tau / r
+        h = x**3 * (10. - 15. * x + 6. * x**2)
+        dh = 30. * x**2 * (1. - x)**2
+        H = x**4 * (2.5 - 3. * x + x**2)
+        return vc * r * H, vc * h, (vc / r) * dh
+    if tau <= 1. - r:
+        return vc * (tau - .5 * r), vc, 0.
+    x = (1. - tau) / r
+    h = x**3 * (10. - 15. * x + 6. * x**2)
+    dh = 30. * x**2 * (1. - x)**2
+    H = x**4 * (2.5 - 3. * x + x**2)
+    return 1. - vc * r * H, vc * h, -(vc / r) * dh
+
+
+class JointTrajectorySegment:
+    """C2-smooth continuous multi-waypoint spline streamed without intermediate stops."""
+
+    def __init__(self, knots, speed, *, max_accel=MAX_JOINT_ACCEL,
+                 waypoint_tolerance=HANDOFF_JOINT_TOLERANCE, rest_speed=HANDOFF_SPEED):
+        from scipy.interpolate import CubicSpline
+
+        pts = np.asarray(knots, dtype=float)
+        if pts.ndim != 2 or pts.shape[1] != 6 or len(pts) < 2 or not np.isfinite(pts).all():
+            raise ValueError("Expected at least two finite 6-joint waypoints")
+        arc = np.linspace(0., 1., len(pts))
+        self.start = pts[0].copy()
+        self.target = pts[-1].copy()
+        self.spline = CubicSpline(arc, pts, axis=0, bc_type="not-a-knot")
+        # Sample along the actual S-curve to compute exact velocity & acceleration bounds.
+        taus = np.linspace(0., 1., max(300, len(pts) * 4))
+        grid = np.linspace(0., 1., len(taus))
+        dq_du_all = self.spline(grid, 1)
+        max_dq_du = float(np.max(np.abs(dq_du_all)))
+        t_est = max(CONTROL_DT, max_dq_du / speed)
+        self.ramp = float(np.clip(.9 / max(t_est, 1.8), .08, .45))
+        s_vals = np.empty_like(taus)
+        ds_vals = np.empty_like(taus)
+        d2s_vals = np.empty_like(taus)
+        for idx, tau in enumerate(taus):
+            s_vals[idx], ds_vals[idx], d2s_vals[idx] = _scurve(tau, self.ramp)
+        q1 = self.spline(s_vals, 1)
+        q2 = self.spline(s_vals, 2)
+        v_unit = q1 * ds_vals[:, None]
+        a_unit = q1 * d2s_vals[:, None] + q2 * (ds_vals[:, None]**2)
+        t_vel = float(np.max(np.abs(v_unit))) / speed
+        max_a_unit = float(np.max(np.abs(a_unit)))
+        t_acc = float(np.sqrt(max_a_unit / max_accel)) if max_a_unit > 0. else 0.
+        self.duration = max(CONTROL_DT, t_vel, t_acc)
+        self.parking = False
+        self.position_tolerance = waypoint_tolerance
+        self.rest_speed = rest_speed
+        self.pace = 1.
+        self.applied_pace = 0.
+        self.limiting_axis = None
+        self.peak_velocity = np.max(np.abs(v_unit), axis=0) / self.duration
+        self.reference = self.start.copy()
+        self.elapsed = 0.
+        self.max_axis_speed = 0.
+        self.settled_since = None
+        self.done = False
+
+    def _local_velocity(self):
+        s, ds, _ = _scurve(self.elapsed / self.duration, self.ramp)
+        return self.spline(s, 1) * (ds / self.duration)
+
+    def pace_from_feedback(self, q, period=CONTROL_DT):
+        v = self._local_velocity()
+        fractions = _axis_fractions(q, self.reference, v * period)
+        axis = int(np.argmin(fractions))
+        self.pace = float(fractions[axis])
+        self.limiting_axis = axis if self.pace < 1. else None
+
+    def advance_reference(self, interval, q):
+        dt = min(interval * self.pace, CONTROL_DT, self.duration - self.elapsed)
+        v = self._local_velocity()
+        dt *= reference_fraction(q, self.reference, v * dt)
+        self.applied_pace = dt / interval if interval > 0 else 0.
+        self.elapsed = min(self.duration, self.elapsed + dt)
+        s, _, _ = _scurve(self.elapsed / self.duration, self.ramp)
+        self.reference = self.target.copy() if self.elapsed >= self.duration else np.asarray(self.spline(s), dtype=float)
+        return self.reference
+
+    def derivatives(self):
+        s, ds, d2s = _scurve(self.elapsed / self.duration, self.ramp)
+        rate = self.applied_pace / self.duration
+        du_dt = ds * rate
+        d2u_dt2 = d2s * (rate**2)
+        q1 = np.asarray(self.spline(s, 1), dtype=float)
+        q2 = np.asarray(self.spline(s, 2), dtype=float)
+        return q1 * du_dt, q1 * d2u_dt2 + q2 * (du_dt**2)
+
+    def advance(self, interval, stamp, q, velocity):
+        self.advance_reference(interval, q)
+        at_target = np.all(np.abs(self.target - q) <= self.position_tolerance)
+        self.max_axis_speed = float(np.max(np.abs(velocity)))
+        at_rest = self.max_axis_speed <= self.rest_speed
+        if interval > 2 * CONTROL_DT:
+            self.settled_since = None
+        if self.elapsed >= self.duration and at_target and at_rest:
+            if self.settled_since is None:
+                self.settled_since = stamp
+            self.done = stamp - self.settled_since >= CONTROL_DT
+        else:
+            self.settled_since = None
+        return self.reference
+
+
+class ContinuousTrajectoryMotion:
+    """Stream a collision-verified continuous joint spline inside PolicyIK's servo loop."""
+
+    def __init__(self, geometry, policy, knots, speed, goal, rotation=None):
+        self.geometry, self.policy, self.speed = geometry, policy, speed
+        self.goal = goal
+        self.rotation = rotation
+        self.policy_evaluations = 0
+        self.goal_hold_interruptions = Counter()
+        self.fine = self.done = False
+        self.has_start_bridge = False
+        self.waypoints = [np.asarray(knots[0], dtype=float), np.asarray(knots[-1], dtype=float)]
+        self.index = 0
+        self.segment = JointTrajectorySegment(knots, speed)
+        self.timeout = 1.5 * self.segment.duration + 5.
+
+    @property
+    def traversing(self):
+        return self.segment.elapsed < self.segment.duration
+
+    @property
+    def holding_zero(self):
+        return False
+
+    def stream_path(self, interval, q, velocity):
+        candidate = self.segment.advance_reference(interval, q)
+        self.geometry.check_step(q, self.policy.reference, candidate, velocity)
+        self.policy.reference = candidate
+
+    def advance(self, interval, stamp, q, velocity, position, rotation, tolerance=0., *, motor_velocity=None):
+        if self.done:
+            return
+        previous = self.policy.reference.copy()
+        candidate = self.segment.advance(interval, stamp, q, velocity)
+        self.geometry.check_step(q, previous, candidate, velocity)
+        self.policy.reference = candidate
+        if self.segment.done:
+            self.done = True
