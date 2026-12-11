@@ -758,7 +758,13 @@ class PolicyIK:
                 smooth_ff = (motion is not None and not motion.done
                              and (motion.traversing or getattr(motion, "fine_streaming", False)))
                 q_ff = self._policy.reference if smooth_ff else self._previous_q
-                tau = self._policy.tracking_torque(q_ff, self._policy.reference, velocity, acceleration)
+                # Evaluate high-order magnetic cogging at the extrapolated physical rotor angle
+                # (measured angle + smooth reference velocity * sample age) so tracking lag never
+                # shifts k=126/240 ripple feedforward out of phase.
+                age = np.clip(now - self._axis_stamps, 0., .02) if smooth_ff else 0.
+                q_rotor = self._previous_q + velocity * age
+                tau = self._policy.tracking_torque(q_ff, self._policy.reference, velocity, acceleration,
+                                                   ripple_q=q_rotor)
                 self._bus.send(self._policy.reference, tau, self._stamp,
                                velocity=np.clip(velocity, -1.5, 1.5))
             elif self._guide_origin is None:
@@ -768,10 +774,12 @@ class PolicyIK:
                                guide_blend=self._guide_blend)
         if self._move_trace is not None and not self._closing:
             self._move_trace.path_send(monotonic(), self._motion, read_due)
-            if read_due and self._ready and self._xyz is not None:
-                self._move_trace.observe(self._previous_q, self._policy.reference, self._xyz,
-                                         self._rotation, self._velocity, self._motor_velocity)
         return now
+
+    def _observe_trace(self):
+        if self._move_trace is not None and not self._closing and self._ready and self._xyz is not None:
+            self._move_trace.observe(self._previous_q, self._policy.reference, self._xyz,
+                                     self._rotation, self._velocity, self._motor_velocity)
 
     def _feedback_dt(self):
         if self._guide_origin is not None:
@@ -793,10 +801,19 @@ class PolicyIK:
                         break
                     epoch = self._hold_epoch
                     read_due = tick >= next_read
+                    send_first = (read_due and self._ready and not self._closing
+                                  and (tick - self._stamp) < CONTROL_DT)
                     try:
-                        if read_due:
-                            self._feedback_tick(None if self._ready else handoff)
-                        last_send = self._send_tick(last_send, send_period, read_due, epoch)
+                        if send_first:
+                            last_send = self._send_tick(last_send, send_period, read_due, epoch)
+                            self._feedback_tick(None)
+                            self._observe_trace()
+                        else:
+                            if read_due:
+                                self._feedback_tick(None if self._ready else handoff)
+                            last_send = self._send_tick(last_send, send_period, read_due, epoch)
+                            if read_due:
+                                self._observe_trace()
                     except (ControlFault, DriveFeedbackFault):
                         raise
                     except Exception as exc:

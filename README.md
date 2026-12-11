@@ -72,7 +72,23 @@ python3.10 -m venv .venv-hardware
 
 `--check-only` 会在连接电机前完成加载和离线校验并退出。正常运行时的目标输入和回零操作与示例 7 相同。用示例 7 时也可传入 `--config rebotarm_rs_dynamics.yaml` 或 `--config rebotarm_dm_dynamics.yaml`。
 
-RS 的 MIT 增益在 `tracking_gains.kp` 和 `tracking_gains.kd` 中设置，按 J1–J6 排列，重启后生效。[RS 动力学配置](config/rebotarm_rs_dynamics.yaml) · [DM 动力学配置](config/rebotarm_dm_dynamics.yaml)
+RS 的 MIT 增益与低速平顺性参数在 [RS 动力学配置](config/rebotarm_rs_dynamics.yaml) 中设置（`tracking_gains.kp/kd`、`friction_scale`、`ki_scale`、`ripple_scale`），重启后生效。RS 默认使用 **250 Hz 固定相位发送 + 发送拍优先调度** 以避免 1 Mbps CAN 拥塞，并支持单机多谐波齿槽转矩前馈（`full_dynamic_ripple`）与转子角锁相。[RS 动力学配置](config/rebotarm_rs_dynamics.yaml) · [DM 动力学配置](config/rebotarm_dm_dynamics.yaml)
+
+**RS 齿槽脉动单机标定与连续运动示例（示例 11–13）**
+
+```bash
+# 示例 13：RS 六轴单机多谐波齿槽转矩快速标定（写入 config/rs_calibration/joint_dynamics.yaml）
+.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --check-only
+.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --joints 1 2 3 4 5 6
+
+# 示例 11：六轴 TCP 连续 C2 样条往复测试（支持 --max-joint-speed-deg-s、--axes、--log-csv）
+.venv-hardware/bin/python examples/11_tcp_6axis_sweep.py --max-joint-speed-deg-s 15 --axes x z --repeats-per-axis 1
+
+# 示例 12：围绕固定 TCP 定点的连续姿态摆动与圆锥轨道测试
+.venv-hardware/bin/python examples/12_tcp_point_orbit.py
+```
+
+完整的 RS 低速 MIT 平顺性优化与 DM 位速控制技术路线见 [开发文档与技术路线](docs/development-notes.md#技术路线与真机优化记录)。
 
 ### DM 位速控制
 
@@ -86,13 +102,13 @@ DM 的 J2 零位反馈默认可到 +2°，首次保持指令最高仍为 0°。�
 
 ### 手动拖动与重力补偿
 
-示例 9 为 RS 和 DM 单独启动 MIT 会话，用当前六轴编码器角度计算重力前馈力矩 `g(q)`，通过 MIT 模式发送给电机。反馈与力矩计算为 30 Hz，两款配置默认以 500 Hz 发送 MIT 指令。启动时托住空载机械臂。在当前姿态接管后，程序用 0.5 秒从保持增益过渡到柔顺增益，随后关节参考跟随手动拖动。补偿精度取决于模型和负载，拖动时请托住机械臂并留出净空。[示例代码](examples/9_gravity_compensation.py) · [Seeed 参考实现](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/gravity_compensation.py)
+示例 9 为 RS 和 DM 单独启动 MIT 会话，用当前六轴编码器角度计算重力前馈力矩 `g(q)`，通过 MIT 模式发送给电机。反馈与力矩计算为 30 Hz，RS 默认以 250 Hz、DM 默认以 500 Hz 发送 MIT 指令。启动时托住空载机械臂。在当前姿态接管后，程序用 0.5 秒从保持增益过渡到柔顺增益，随后关节参考跟随手动拖动。补偿精度取决于模型和负载，拖动时请托住机械臂并留出净空。[示例代码](examples/9_gravity_compensation.py) · [Seeed 参考实现](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/gravity_compensation.py)
 
 ```bash
 .venv-hardware/bin/python examples/9_gravity_compensation.py --config rebotarm_rs_dynamics.yaml
 ```
 
-输入 `tau` 查看 J1–J6 的模型重力力矩（N·m），`hold` 固定当前位置，`guide` 恢复拖动。停稳并清空回程路径后输入 `q`，控制器按所选型号规划回零，每轴参考速度上限为 15°/s，确认停稳到位后失能。拖动时的柔顺增益来自各型号基础配置的 `gravity_compensation`，保持时会恢复所选配置的逐轴 MIT 增益。DM 若要在此示例使用 [config/dm_calibration/](config/dm_calibration/) 中的辨识重力模型和 MIT 保持增益，安装前馈依赖后传入 `--config rebotarm_dm_dynamics.yaml`。
+输入 `tau` 查看 J1–J6 的模型重力力矩（N·m），`hold` 固定当前位置，`guide` 恢复拖动。停稳并清空回程路径后输入 `q`，控制器按所选型号规划回零（示例默认回零参考速度上限为 45°/s），确认停稳到位后失能。拖动时的柔顺增益来自各型号基础配置的 `gravity_compensation`，保持时会恢复所选配置的逐轴 MIT 增益。DM 若要在此示例使用 [config/dm_calibration/](config/dm_calibration/) 中的辨识重力模型和 MIT 保持增益，安装前馈依赖后传入 `--config rebotarm_dm_dynamics.yaml`。
 
 手动拖动和原位保持直接使用实测关节角。输入 `q` 时，控制器按 URDF 的关节范围规划回零。若当前位置超出回零范围，控制器保持当前位置并提示原因。
 

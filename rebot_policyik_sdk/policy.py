@@ -144,8 +144,8 @@ class JointPolicy:
         self.reference = target
         self.previous_velocity = velocity.copy()
 
-    def tracking_torque(self, q, reference, velocity, acceleration):
-        tau = six(self.tracking.torque(q, reference, velocity, acceleration))
+    def tracking_torque(self, q, reference, velocity, acceleration, *, ripple_q=None):
+        tau = six(self.tracking.torque(q, reference, velocity, acceleration, ripple_q=ripple_q))
         limits = self.model.effortLimit[:6]
         return np.clip(tau, -limits, limits)
 

@@ -187,9 +187,9 @@ DM 的 `j2_positive_zero_tolerance_deg` 默认设为 2°，仅放宽 J2 在 0° 
 - **DM**　基础配置和动力学配置均通过 `arm_control_mode: posvel` 选择位速模式。启动时，SDK 在使能前将 `joints[].pos_vel` 中的 `vel_kp`、`vel_ki`、`pos_kp`、`pos_ki` 写入对应驱动器，再确认模式。每条指令的速度上限取该轴配置的 `vlim` 和本次会话关节速度上限的较小值，单位为 rad/s。[DM 动力学配置](../config/rebotarm_dm_dynamics.yaml) 通过 `calibration_dir: dm_calibration` 加载 [config/dm_calibration/](../config/dm_calibration/) 中的辨识 URDF 和关节动力学 YAML；示例 10 传入 `--config rebotarm_dm_dynamics.yaml` 时以位速模式运行，`--check-only` 会离线校验该组辨识文件。[DM 配置](../config/rebotarm_dm.yaml) · [Seeed 位速实现](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/actuator/rebotarm.py)
 - **增益**　动力学配置中的 `tracking_gains.kp` 和 `tracking_gains.kd` 覆盖基础配置中 `joints` 的对应值。每组按 J1–J6 填六个有限、非负的数值，重启后生效。RS 默认使用 rectangle 增益。DM 配置中的 MIT 增益供示例 9 等 MIT 会话使用，位速模式使用各轴的驱动器环路参数。示例 9 的柔顺增益在基础配置的 `gravity_compensation` 中调整。
 
-RS 的 `rs_tracking: auto` 根据辨识 YAML 选择模式。纯物理参数使用 `full_dynamic`，包含完整六轴偏置和谐波系数时使用 `full_dynamic_ripple`。本机偏置和谐波适用于辨识时的机械臂及编码器零位。若只需使用物理参数，可显式设置 `rs_tracking: full_dynamic`。同一目录留多份同类型文件或缺失其中一份时，配置加载会报错。
+RS 的 `rs_tracking: auto` 根据辨识 YAML 选择模式。纯物理参数使用 `full_dynamic`，包含完整六轴偏置和齿槽谐波系数时使用 `full_dynamic_ripple`（支持主谐波 `harmonic_order/cos_nm/sin_nm` 及可选多谐波列表 `extra`）。本机偏置和谐波适用于辨识时的机械臂及编码器零位，可用 [13_rs_ripple_calibrate.py](../examples/13_rs_ripple_calibrate.py) 按单机现场快速标定。动力学配置同时提供 `friction_scale`（摩擦前馈缩放）、`ki_scale`（外环积分缩放）和 `ripple_scale`（齿槽前馈缩放）；若只需使用物理参数，可显式设置 `rs_tracking: full_dynamic` 或 `ripple_scale: 0.0`。同一目录留多份同类型文件或缺失其中一份时，配置加载会报错。
 
-RS 全动力学跟踪在 MIT 发送循环中根据实测关节角和五次曲线的参考速度、加速度计算力矩，外环积分按反馈周期更新并限幅。DM 位速指令只有位置和速度上限。示例 9 为两款机械臂单独启动 MIT 会话，使用重力力矩。给 DM 的示例 9 传入 `rebotarm_dm_dynamics.yaml` 时，会加载 [config/dm_calibration/](../config/dm_calibration/) 中的辨识 URDF 作为重力模型。两款机械臂的运动学、碰撞检查和 PPO 权重由基础型号配置决定。[DM 动力学配置](../config/rebotarm_dm_dynamics.yaml) · [DM 辨识目录](../config/dm_calibration/)
+RS 全动力学跟踪在 **250 Hz 固定相位 MIT 发送循环**中运行（路径阶段上层反馈为 100 Hz，反馈新鲜时发送拍优先于反馈读取执行）：重力、惯量与摩擦前馈基于连续轨迹参考 `q_ref`、`v_ref`、`a_ref` 计算，**高阶齿槽前馈则单独按每轴实测角 + 平滑参考速度的时间外推 `q_rotor = q_meas + v_ref * clip(now - axis_stamps, 0, 0.02)` 锁相计算**；外环积分按反馈周期更新，带死区、低速门控与换向快速泄放。DM 位速指令只有位置和速度上限。示例 9 为两款机械臂单独启动 MIT 会话，使用重力力矩。给 DM 的示例 9 传入 `rebotarm_dm_dynamics.yaml` 时，会加载 [config/dm_calibration/](../config/dm_calibration/) 中的辨识 URDF 作为重力模型。两款机械臂的运动学、碰撞检查和 PPO 权重由基础型号配置决定。[DM 动力学配置](../config/rebotarm_dm_dynamics.yaml) · [DM 辨识目录](../config/dm_calibration/)
 
 ### 按官方示例输入末端位姿
 
@@ -224,6 +224,76 @@ SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)
 ```
 
 安装了 `mujoco==3.8.1` 的测试环境还会通过同一公开接口执行两个连续 XYZ 目标的物理仿真。
+
+## 技术路线与真机优化记录
+
+本节记录本项目面向 **B601-RS（RobStride MIT 模式）** 与 **B601-DM（达妙 POS_VEL 位速模式）** 真机落地的完整控制技术路线、实机问题定位与量化验证结果，供后续二次开发与参数移植参考。
+
+### 1. 整体控制架构与双机型分工
+
+| 模块 | B601-RS（RobStride RS-06 / RS-00） | B601-DM（达妙电机） |
+| --- | --- | --- |
+| 通信总线 | SocketCAN（`can0`，1 Mbps） | 串口桥（`/dev/ttyACM0`，921600 bps） |
+| 常规位姿 / IK 控制 | **MIT 模式**（250 Hz 固定相位 + 发送拍优先） | **POS_VEL 位速模式**（驱动器内环位置/速度环） |
+| 规划与连续轨迹 | RRT-Connect 避碰规划 + `ContinuousTrajectoryMotion`（C2 样条流） | 同左（每步下发目标角 + 每轴速度上限） |
+| 末端精调（PolicyIK） | 30 Hz PPO / 6D 直线 DLS + **250 Hz 线性插值与速度前馈**（`stream_fine`） | 同左 |
+| 动力学与前馈 | 辨识 URDF/YAML 全动力学 + 摩擦/积分整形 + **多谐波齿槽转子角锁相前馈** | 辨识动力学用于示例 9 MIT 重力补偿 |
+| 手动拖动（示例 9） | 独立 MIT 会话，纯重力补偿 + 低阻尼跟随（对齐 Seeed 体验） | 同左（可选加载 `config/dm_calibration/`） |
+| 回零与安全停放 | 45°/s 规划回零至 `0°`，±2° 判稳失能 | 45°/s 规划回零至 `home_deg=[0,-1,-1,0,0,0]°`，±`home_tolerance_deg` 判稳 |
+
+> **为什么 RS 坚持走 MIT 而不走电机内置 POS 模式？** 实机对比表明 RobStride 电机在 `POS_VEL` 模式下低速跟踪与平顺度明显劣于 MIT，因此 B601-RS 的技术路线明确锁定在 **MIT + 辨识动力学前馈 + 多谐波齿槽抑制**。
+
+### 2. B601-RS 低速 MIT 平顺性优化技术路线（5 阶段演进）
+
+围绕 RS 机械臂在低速（`15~25°/s`）下的末端抖动、动作顿挫和轨迹卡顿问题，采用“**遥测频谱定位 → 单点消因 → 实机复测**”的迭代路线，按物理贡献从大到小依次攻克了 5 个瓶颈：
+
+#### 阶段 1：解决 1 Mbps CAN 总线拥塞与控制环调度丢步
+- **现象与根因**：早期 500 Hz 发送频率下，6 轴往返共 6,000 帧扩展 CAN/秒（占用约 87% 1 Mbps 带宽），遥测显示 25%–32% 的采样点出现 `q_ref` 速度瞬间塌陷 40%–50%。
+- **改进**：
+  1. 将 RS `rate` 调整为 **250 Hz**（~43% CAN 负载），并在 [controller.py](../rebot_policyik_sdk/controller.py) 改用固定相位唤醒（`next_send += send_period`），将 `q_ref` 残差降低 4.2 倍至量化底噪；
+  2. 将路径阶段反馈频率提高至 **100 Hz**（`PATH_FEEDBACK_DT = 0.01`），配合 `pace_from_feedback(q, period)` 与加速度上限 `MAX_JOINT_ACCEL = 1.4 rad/s²`；
+  3. **发送拍优先调度（send-first）**：此前 100 Hz `_feedback_tick`（读 CAN + MuJoCo 碰撞检查 + Pinocchio 动力学，耗时 1.5–3.5 ms）排在 `_send_tick` 之前，每 10–12 ms 推迟一次发送拍并触发 `min(now - last_send, send_period)` 截断丢步（导致每段慢 ~15% 且报 `gap=8.0 ms`）。改为反馈新鲜（`< 33 ms`）时先发 MIT 指令、再用本拍余量做反馈处理，实测 `X×1` 从 `11.24 s → 9.90 s`（理论 `9.81 s`）、`Z×1` 从 `15.90 s → 13.99 s`（理论 `13.87 s`），**全程 0 次 `gap` 警告**。
+
+#### 阶段 2：连续 C2 样条轨迹流与 PolicyIK 精调去顿感
+- **现象与根因**：多路点逐段启停存在明显停顿；末端进入 30 Hz PolicyIK 精调时，因阶梯状参考更新与 6D 耦合修正产生肉眼可见的末端顿感与横移。
+- **改进**：
+  1. 新增 `JointTrajectorySegment`（均匀相位参数化 C2 三次样条，避免往复拐点曲率爆炸）、`ContinuousTrajectoryMotion` 及 `PolicyIK.follow_joint_trajectory()`；
+  2. 在 [11_tcp_6axis_sweep.py](../examples/11_tcp_6axis_sweep.py)（六轴 TCP 连续往复）与 [12_tcp_point_orbit.py](../examples/12_tcp_point_orbit.py)（定点连续摆动与圆锥轨道）全面接入连续 C2 样条，起点锚定 `policy._policy.reference` 消除首点静差跳变；
+  3. PolicyIK 精调阶段新增 250 Hz 线性插值 + 速度前馈（`stream_fine`）与 6D 直线 DLS 修正，消除 30 Hz 阶梯顿感。
+
+#### 阶段 3：辨识动力学、摩擦/积分整形与增益整定
+- **现象与根因**：满额库仑摩擦前馈在低速零速换向区（`±3°/s`）会放大 `tanh` 粘滑，强积分在换向时产生滞后拉扯，且 J5 存在手腕走线阻力。
+- **改进**：
+  1. 在 [rebotarm_rs_dynamics.yaml](../config/rebotarm_rs_dynamics.yaml) 引入可调缩放系数：`friction_scale: 0.35`、`ki_scale: 0.2`、`ripple_scale: 1.0`；
+  2. 在 [rs_tracking.py](../rebot_policyik_sdk/rs_tracking.py) 为外环积分加入死区（`0.10°`）、低速门控及换向快速泄放（`INTEGRAL_REVERSE_DECAY = 8.0 /s`）；
+  3. 按 6 轴负载特性整定 MIT 增益：`kp=[120, 170, 180, 100, 90, 75]`、`kd=[7.5, 15.0, 17.0, 6.8, 5.0, 2.8]`。
+
+#### 阶段 4：单机多谐波齿槽脉动标定与前馈（`full_dynamic_ripple`）
+- **现象与根因**：对 `15°/s` 遥测做空间阶次扫描，定位到低速微抖主要由电机+行星减速器磁齿槽主导——**RS-06（J1–J3，9:1 × 14 极对）为 `k=126` 及其倍频 `k=252`**，**RS-00（J4–J6，10:1）为 `k=140 / 240 / 280`**。
+- **改进**：
+  1. 编写单机标定工具 [13_rs_ripple_calibrate.py](../examples/13_rs_ripple_calibrate.py)：在安全无碰撞基准姿态 `[0, 45°, 60°, 0, 0, 0]°` 下对指定关节执行 `6°/s` 双向慢速扫动，自动完成多谐波联合最小二乘回归与正反向相位一致性校验，备份原文件并写入 [config/rs_calibration/joint_dynamics.yaml](../config/rs_calibration/joint_dynamics.yaml)；
+  2. [rs_tracking.py](../rebot_policyik_sdk/rs_tracking.py) 扩展支持主谐波 + `extra` 多谐波叠加，将各轴齿槽速度脉动压低 **70%–90%**。
+
+#### 阶段 5：转子角外推锁相前馈与负载工况微调
+- **现象与根因**：全六轴标定后实测分析发现，`k=126` 单周期仅 `2.86°`、`k=240` 单周期仅 `1.50°`；用目标角 `q_ref` 算齿槽相位时，仅 `0.25°~0.44°` 的跟踪滞后就会导致 `45°~60°` 错相（J3 最大产生 `0.584 Nm` 错相误差，占满幅值 92%）。同时 J4 在水平工作姿态承受 `~1.9 Nm` 负载电流时，RS-00 定子槽 `k=240` 脉动略高于空载标定值。
+- **改进**：
+  1. 在 [controller.py](../rebot_policyik_sdk/controller.py) 中保持重力/惯量/摩擦用平滑 `q_ref`，但将齿槽前馈 `ripple_q` 改为**每轴实测角 + 平滑指令速度的时间外推** `q_rotor = q_meas + v_ref * clip(now - axis_stamps, 0, 0.02)`，零测速噪声、无 100 Hz 锯齿，把高阶齿槽相位牢牢锁在物理转子上；
+  2. 结合 `X×1/Z×1` 实测 `kp·e` 残余将 J4 `k=240` 从 `0.079 Nm` 微调至负载工况 `0.117 Nm`。
+
+#### 实机量化演进汇总（B601-RS，`15°/s` 超低速六轴 TCP 扫动 `X×1` / `Z×1`）
+
+| 阶段 | 最大跟踪误差 | 发送间隔警告（`gap`） | `Z×1` 耗时（理论 `13.87 s`） | `1.5–10 Hz` 可见末端 3D 抖动 RMS（X / Z） | `1.5–10 Hz` 峰值（X / Z） |
+| --- | --- | --- | --- | --- | --- |
+| 6 轴齿槽标定后（`q_ref` 查表 + 反馈优先） | `0.34°` | `8.0 ms`（每段触发） | `15.65 s`（丢步 ~13%） | `0.128 mm` / `0.133 mm` | `0.458 mm` / `0.481 mm` |
+| 转子角锁相 + 发送拍优先（`phaselock`） | `0.33°` | `6.2~6.4 ms` | `14.00 s`（误差 <1%） | `0.145 mm` / `0.104 mm` | `0.626 mm` / `0.347 mm` |
+| + J4 负载 `k=240` 微调（最终定版） | **`0.22°`** | **0 次警告（`<6.0 ms`）** | **`13.99 s`（误差 <1%）** | **`0.140 mm` / `0.116 mm`** | **`0.389 mm` / `0.333 mm`** |
+
+当前 `15°/s` 下的 `0.11~0.14 mm RMS` 已接近行星减速器齿隙与 RS-00 磁编码器非线性的物理下限；实际应用采用常规速度（`25~60°/s`）时，连杆惯量进一步滤波，运动会更加顺滑。
+
+### 3. B601-DM 位速控制与重力补偿技术路线
+1. **统一采用 `POS_VEL` 位速控制**：常规位姿、保持与回零（含 [rebotarm_dm.yaml](../config/rebotarm_dm.yaml) 与 [rebotarm_dm_dynamics.yaml](../config/rebotarm_dm_dynamics.yaml)）全部默认 `arm_control_mode: posvel`，参考 Seeed 官方实现写入各轴驱动器 `vel_kp/vel_ki/pos_kp/pos_ki` 与速度上限。
+2. **停放零点判定修正**：围绕配置的 `home_deg`（`[0, -1, -1, 0, 0, 0]°`）按 `home_tolerance_deg`（默认 ±2°）检查停稳，解决机械臂已到零位却因误差基准不匹配导致的回零超时。
+3. **辨识动力学与手动拖动对齐**：引入 DM 实测辨识动力学文件至 [config/dm_calibration/](../config/dm_calibration/)，供示例 9（MIT 重力补偿）加载；同时移除重复反馈序号误触发停机并放宽拖动期冗余限制，对齐 Seeed 手动拖动体验。
 
 ## 开始训练
 

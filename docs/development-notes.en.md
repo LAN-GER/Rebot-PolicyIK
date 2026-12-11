@@ -187,9 +187,9 @@ DM sets `j2_positive_zero_tolerance_deg` to 2° by default. This widens only the
 - **DM.** Both the base and dynamics profiles select position–velocity control with `arm_control_mode: posvel`. Before enabling the motors, the SDK writes the per-axis `joints[].pos_vel` position and velocity gains to each drive and confirms the mode. Each command uses the lower of the configured `vlim` and the session joint speed limit, in rad/s. [DM dynamics profile](../config/rebotarm_dm_dynamics.yaml) loads the identified DM URDF and joint dynamics YAML from `calibration_dir: dm_calibration`; passing `--config rebotarm_dm_dynamics.yaml` to example 10 runs DM in `POS_VEL` mode, and `--check-only` validates both files offline. [DM profile](../config/rebotarm_dm.yaml) · [Seeed implementation](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/actuator/rebotarm.py)
 - **Gains.** Each dynamics profile’s `tracking_gains.kp` and `tracking_gains.kd` override the base `joints` gains. Each list takes six finite, nonnegative numbers in J1–J6 order. Changes apply on restart. RS defaults to the rectangle gains. DM’s MIT gains apply to MIT sessions such as example 9. Position–velocity control uses the drive’s loop gains. Example 9 reads compliance gains from `gravity_compensation` in the base profile.
 
-For RS, `rs_tracking: auto` selects `full_dynamic` for a physical-only export and `full_dynamic_ripple` when the YAML supplies complete six-axis offsets and ripple coefficients. The motor offsets and ripple terms apply to the calibrated unit and encoder zeros. Set `rs_tracking: full_dynamic` explicitly to use the physical parameters alone. Profile loading fails if a `calibration_dir` is missing either file or contains more than one file of either type.
+For RS, `rs_tracking: auto` selects `full_dynamic` for a physical-only export and `full_dynamic_ripple` when the YAML supplies complete six-axis offsets and ripple coefficients (supporting primary `harmonic_order/cos_nm/sin_nm` plus optional multi-harmonic `extra` entries). Motor offsets and ripple coefficients belong to the calibrated physical unit and encoder zeros, and can be measured on-robot with [13_rs_ripple_calibrate.py](../examples/13_rs_ripple_calibrate.py). The dynamics profile also exposes `friction_scale`, `ki_scale`, and `ripple_scale`; set `rs_tracking: full_dynamic` or `ripple_scale: 0.0` to use physical parameters alone. Profile loading fails if a `calibration_dir` is missing either file or contains more than one file of either type.
 
-RS tracking evaluates torque in the MIT send loop using measured joint angles and the reference velocity and acceleration from the quintic trajectory. Its bounded outer integral updates with feedback. DM position–velocity commands carry only target angles and speed limits. Example 9 starts a separate MIT session for either arm and sends gravity torque. Pass `rebotarm_dm_dynamics.yaml` to example 9 to load the calibrated DM URDF in [config/dm_calibration/](../config/dm_calibration/) as the gravity model. Kinematics, collision checks and PPO weights use the base arm profile. [DM dynamics profile](../config/rebotarm_dm_dynamics.yaml) · [DM calibration directory](../config/dm_calibration/)
+RS tracking runs in a **250 Hz fixed-phase, send-first MIT loop** (with 100 Hz path feedback): gravity, inertia, and friction feedforward use the smooth trajectory reference (`q_ref`, `v_ref`, `a_ref`), while **high-order cogging ripple is phase-locked to the per-axis time-extrapolated physical rotor angle `q_rotor = q_meas + v_ref * clip(now - axis_stamps, 0, 0.02)`**. Its bounded outer integral updates with feedback using a deadband, low-speed gating, and fast reversal bleed. DM position–velocity commands carry only target angles and speed limits. Example 9 starts a separate MIT session for either arm and sends gravity torque. Pass `rebotarm_dm_dynamics.yaml` to example 9 to load the calibrated DM URDF in [config/dm_calibration/](../config/dm_calibration/) as the gravity model. Kinematics, collision checks and PPO weights use the base arm profile. [DM dynamics profile](../config/rebotarm_dm_dynamics.yaml) · [DM calibration directory](../config/dm_calibration/)
 
 ### Interactive hardware poses
 
@@ -224,6 +224,63 @@ Run the offline SDK tests with memory-backed motors.
 ```
 
 With MuJoCo 3.8.1 installed, the tests also execute consecutive XYZ targets through the public SDK against a physics plant.
+
+## Technical Roadmap and Hardware Optimization
+
+This section documents the end-to-end engineering roadmap, root-cause telemetry findings, and hardware validation for **B601-RS (RobStride MIT mode)** and **B601-DM (Damiao POS_VEL mode)**.
+
+### 1. Architecture and Dual-Arm Control Split
+
+| Layer | B601-RS (RobStride RS-06 / RS-00) | B601-DM (Damiao) |
+| --- | --- | --- |
+| Transport | SocketCAN (`can0`, 1 Mbps) | Serial bridge (`/dev/ttyACM0`, 921600 bps) |
+| Standard IK / Pose Control | **MIT mode** (250 Hz fixed-phase, send-first) | **POS_VEL mode** (drive-side inner pos/vel loops) |
+| Path & Continuous Streaming | RRT-Connect + `ContinuousTrajectoryMotion` (C2 spline) | Same (target angle + per-axis speed cap) |
+| Endpoint Refinement (PolicyIK) | 30 Hz PPO / 6D straight-line DLS + **250 Hz `stream_fine` interpolation & vel FF** | Same |
+| Dynamics & Feedforward | Identified URDF/YAML dynamics + friction/integral shaping + **rotor-phase-locked multi-harmonic cogging FF** | Identified dynamics loaded for example 9 MIT gravity compensation |
+| Hand Guiding (Example 9) | Standalone MIT session, gravity FF + low-damping follow (aligned with Seeed) | Same (optionally loads `config/dm_calibration/`) |
+| Homing & Parking | 45°/s planned home to `0°`, ±2° settle confirm | 45°/s planned home to `home_deg=[0,-1,-1,0,0,0]°`, ±`home_tolerance_deg` confirm |
+
+> **Why RS stays on MIT instead of motor-internal POS mode:** On-robot testing showed RobStride `POS_VEL` performs poorly at low speeds compared with MIT. The B601-RS roadmap therefore focuses on **MIT + calibrated dynamics + multi-harmonic cogging cancellation**.
+
+### 2. B601-RS Low-Speed MIT Smoothness Roadmap (5 Stages)
+
+Using telemetry FFT and spatial-order analysis at `15–25°/s`, five successive bottlenecks were isolated and resolved on hardware:
+
+#### Stage 1: Eliminate 1 Mbps CAN Bus Saturation & Loop-Scheduling Stalls
+- **Root cause:** At 500 Hz, six motors exchange 6,000 extended CAN frames/s (~87% of 1 Mbps bus load), causing 40–50% `q_ref` speed plunges on 25–32% of samples. Additionally, running `_feedback_tick` (CAN RX + MuJoCo `check_hold` + Pinocchio, 1.5–3.5 ms) *before* `_send_tick` delayed every 10–12 ms send tick and triggered `min(now - last_send, send_period)` clipping (~15% duration overrun and `gap=8.0 ms` warnings).
+- **Solution:** Dropped RS `rate` to **250 Hz** (~43% bus load) with fixed-phase scheduling (`next_send += send_period`), raised path feedback to **100 Hz** (`PATH_FEEDBACK_DT = 0.01`) with `pace_from_feedback(q, period)` and `MAX_JOINT_ACCEL = 1.4 rad/s²`, and switched `_loop()` to **send-first** whenever feedback is fresh (`< 33 ms`). Segment durations snapped to <1% of nominal (`X×1: 11.24 → 9.90 s` vs `9.81 s`; `Z×1: 15.90 → 13.99 s` vs `13.87 s`) with **zero `gap` warnings**.
+
+#### Stage 2: Continuous C2 Spline Streaming & Smooth PolicyIK Refinement
+- **Root cause:** Point-to-point stops introduced hard transitions; 30 Hz staircase PolicyIK updates and coupled 6D kicks caused visible terminal hitching.
+- **Solution:** Added `JointTrajectorySegment` (uniform-phase C2 cubic spline), `ContinuousTrajectoryMotion`, and `PolicyIK.follow_joint_trajectory()`. Upgraded [11_tcp_6axis_sweep.py](../examples/11_tcp_6axis_sweep.py) and [12_tcp_point_orbit.py](../examples/12_tcp_point_orbit.py) to continuous C2 splines anchored at `policy._policy.reference`. Added 250 Hz linear interpolation + velocity feedforward (`stream_fine`) and straight-line 6D DLS for `move_to_pose`.
+
+#### Stage 3: Dynamics Identification, Friction/Integral Shaping & MIT Gain Tuning
+- **Root cause:** Full Coulomb friction feedforward amplified `tanh` stick-slip near zero-speed reversals (`±3°/s`); aggressive outer integral pulled across reversals; J5 exhibited wrist cable drag.
+- **Solution:** Added `friction_scale` (`0.35`), `ki_scale` (`0.2`), and `ripple_scale` (`1.0`) in [rebotarm_rs_dynamics.yaml](../config/rebotarm_rs_dynamics.yaml), deadband + speed gating + fast reversal bleed (`INTEGRAL_REVERSE_DECAY = 8.0 /s`) in [rs_tracking.py](../rebot_policyik_sdk/rs_tracking.py), and tuned per-joint gains (`kp=[120, 170, 180, 100, 90, 75]`, `kd=[7.5, 15.0, 17.0, 6.8, 5.0, 2.8]`).
+
+#### Stage 4: Single-Unit Multi-Harmonic Cogging Calibration (`full_dynamic_ripple`)
+- **Root cause:** Spatial-order scans at `15°/s` revealed dominant magnetic cogging harmonics: **`k=126 / 252`** on RS-06 (J1–J3) and **`k=140 / 240 / 280`** on RS-00 (J4–J6).
+- **Solution:** Built [13_rs_ripple_calibrate.py](../examples/13_rs_ripple_calibrate.py) to perform collision-free `6°/s` bidirectional sweeps per joint with joint multi-harmonic regression and fwd/bwd phase-consistency checks, saving directly to [config/rs_calibration/joint_dynamics.yaml](../config/rs_calibration/joint_dynamics.yaml) with multi-harmonic `extra` support in `RSTracking`. This cut cogging velocity ripple by **70–90%**.
+
+#### Stage 5: Rotor-Angle Phase-Locked Feedforward & Loaded J4 Tuning
+- **Root cause:** At `k=126` (period `2.86°`) and `k=240` (period `1.50°`), evaluating ripple at `q_ref` suffered `45–60°` phase error whenever tracking lagged by `0.25–0.44°` (creating up to `0.584 Nm` phase error on J3). Under ~1.9 Nm horizontal load, J4's RS-00 slot ripple (`k=240`) also grew slightly above its unloaded calibration value.
+- **Solution:** Kept gravity/inertia/friction on smooth `q_ref` while evaluating `torque_ripple` at the per-axis time-extrapolated physical rotor angle `q_rotor = q_meas + v_ref * clip(now - axis_stamps, 0, 0.02)` (zero encoder-velocity noise, zero 100 Hz sawtooth), and adjusted J4 `k=240` from `0.079 Nm` to `0.117 Nm` based on measured `kp·e` residual.
+
+#### Hardware Progression Summary (B601-RS, `15°/s` Low-Speed TCP Sweep `X×1` / `Z×1`)
+
+| Milestone | Max Tracking Err | Send-Gap Warnings (`gap`) | `Z×1` Duration (nom. `13.87 s`) | Visible `1.5–10 Hz` 3D TCP RMS (X / Z) | Visible Peak (X / Z) |
+| --- | --- | --- | --- | --- | --- |
+| Post 6-axis ripple cal (`q_ref`, feedback-first) | `0.34°` | `8.0 ms` (every segment) | `15.65 s` (~13% stall) | `0.128 mm` / `0.133 mm` | `0.458 mm` / `0.481 mm` |
+| Rotor phase-lock + send-first (`phaselock`) | `0.33°` | `6.2–6.4 ms` | `14.00 s` (<1% err) | `0.145 mm` / `0.104 mm` | `0.626 mm` / `0.347 mm` |
+| + Loaded J4 `k=240` tuning (final) | **`0.22°`** | **0 warnings (`<6.0 ms`)** | **`13.99 s` (<1% err)** | **`0.140 mm` / `0.116 mm`** | **`0.389 mm` / `0.333 mm`** |
+
+At `15°/s`, `0.11–0.14 mm RMS` sits near the physical floor of planetary gear backlash and RS-00 magnetic encoder nonlinearity; at typical operating speeds (`25–60°/s`), link inertia smooths motion even further.
+
+### 3. B601-DM POS_VEL & Gravity Compensation Roadmap
+1. **Standardized `POS_VEL` mode:** Both [rebotarm_dm.yaml](../config/rebotarm_dm.yaml) and [rebotarm_dm_dynamics.yaml](../config/rebotarm_dm_dynamics.yaml) default to `arm_control_mode: posvel`, writing per-axis `vel_kp/vel_ki/pos_kp/pos_ki` and speed caps following the Seeed reference.
+2. **Parking tolerance around `home_deg`:** Settle confirmation checks each joint within `±home_tolerance_deg` (default `±2°`) of configured `home_deg` (`[0, -1, -1, 0, 0, 0]°`), eliminating false homing timeouts at park.
+3. **Calibrated gravity model & Seeed-aligned hand guiding:** Integrated measured DM dynamics files into [config/dm_calibration/](../config/dm_calibration/) for example 9 MIT gravity compensation, removed false-positive repeated-sequence pauses, and relaxed overly strict guiding hold limits.
 
 ## Train PPO
 

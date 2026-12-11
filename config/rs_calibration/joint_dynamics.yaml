@@ -28,8 +28,12 @@ joints:
   torque_offset_nm: 0.0
   torque_ripple:
     harmonic_order: 126.0
-    cos_nm: 0.537684
-    sin_nm: -0.109298
+    cos_nm: 0.601327
+    sin_nm: -0.124164
+    extra:
+    - harmonic_order: 252.0
+      cos_nm: 0.013788
+      sin_nm: -0.088485
 - name: joint2
   armature_kg_m2: 0.006434883516031203
   f_c_static_nm: 0.3034869996695898
@@ -43,8 +47,8 @@ joints:
   torque_offset_nm: 0.0
   torque_ripple:
     harmonic_order: 126.0
-    cos_nm: -0.08755
-    sin_nm: 0.276781
+    cos_nm: -0.115187
+    sin_nm: 0.264243
 - name: joint3
   armature_kg_m2: 0.0
   f_c_static_nm: 0.32938466121467946
@@ -58,8 +62,8 @@ joints:
   torque_offset_nm: 0.0
   torque_ripple:
     harmonic_order: 126.0
-    cos_nm: 0.133814
-    sin_nm: 0.788729
+    cos_nm: 0.087608
+    sin_nm: 0.627271
 - name: joint4
   armature_kg_m2: 0.0
   f_c_static_nm: 0.16259410046436323
@@ -73,8 +77,12 @@ joints:
   torque_offset_nm: 0.0
   torque_ripple:
     harmonic_order: 240.0
-    cos_nm: -0.011642
-    sin_nm: 0.075388
+    cos_nm: -0.019
+    sin_nm: 0.115
+    extra:
+    - harmonic_order: 140.0
+      cos_nm: -0.015282
+      sin_nm: 0.021409
 - name: joint5
   armature_kg_m2: 0.0
   f_c_static_nm: 0.13611117723856958
@@ -88,8 +96,12 @@ joints:
   torque_offset_nm: 0.0
   torque_ripple:
     harmonic_order: 240.0
-    cos_nm: -0.042625
-    sin_nm: 0.117536
+    cos_nm: -0.041873
+    sin_nm: 0.1174
+    extra:
+    - harmonic_order: 140.0
+      cos_nm: 0.016102
+      sin_nm: 0.041702
 - name: joint6
   armature_kg_m2: 0.0004845775886410844
   f_c_static_nm: 0.1451283024914626
@@ -103,8 +115,12 @@ joints:
   torque_offset_nm: 0.0
   torque_ripple:
     harmonic_order: 140.0
-    cos_nm: -0.197469
-    sin_nm: -0.040741
+    cos_nm: -0.195147
+    sin_nm: -0.036923
+    extra:
+    - harmonic_order: 240.0
+      cos_nm: -0.006613
+      sin_nm: 0.065234
 links:
 - name: link1
   mass_kg: 0.4429999997358064

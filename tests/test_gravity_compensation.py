@@ -63,16 +63,25 @@ class HandGuiding(unittest.TestCase):
         comp = FeedforwardCompensator(mode="full_dynamic", urdf_path=cfg.gravity_urdf,
                                       dyn_config_path=cfg.dynamics_yaml, friction_scale=cfg.friction_scale)
         expected = comp.compute(q, ref, vel, acc)
-        if policy.tracking.unit_terms is not None:
+        def _ripple_at(angle):
+            if policy.tracking.unit_terms is None or policy.tracking.ripple_scale <= 0.:
+                return np.zeros(6)
             offset, order, cosine, sine = policy.tracking.unit_terms
-            phase = order * ref
-            expected = expected + offset + cosine * np.cos(phase) + sine * np.sin(phase)
-        np.testing.assert_allclose(policy.tracking_torque(q, ref, vel, acc), expected, atol=1e-8)
+            phase = order * angle
+            rip = offset + cosine * np.cos(phase) + sine * np.sin(phase)
+            for e_order, e_cos, e_sin in policy.tracking.extra_harmonics:
+                e_phase = e_order * angle
+                rip = rip + e_cos * np.cos(e_phase) + e_sin * np.sin(e_phase)
+            return policy.tracking.ripple_scale * rip
+        expected_ref = expected + _ripple_at(ref)
+        np.testing.assert_allclose(policy.tracking_torque(q, ref, vel, acc), expected_ref, atol=1e-8)
+        np.testing.assert_allclose(policy.tracking_torque(q, ref, vel, acc, ripple_q=q),
+                                   expected + _ripple_at(q), atol=1e-8)
         policy.tracking.update_integral(q, ref, vel, .03)
         gate = np.clip(np.abs(vel) / INTEGRAL_GATE_SPEED, 0., 1.)
         residual = np.sign(ref - q) * np.maximum(np.abs(ref - q) - INTEGRAL_DEADBAND, 0.)
         integral = KI * cfg.ki_scale * gate * residual * .03
-        np.testing.assert_allclose(policy.tracking_torque(q, ref, vel, acc), expected + integral, atol=1e-8)
+        np.testing.assert_allclose(policy.tracking_torque(q, ref, vel, acc), expected_ref + integral, atol=1e-8)
         policy.tracking.update_integral(q, ref, np.zeros(6), .03)
         np.testing.assert_allclose(policy.tracking.integral, integral * np.exp(-.03 * INTEGRAL_DECAY_RATE))
 

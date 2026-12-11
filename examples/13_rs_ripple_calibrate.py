@@ -33,7 +33,7 @@ CANDIDATE_ORDERS = [
     (140.0, 240.0, 280.0),  # J5 RS-00
     (140.0, 240.0, 280.0),  # J6 RS-00
 ]
-MAX_RIPPLE_AMP_NM = [0.8, 0.8, 0.8, 0.35, 0.35, 0.35]
+MAX_RIPPLE_AMP_NM = [1.2, 1.2, 1.2, 0.45, 0.45, 0.45]
 HOME_SPEED_DEG_S = 45.
 
 
@@ -42,36 +42,38 @@ def _wrap_deg(angle_deg):
 
 
 def _fit_joint_harmonic(q, dq, res, orders, max_amp):
-    """Fit bidirectional zero-phase harmonic ripple on moving samples."""
+    """Simultaneously fit multiple bidirectional zero-phase harmonics on moving samples."""
     q = np.asarray(q, dtype=float)
     dq = np.asarray(dq, dtype=float)
     res = np.asarray(res, dtype=float)
-    # Keep steady moving samples (above 40% median speed) so start/stop transients don't bias fit.
     speed_thresh = max(np.deg2rad(1.5), 0.4 * float(np.median(np.abs(dq))))
     mv = np.abs(dq) >= speed_thresh
     if mv.sum() < 40:
         return dict(order=orders[0], cos_nm=0.0, sin_nm=0.0, amp=0.0, r2=0.0,
-                    ph_fwd=0.0, ph_bwd=0.0, ph_diff=180.0, accepted=False, reason="有效采样不足")
+                    ph_fwd=0.0, ph_bwd=0.0, ph_diff=180.0, extra=[], accepted=False, reason="有效采样不足")
     qm, dqm, rm = q[mv], dq[mv], res[mv]
     sdir = np.sign(dqm)
     q0 = float(np.mean(qm))
-    # Baseline without harmonic: offset + local gravity slope + directional friction
     A0 = np.column_stack([np.ones(len(qm)), qm - q0, sdir])
     c0, *_ = np.linalg.lstsq(A0, rm, rcond=None)
     r_base = rm - A0 @ c0
     ss_tot = float(np.sum(r_base**2))
 
+    # Jointly fit all candidate harmonic orders at once (orthogonal over many cycles).
+    cols = [A0]
+    for k in orders:
+        cols.extend([np.cos(k * qm), np.sin(k * qm)])
+    A_all = np.column_stack(cols)
+    c_all, *_ = np.linalg.lstsq(A_all, rm, rcond=None)
+
     fwd = dqm > 0
     bwd = dqm < 0
-    best = None
-    for k in orders:
-        A = np.column_stack([A0, np.cos(k * qm), np.sin(k * qm)])
-        c, *_ = np.linalg.lstsq(A, rm, rcond=None)
-        cos_nm, sin_nm = float(c[3]), float(c[4])
+    accepted_terms = []
+    all_terms = []
+    for idx, k in enumerate(orders):
+        cos_nm = float(c_all[3 + 2 * idx])
+        sin_nm = float(c_all[4 + 2 * idx])
         amp = float(np.hypot(cos_nm, sin_nm))
-        r_after = rm - A @ c
-        r2 = 1.0 - float(np.sum(r_after**2)) / max(ss_tot, 1e-12)
-        # Forward-only and backward-only phase consistency check
         ph_fwd = ph_bwd = 0.0
         ph_diff = 0.0
         if fwd.sum() >= 20 and bwd.sum() >= 20:
@@ -82,42 +84,66 @@ def _fit_joint_harmonic(q, dq, res, orders, max_amp):
             ph_fwd = float(np.rad2deg(np.arctan2(cf[3], cf[2])))
             ph_bwd = float(np.rad2deg(np.arctan2(cb[3], cb[2])))
             ph_diff = abs(_wrap_deg(ph_fwd - ph_bwd))
-        cand = dict(order=float(k), cos_nm=cos_nm, sin_nm=sin_nm, amp=amp, r2=r2,
-                    ph_fwd=ph_fwd, ph_bwd=ph_bwd, ph_diff=ph_diff,
+        term = dict(order=float(k), cos_nm=cos_nm, sin_nm=sin_nm, amp=amp,
+                    ph_fwd=ph_fwd, ph_bwd=ph_bwd, ph_diff=ph_diff)
+        all_terms.append(term)
+        if amp >= 0.025 and ph_diff <= 55.0:
+            if amp > max_amp:
+                scale = max_amp / amp
+                term["cos_nm"] *= scale
+                term["sin_nm"] *= scale
+                term["amp"] = max_amp
+            accepted_terms.append(term)
+
+    accepted_terms.sort(key=lambda t: t["amp"], reverse=True)
+    if not accepted_terms:
+        top = max(all_terms, key=lambda t: t["amp"])
+        reason = "幅值过小" if top["amp"] < 0.025 else "正反向相位不一致"
+        return dict(order=top["order"], cos_nm=0.0, sin_nm=0.0, amp=0.0, r2=0.0,
+                    ph_fwd=top["ph_fwd"], ph_bwd=top["ph_bwd"], ph_diff=top["ph_diff"],
                     rmse_before=float(np.sqrt(np.mean(r_base**2))),
-                    rmse_after=float(np.sqrt(np.mean(r_after**2))))
-        if best is None or cand["r2"] > best["r2"]:
-            best = cand
+                    rmse_after=float(np.sqrt(np.mean(r_base**2))),
+                    extra=[], accepted=False, reason=reason)
 
-    accepted = best["amp"] >= 0.03 and best["r2"] >= 0.15 and best["ph_diff"] <= 55.0
-    if accepted and best["amp"] > max_amp:
-        scale = max_amp / best["amp"]
-        best["cos_nm"] *= scale
-        best["sin_nm"] *= scale
-        best["amp"] = max_amp
-    if not accepted:
-        reason = "幅值过小" if best["amp"] < 0.03 else ("信噪比低" if best["r2"] < 0.15 else "正反向相位不一致")
-        best.update(cos_nm=0.0, sin_nm=0.0, amp=0.0, accepted=False, reason=reason)
-    else:
-        best.update(accepted=True, reason="ok")
-    return best
+    pred = np.zeros_like(rm)
+    for t in accepted_terms:
+        pred += t["cos_nm"] * np.cos(t["order"] * qm) + t["sin_nm"] * np.sin(t["order"] * qm)
+    r_after = r_base - pred
+    r2 = 1.0 - float(np.sum(r_after**2)) / max(ss_tot, 1e-12)
+    primary = accepted_terms[0]
+    extras = [
+        {"harmonic_order": float(t["order"]), "cos_nm": round(t["cos_nm"], 6), "sin_nm": round(t["sin_nm"], 6)}
+        for t in accepted_terms[1:]
+    ]
+    return dict(
+        order=primary["order"], cos_nm=primary["cos_nm"], sin_nm=primary["sin_nm"], amp=primary["amp"],
+        ph_fwd=primary["ph_fwd"], ph_bwd=primary["ph_bwd"], ph_diff=primary["ph_diff"],
+        r2=r2, rmse_before=float(np.sqrt(np.mean(r_base**2))), rmse_after=float(np.sqrt(np.mean(r_after**2))),
+        extra=extras, accepted=True, reason="ok",
+    )
 
 
-def _write_ripple_yaml(dynamics_yaml: Path, results):
+def _write_ripple_yaml(dynamics_yaml: Path, results_by_joint):
     backup = dynamics_yaml.with_suffix(dynamics_yaml.suffix + ".bak")
     if not backup.exists():
         copyfile(dynamics_yaml, backup)
         print(f"已备份原文件 / Backed up original YAML: {backup}", flush=True)
     raw = yaml.safe_load(dynamics_yaml.read_text())
-    for row, res in zip(raw["joints"], results):
+    for j, row in enumerate(raw["joints"]):
+        if j not in results_by_joint:
+            continue
+        res = results_by_joint[j]
         row["torque_offset_nm"] = 0.0
-        row["torque_ripple"] = {
+        entry = {
             "harmonic_order": float(res["order"]),
             "cos_nm": round(float(res["cos_nm"]), 6),
             "sin_nm": round(float(res["sin_nm"]), 6),
         }
+        if res.get("extra"):
+            entry["extra"] = res["extra"]
+        row["torque_ripple"] = entry
     dynamics_yaml.write_text(yaml.safe_dump(raw, sort_keys=False))
-    print(f"已写入单机谐波齿槽参数 / Saved torque_ripple to: {dynamics_yaml}", flush=True)
+    print(f"已写入单机多谐波齿槽参数 / Saved torque_ripple to: {dynamics_yaml}", flush=True)
 
 
 def _check_offline(arm, q_base, amps_rad):
@@ -142,6 +168,8 @@ def main(argv=None):
                         help="RS 动力学配置 / RS dynamics YAML (default: rebotarm_rs_dynamics.yaml)")
     parser.add_argument("--speed-deg-s", type=float, default=6.0, metavar="DEG/S",
                         help="标定慢速扫动速度（建议 5~8°/s，避开共振） / Slow sweep speed (default: 6)")
+    parser.add_argument("--joints", nargs="+", type=int, choices=[1, 2, 3, 4, 5, 6], default=[1, 2, 3, 4, 5, 6],
+                        help="要标定的关节编号，例如 --joints 3 4（默认全部 1 2 3 4 5 6）")
     parser.add_argument("--dry-run", action="store_true",
                         help="仅标定并打印结果，不修改 joint_dynamics.yaml")
     parser.add_argument("--check-only", action="store_true",
@@ -225,24 +253,21 @@ def main(argv=None):
                 return 1
             q_anchor = policy._policy.reference.copy()
 
-            results = []
-            for j in range(6):
+            results_by_joint = {}
+            for j_num in args.joints:
+                j = j_num - 1
                 amp = amps_rad[j]
                 q_lo = q_anchor.copy(); q_lo[j] -= amp
                 q_hi = q_anchor.copy(); q_hi[j] += amp
-                print(f"\n[J{j + 1}/6] 双向慢速扫动 ±{SWEEP_AMP_DEG[j]:g}° ({args.speed_deg_s:g}°/s)...", flush=True)
-                # Move quickly to start edge q_lo
+                print(f"\n[J{j_num}/6] 双向慢速扫动 ±{SWEEP_AMP_DEG[j]:g}° ({args.speed_deg_s:g}°/s)...", flush=True)
                 if not policy.follow_joint_trajectory(np.linspace(q_anchor, q_lo, 20), speed=move_speed):
                     return 1
-                # Forward slow sweep q_lo -> q_hi
                 ok1, q1, dq1, t1, g1 = _run_and_record(np.linspace(q_lo, q_hi, 40), j, sweep_speed)
                 if not ok1:
                     return 1
-                # Backward slow sweep q_hi -> q_lo
                 ok2, q2, dq2, t2, g2 = _run_and_record(np.linspace(q_hi, q_lo, 40), j, sweep_speed)
                 if not ok2:
                     return 1
-                # Return quickly to anchor
                 if not policy.follow_joint_trajectory(np.linspace(q_lo, q_anchor, 20), speed=move_speed):
                     return 1
 
@@ -250,24 +275,32 @@ def main(argv=None):
                 dq_all = np.concatenate([dq1, dq2])
                 res_all = np.concatenate([t1 - g1, t2 - g2])
                 fit = _fit_joint_harmonic(q_all, dq_all, res_all, CANDIDATE_ORDERS[j], MAX_RIPPLE_AMP_NM[j])
-                results.append(fit)
+                results_by_joint[j] = fit
                 tag = "生效/OK" if fit["accepted"] else f"置零/Skip ({fit['reason']})"
-                print(f"  J{j + 1}: k={fit['order']:5.1f} · amp={fit['amp']:.3f} Nm "
-                      f"(cos={fit['cos_nm']:+.4f}, sin={fit['sin_nm']:+.4f}) · "
+                extra_s = ""
+                if fit.get("extra"):
+                    extra_s = " + " + ", ".join(
+                        f"k={e['harmonic_order']:g}({np.hypot(e['cos_nm'], e['sin_nm']):.3f}Nm)"
+                        for e in fit["extra"]
+                    )
+                print(f"  J{j_num}: k={fit['order']:5.1f} · amp={fit['amp']:.3f} Nm "
+                      f"(cos={fit['cos_nm']:+.4f}, sin={fit['sin_nm']:+.4f}){extra_s} · "
                       f"R²={fit['r2']:.2f} · rmse {fit.get('rmse_before', 0.):.3f}→{fit.get('rmse_after', 0.):.3f} Nm · "
                       f"ph(fwd={fit['ph_fwd']:+.0f}°, bwd={fit['ph_bwd']:+.0f}°, Δ={fit['ph_diff']:.0f}°) · {tag}",
                       flush=True)
 
             print("\n=== 标定结果汇总 / Calibration Summary ===", flush=True)
-            for j, fit in enumerate(results, 1):
-                print(f"  joint{j}: order={fit['order']:5.1f}  cos_nm={fit['cos_nm']:+.6f}  sin_nm={fit['sin_nm']:+.6f}  "
-                      f"(amp={fit['amp']:.3f} Nm, R²={fit['r2']:.2f})", flush=True)
+            for j in sorted(results_by_joint):
+                fit = results_by_joint[j]
+                ex = f" + {len(fit['extra'])} extra" if fit.get("extra") else ""
+                print(f"  joint{j + 1}: order={fit['order']:5.1f}  cos_nm={fit['cos_nm']:+.6f}  sin_nm={fit['sin_nm']:+.6f}  "
+                      f"(amp={fit['amp']:.3f} Nm{ex}, R²={fit['r2']:.2f})", flush=True)
 
             if args.dry_run:
                 print("\n(--dry-run 模式：未修改 YAML 文件)", flush=True)
             else:
-                _write_ripple_yaml(cfg.dynamics_yaml, results)
-                print("下次运行 rebotarm_rs_dynamics.yaml 将自动启用 full_dynamic_ripple 谐波前馈！", flush=True)
+                _write_ripple_yaml(cfg.dynamics_yaml, results_by_joint)
+                print("下次运行 rebotarm_rs_dynamics.yaml 将自动启用多谐波 full_dynamic_ripple 前馈！", flush=True)
 
             print("\n标定完成，正在安全回零 / Calibration finished, homing...", flush=True)
             return 0

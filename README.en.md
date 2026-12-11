@@ -72,7 +72,23 @@ After identification, stop the controller and replace the previous pair in [conf
 
 Use `--check-only` to load and validate the calibration files offline. In a hardware session, targets and homing work as in example 7. You can also pass `--config rebotarm_rs_dynamics.yaml` or `--config rebotarm_dm_dynamics.yaml` directly to example 7.
 
-To tune the RS MIT gains, edit `tracking_gains.kp` and `tracking_gains.kd` in J1–J6 order and restart. [RS dynamics profile](config/rebotarm_rs_dynamics.yaml) · [DM dynamics profile](config/rebotarm_dm_dynamics.yaml)
+RS MIT gains and low-speed smoothness parameters (`tracking_gains.kp/kd`, `friction_scale`, `ki_scale`, `ripple_scale`) are configured in [rebotarm_rs_dynamics.yaml](config/rebotarm_rs_dynamics.yaml) and take effect on restart. RS runs a **250 Hz fixed-phase, send-first MIT loop** to avoid 1 Mbps CAN saturation, with single-unit multi-harmonic cogging feedforward (`full_dynamic_ripple`) phase-locked to the extrapolated rotor angle. [RS dynamics profile](config/rebotarm_rs_dynamics.yaml) · [DM dynamics profile](config/rebotarm_dm_dynamics.yaml)
+
+**RS ripple calibration & continuous trajectory demos (examples 11–13)**
+
+```bash
+# Example 13: Single-unit multi-harmonic RS cogging ripple calibration (writes config/rs_calibration/joint_dynamics.yaml)
+.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --check-only
+.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --joints 1 2 3 4 5 6
+
+# Example 11: Six-axis continuous C2 spline TCP sweep (supports --max-joint-speed-deg-s, --axes, --log-csv)
+.venv-hardware/bin/python examples/11_tcp_6axis_sweep.py --max-joint-speed-deg-s 15 --axes x z --repeats-per-axis 1
+
+# Example 12: Continuous TCP-pivot orientation & cone-orbit demo
+.venv-hardware/bin/python examples/12_tcp_point_orbit.py
+```
+
+See the full engineering roadmap and hardware measurements in [Development notes & technical roadmap](docs/development-notes.en.md#technical-roadmap-and-hardware-optimization).
 
 ### DM position–velocity control
 
@@ -86,13 +102,13 @@ DM accepts J2 zero-position readings up to +2° by default. The initial hold tar
 
 ### Hand guiding with gravity compensation
 
-Example 9 starts a separate MIT session for either arm and computes the joint gravity torques `g(q)` from the six measured angles and sends them as MIT feedforward. Feedback and gravity torques update at 30 Hz. Both profiles send MIT commands at 500 Hz by default. Support the unloaded arm at startup. After taking over at the measured pose, the controller blends from holding gains to compliant gains over 0.5 s. The joint references then follow the arm as you guide it by hand. Compensation depends on the model and load. Support the arm and keep its path clear. [Example code](examples/9_gravity_compensation.py) · [Seeed reference implementation](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/gravity_compensation.py)
+Example 9 starts a separate MIT session for either arm and computes the joint gravity torques `g(q)` from the six measured angles and sends them as MIT feedforward. Feedback and gravity torques update at 30 Hz. MIT commands stream at 250 Hz by default on RS and 500 Hz on DM. Support the unloaded arm at startup. After taking over at the measured pose, the controller blends from holding gains to compliant gains over 0.5 s. The joint references then follow the arm as you guide it by hand. Compensation depends on the model and load. Support the arm and keep its path clear. [Example code](examples/9_gravity_compensation.py) · [Seeed reference implementation](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/gravity_compensation.py)
 
 ```bash
 .venv-hardware/bin/python examples/9_gravity_compensation.py --config rebotarm_rs_dynamics.yaml
 ```
 
-Enter `tau` to show the six model feedforward torques in N·m, `hold` to hold the current posture, or `guide` to resume hand guiding. With the arm still and the return path clear, enter `q` to park the selected arm at a reference speed of up to 15°/s per joint and disable after settling. Hand guiding uses the compliance gains under `gravity_compensation` in the base device profile. Holding restores the selected profile’s per-joint MIT gains. To use the calibrated DM gravity model from [config/dm_calibration/](config/dm_calibration/) and MIT holding gains on DM, install the feedforward dependency and pass `--config rebotarm_dm_dynamics.yaml` to example 9.
+Enter `tau` to show the six model feedforward torques in N·m, `hold` to hold the current posture, or `guide` to resume hand guiding. With the arm still and the return path clear, enter `q` to park the selected arm (examples default to a 45°/s per-joint homing cap) and disable after settling. Hand guiding uses the compliance gains under `gravity_compensation` in the base device profile. Holding restores the selected profile’s per-joint MIT gains. To use the calibrated DM gravity model from [config/dm_calibration/](config/dm_calibration/) and MIT holding gains on DM, install the feedforward dependency and pass `--config rebotarm_dm_dynamics.yaml` to example 9.
 
 Hand guiding and stationary hold use the measured joint angles directly. On `q`, the controller plans the return within the URDF joint ranges. If the measured pose is outside the homing range, the controller holds it and reports the reason.
 
