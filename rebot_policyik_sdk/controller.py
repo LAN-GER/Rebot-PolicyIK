@@ -714,13 +714,24 @@ class PolicyIK:
         # transfer to the next waypoint and policy inference require new feedback.
         if motion.traversing and not sending and motion.goal is not None:
             motion.segment.pace_from_feedback(self._previous_q, self._feedback_dt())
-        if motion.traversing != sending or motion.done:
+        if motion.done:
             return
         if sending:
-            motion.stream_path(interval, self._previous_q, self._velocity)
+            if motion.traversing:
+                motion.stream_path(interval, self._previous_q, self._velocity)
+            elif getattr(motion, "fine_streaming", False):
+                motion.stream_fine(interval, self._previous_q, self._velocity)
+            return
+        if motion.traversing:
+            return
+        if isinstance(motion, PlannedMotion):
+            motion.advance(interval, stamp, self._previous_q, self._velocity, self._xyz, self._rotation,
+                           0. if motion is self._home else self._tolerance,
+                           motor_velocity=self._motor_velocity, interpolate_fine=True)
         else:
             motion.advance(interval, stamp, self._previous_q, self._velocity, self._xyz, self._rotation,
-                           0. if motion is self._home else self._tolerance, motor_velocity=self._motor_velocity)
+                           0. if motion is self._home else self._tolerance,
+                           motor_velocity=self._motor_velocity)
         if motion.done and motion is not self._home:
             self._goal, self._reached = None, True
             self._changed.notify_all()
@@ -729,8 +740,11 @@ class PolicyIK:
         motion = self._home
         if motion is None and self._goal is not None:
             motion = self._motion
-        if motion is not None and not motion.done and motion.traversing:
-            return motion.segment.derivatives()
+        if motion is not None and not motion.done:
+            if motion.traversing:
+                return motion.segment.derivatives()
+            if getattr(motion, "fine_streaming", False):
+                return motion.fine_velocity, np.zeros(6)
         return np.zeros(6), np.zeros(6)
 
     def _send_tick(self, last_send, send_period, read_due, epoch):
@@ -741,7 +755,9 @@ class PolicyIK:
                     and self._hold_reason is None):
                 velocity, acceleration = self._tracking_derivatives()
                 motion = self._home if self._home is not None else (self._motion if self._goal is not None else None)
-                q_ff = self._policy.reference if (motion is not None and not motion.done and motion.traversing) else self._previous_q
+                smooth_ff = (motion is not None and not motion.done
+                             and (motion.traversing or getattr(motion, "fine_streaming", False)))
+                q_ff = self._policy.reference if smooth_ff else self._previous_q
                 tau = self._policy.tracking_torque(q_ff, self._policy.reference, velocity, acceleration)
                 self._bus.send(self._policy.reference, tau, self._stamp,
                                velocity=np.clip(velocity, -1.5, 1.5))

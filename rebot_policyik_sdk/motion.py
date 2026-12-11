@@ -12,7 +12,7 @@ from .workspace import workspace_excludes
 
 
 FINE_REGION = .006  # metres, also applied to the weighted rotation error
-FINE_RESPONSE_TIME = .25  # seconds over which to apply a measured task-space residual
+FINE_RESPONSE_TIME = .30  # seconds over which to apply a measured task-space residual
 ORIENTATION_TOLERANCE = np.deg2rad(1.)
 ARRIVAL_SPEED = .025  # rad/s per joint for measured arrival
 WAYPOINT_TOLERANCE = .002  # rad per joint
@@ -228,6 +228,11 @@ class PlannedMotion:
         self.goal_hold_since = None
         self.goal_hold_interruptions = Counter()
         self.fine = self.done = False
+        self._fine_start = None
+        self._fine_target = None
+        self._fine_elapsed = 0.
+        self._fine_duration = CONTROL_DT
+        self.fine_velocity = np.zeros(6)
         self.waypoints = list(path)
         self.has_start_bridge = not np.array_equal(path[0], policy.reference)
         if not self.has_start_bridge:
@@ -250,6 +255,29 @@ class PlannedMotion:
     @property
     def traversing(self):
         return not self.fine and self.segment.elapsed < self.segment.duration
+
+    @property
+    def fine_streaming(self):
+        return self.fine and self._fine_target is not None and self._fine_elapsed < self._fine_duration
+
+    def stream_fine(self, interval, q, velocity):
+        """Smoothly interpolate a 30 Hz fine-refinement step across 250/500 Hz send ticks."""
+        if not self.fine_streaming:
+            self.fine_velocity.fill(0.)
+            return
+        dt = min(interval, self._fine_duration - self._fine_elapsed)
+        self._fine_elapsed += dt
+        u = min(1., self._fine_elapsed / self._fine_duration)
+        candidate = self._fine_start + u * (self._fine_target - self._fine_start)
+        self.geometry.check_step(q, self.policy.reference, candidate, velocity)
+        self.policy.reference = candidate
+        if self._fine_elapsed >= self._fine_duration:
+            self.fine_velocity.fill(0.)
+
+    def _clear_fine_ramp(self):
+        self._fine_start = self._fine_target = None
+        self._fine_elapsed = 0.
+        self.fine_velocity.fill(0.)
 
     def stream_path(self, interval, q, velocity):
         """Send-side sampling of the planned edge. Only fresh feedback can finish a waypoint."""
@@ -303,7 +331,8 @@ class PlannedMotion:
         self.done = stamp - self.goal_hold_since >= GOAL_DWELL
         return True
 
-    def advance(self, interval, stamp, q, velocity, position, rotation, tolerance=0., *, motor_velocity=None):
+    def advance(self, interval, stamp, q, velocity, position, rotation, tolerance=0., *,
+                motor_velocity=None, interpolate_fine=False):
         if self.done:
             return
         policy, guard = self.policy, self.geometry
@@ -312,6 +341,7 @@ class PlannedMotion:
                                and self.segment.elapsed >= self.segment.duration)
         if (self.fine or last_reference_sent) and self._hold_goal(
                 interval, stamp, q, velocity, position, rotation, tolerance):
+            self._clear_fine_ramp()
             return
         if self.fine:
             distance = np.linalg.norm(position - self.goal)
@@ -337,14 +367,15 @@ class PlannedMotion:
                 raise RefinementStalled("PolicyIK proposal exceeds the fine-control step limit")
             guard.guard.tcp_at(q)
             jac = guard.guard.task_jacobian(angular is not None)
+            share = dt / FINE_RESPONSE_TIME
             if angular is not None:
-                # Preserve the learned translational step while correcting its predicted rotation.
-                residual = np.r_[np.zeros(3), .25 * ROTATION_WEIGHT * angular - jac[3:] @ step]
-                step += jac.T @ np.linalg.solve(jac @ jac.T + .01**2 * np.eye(6), residual)
+                # For 6D pose refinement, move straight along the measured position/orientation residual
+                # rather than letting the free-orientation PPO proposal kick the wrist sideways.
+                desired_task = share * np.r_[self.goal - position, ROTATION_WEIGHT * angular]
+                step = jac.T @ np.linalg.solve(jac @ jac.T + .01**2 * np.eye(6), desired_task)
             # The encoder residual includes motion the drives have yet to follow.
             # Bound the predicted translation and rotation of each new correction.
             task_step = jac @ step
-            share = dt / FINE_RESPONSE_TIME
             scale = max(1., np.max(np.abs(step)) / bound,
                         np.linalg.norm(task_step[:3]) / (share * max(distance, tolerance)))
             if angular is not None:
@@ -358,9 +389,17 @@ class PlannedMotion:
                 candidate = previous + fraction * step
                 self._check_fine_reference(candidate)
             policy.last_action = (candidate - previous) / reference_step_limit(distance)
+            guard.check_step(q, previous, candidate, velocity)
+            if interpolate_fine:
+                self._fine_start = previous
+                self._fine_target = candidate
+                self._fine_elapsed = 0.
+                self._fine_duration = CONTROL_DT
+                self.fine_velocity = (candidate - previous) / CONTROL_DT
+                return
         else:
             candidate = self.segment.advance(interval, stamp, q, velocity)
-        guard.check_step(q, previous, candidate, velocity)
+            guard.check_step(q, previous, candidate, velocity)
         policy.reference = candidate
         # The first optional bridge slews the previous command to the
         # measured planning origin. It isn't a physical waypoint to reacquire.

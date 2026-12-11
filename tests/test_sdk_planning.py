@@ -564,3 +564,37 @@ class HardwarePaths(unittest.TestCase):
         bad[len(bad) // 2, 1] = 4.0  # Outside joint limits
         with self.assertRaises(MotionRejected):
             arm.follow_joint_trajectory(bad, speed=np.deg2rad(30.))
+
+    def test_fine_refinement_interpolates_smoothly_and_moves_straight_in_6d(self):
+        arm = self.arm
+        g, p = arm._geometry, arm._policy
+        goal = np.array([.3, 0., .5])
+        rotation = np.eye(3)
+        _, q_goal = g.plan(np.zeros(6), goal, .001, rotation=rotation)
+        # Start 2 mm away in Z with exact target orientation.
+        _, q_start = g.plan(q_goal, goal - [0., 0., .002], .0005, rotation=rotation)
+        p.reset(q_start)
+        motion = PlannedMotion(g, p, [q_start, q_start], np.deg2rad(20.), goal, rotation,
+                               fine_speed=np.deg2rad(15.))
+        motion.fine = True
+        pos, rot, _ = p.fk(q_start)
+        motion.advance(CONTROL_DT, 1.0, q_start, np.zeros(6), pos, rot, tolerance=.0005, interpolate_fine=True)
+        self.assertTrue(motion.fine_streaming)
+        self.assertGreater(np.max(np.abs(motion.fine_velocity)), 0.)
+        # Reference stays at q_start until streamed across fine ticks (no instant 30 Hz jump).
+        np.testing.assert_allclose(p.reference, q_start, atol=1e-12)
+        prev = p.reference.copy()
+        max_tick_step = 0.
+        for _ in range(9):
+            motion.stream_fine(.004, q_start, np.zeros(6))
+            max_tick_step = max(max_tick_step, float(np.max(np.abs(p.reference - prev))))
+            prev = p.reference.copy()
+        self.assertFalse(motion.fine_streaming)
+        total_step = float(np.max(np.abs(p.reference - q_start)))
+        self.assertGreater(total_step, 0.)
+        self.assertLess(max_tick_step, total_step * .25)
+        # Predicted TCP moved straight along +Z with negligible lateral X/Y drift.
+        new_pos, _, _ = p.fk(p.reference)
+        delta_xyz = new_pos - pos
+        self.assertGreater(delta_xyz[2], 0.)
+        self.assertLess(np.hypot(delta_xyz[0], delta_xyz[1]), 0.1 * delta_xyz[2])

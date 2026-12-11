@@ -26,7 +26,7 @@ from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/rebotarm_rs_dynamics.yaml"
 MAX_JOINT_SPEED_DEG_S = 90.
-DEFAULT_SPEED_DEG_S = 65.
+DEFAULT_SPEED_DEG_S = 90.
 FINE_SPEED_DEG_S = 15.
 HOME_SPEED_DEG_S = 45.
 
@@ -71,6 +71,7 @@ def _solve_pose_sequence(policy, geometry, q_start, poses):
     for xyz, rpy in poses:
         q_cur = _solve_pose_ik(policy, q_cur, np.asarray(xyz, dtype=float), rpy, low, high)
         knots.append(q_cur.copy())
+    knots[-1] = q_start.copy()
     return np.asarray(knots, dtype=float)
 
 
@@ -97,12 +98,13 @@ def _spiral_cone_poses(point_xyz, base_rpy, tilt_rad, loops, samples_per_loop):
     return poses
 
 
-def _single_axis_pivot_poses(point_xyz, base_rpy, axis, amp, samples=40):
+def _single_axis_pivot_poses(point_xyz, base_rpy, axis, amp, repeats=2, samples_per_repeat=36):
     px, py, pz = point_xyz
     br, bp, by = base_rpy
     poses = []
-    for k in range(1, samples + 1):
-        ang = amp * sin(2.0 * pi * k / samples)
+    total = repeats * samples_per_repeat
+    for k in range(1, total + 1):
+        ang = amp * sin(2.0 * pi * k / samples_per_repeat)
         rpy = [br, bp, by]
         rpy[axis] += ang
         poses.append(((px, py, pz), tuple(rpy)))
@@ -138,15 +140,15 @@ def _build_trajectories(policy, geometry, q_center, point_xyz, base_rpy, *,
     trajs = []
     if mode in ("pivot", "both"):
         cone_poses = _spiral_cone_poses(point_xyz, base_rpy, tilt_rad, loops, samples_per_loop)
-        trajs.append(("CONE 360°", _solve_pose_sequence(policy, geometry, q_center, cone_poses)))
-        for label, axis, amp in (("PIVOT PITCH", 1, tilt_rad), ("PIVOT YAW", 2, tilt_rad), ("PIVOT ROLL", 0, roll_rad)):
-            axis_poses = _single_axis_pivot_poses(point_xyz, base_rpy, axis, amp)
+        trajs.append((f"CONE×{loops}", _solve_pose_sequence(policy, geometry, q_center, cone_poses)))
+        for label, axis, amp in ((f"PITCH×{loops}", 1, tilt_rad), (f"YAW×{loops}", 2, tilt_rad), (f"ROLL×{loops}", 0, roll_rad)):
+            axis_poses = _single_axis_pivot_poses(point_xyz, base_rpy, axis, amp, repeats=loops)
             trajs.append((label, _solve_pose_sequence(policy, geometry, q_center, axis_poses)))
     if mode in ("circle", "both"):
         yz_poses = _spiral_circle_poses(point_xyz, base_rpy, "YZ", radius, loops, samples_per_loop)
-        trajs.append(("CIRCLE YZ", _solve_pose_sequence(policy, geometry, q_center, yz_poses)))
+        trajs.append((f"CIRCLE-YZ×{loops}", _solve_pose_sequence(policy, geometry, q_center, yz_poses)))
         xy_poses = _spiral_circle_poses(point_xyz, base_rpy, "XY", radius, loops, samples_per_loop)
-        trajs.append(("CIRCLE XY", _solve_pose_sequence(policy, geometry, q_center, xy_poses)))
+        trajs.append((f"CIRCLE-XY×{loops}", _solve_pose_sequence(policy, geometry, q_center, xy_poses)))
     return trajs
 
 
@@ -173,9 +175,9 @@ def _check_offline(arm, point_xyz, base_rpy, *, mode, tilt_rad, roll_rad, radius
             qu = np.asarray(motion.segment.spline(u), dtype=float)
             if not planner.valid(qu):
                 raise MotionRejected(f"{name} 样条中段碰撞或超限")
-            if name.startswith(("CONE", "PIVOT")):
+            if name.startswith(("CONE", "PITCH", "YAW", "ROLL")):
                 max_tcp_mm = max(max_tcp_mm, float(np.linalg.norm(policy.fk(qu)[0] - point_xyz) * 1000.0))
-        extra = f" · 最大定点偏移 {max_tcp_mm:.2f} mm" if name.startswith(("CONE", "PIVOT")) else ""
+        extra = f" · 最大定点偏移 {max_tcp_mm:.2f} mm" if name.startswith(("CONE", "PITCH", "YAW", "ROLL")) else ""
         print(f"  [{name:14s}] knots={len(knots):3d} · dur={motion.segment.duration:.2f} s{extra}", flush=True)
     print(f"离线连续轨迹规划通过 / Offline continuous planning passed · 目标点/Point {point_xyz}", flush=True)
 
@@ -309,8 +311,8 @@ def main(argv=None):
                       f"pos_err {report.get('position_error_mm', 0.):.2f} mm · "
                       f"rot_err {report.get('rotation_error_deg', 0.):.2f}°", flush=True)
 
-                # Build continuous trajectories from the exact settled center joint angles
-                q_center = np.asarray(policy.get_joint_positions(), dtype=float)
+                # Build continuous trajectories from the exact settled center reference
+                q_center = policy._policy.reference.copy()
                 trajs = _build_trajectories(
                     policy._policy, policy._geometry, q_center, point_xyz, base_rpy,
                     mode=args.mode, tilt_rad=radians(args.tilt_deg), roll_rad=radians(args.roll_deg),

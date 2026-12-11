@@ -1,9 +1,9 @@
-"""围绕指定 TCP 中心做 X/Y/Z/Roll/Pitch/Yaw 六轴大行程平滑往复运动，用于观察跟踪与稳定效果。
-Smoothly sweep TCP back and forth along X, Y, Z, Roll, Pitch, Yaw around (0.3, 0, 0.5).
+"""围绕指定 TCP 中心做 X/Y/Z/Roll/Pitch/Yaw 六轴连续平滑往复运动（C2 样条流式执行），用于观察跟踪与稳定效果。
+Continuously sweep TCP back and forth along X, Y, Z, Roll, Pitch, Yaw around (0.3, 0, 0.5) using C2 splines.
 """
 
 import csv
-from math import isfinite, radians
+from math import isfinite, pi, radians, sin
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic, sleep
@@ -15,54 +15,83 @@ from rebot_policyik_sdk import MotionRejected
 from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli, short_reason
 from rebot_policyik_sdk.console import print_device, print_motion_report, run_console_session
+from rebot_policyik_sdk.motion import ContinuousTrajectoryMotion
 from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/rebotarm_rs_dynamics.yaml"
 AXES = ("x", "y", "z", "roll", "pitch", "yaw")
 MAX_JOINT_SPEED_DEG_S = 90.
-DEFAULT_SPEED_DEG_S = 90.
+DEFAULT_SPEED_DEG_S = 45.
 FINE_SPEED_DEG_S = 15.
 HOME_SPEED_DEG_S = 45.
 
 
-def _build_steps(center_xyz, center_rpy, pos_amp, rot_amps, axes, repeats=2):
-    cx, cy, cz = center_xyz
-    cr, cp, cyaw = center_rpy
-    center = (cx, cy, cz, cr, cp, cyaw)
+def _solve_pose_ik(policy, q_seed, xyz, rpy, low, high, *, max_iter=80):
+    """Damped least-squares continuous IK seeded from q_seed to avoid branch flips."""
+    model = policy.model
+    data = model.createData()
+    frame_id = model.getFrameId(policy.frame)
+    R_des = pin.rpy.rpyToMatrix(*rpy)
+    q = np.clip(np.asarray(q_seed, dtype=float).copy(), low, high)
+    for _ in range(max_iter):
+        q_full = policy.model_q(q)
+        pin.forwardKinematics(model, data, q_full)
+        pin.updateFramePlacements(model, data)
+        oMf = data.oMf[frame_id]
+        ep = xyz - oMf.translation
+        er = pin.log3(R_des @ oMf.rotation.T)
+        if np.linalg.norm(ep) < 1e-5 and np.linalg.norm(er) < 1e-4:
+            return q
+        J = pin.computeFrameJacobian(model, data, q_full, frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)[:, :6]
+        err = np.r_[ep, er]
+        dq = J.T @ np.linalg.solve(J @ J.T + 1e-4 * np.eye(6), err)
+        step_norm = np.max(np.abs(dq))
+        if step_norm > 0.2:
+            dq *= 0.2 / step_norm
+        q = np.clip(q + dq, low, high)
+    q_full = policy.model_q(q)
+    pin.framesForwardKinematics(model, data, q_full)
+    oMf = data.oMf[frame_id]
+    pos_err = float(np.linalg.norm(xyz - oMf.translation))
+    rot_err = float(np.linalg.norm(pin.log3(R_des @ oMf.rotation.T)))
+    if pos_err > 1e-3 or rot_err > np.deg2rad(0.5):
+        raise MotionRejected(f"连续轨迹 IK 无法收敛 (pos={pos_err*1000:.2f} mm, rot={np.rad2deg(rot_err):.2f}°)")
+    return q
+
+
+def _build_axis_trajectories(policy, geometry, q_center, center_xyz, center_rpy,
+                             pos_amp, rot_amps, axes, repeats=2, samples_per_repeat=36):
     amps = {
         "x": pos_amp, "y": pos_amp, "z": pos_amp,
         "roll": rot_amps[0], "pitch": rot_amps[1], "yaw": rot_amps[2],
     }
     axis_index = {name: i for i, name in enumerate(AXES)}
-    steps = []
+    low, high = geometry.ik_low, geometry.ik_high
+    trajs = []
     for axis in axes:
         idx = axis_index[axis]
         amp = amps[axis]
-        pos_pose = list(center)
-        neg_pose = list(center)
-        pos_pose[idx] += amp
-        neg_pose[idx] -= amp
-        label = axis.upper()
-        for rep in range(1, repeats + 1):
-            suffix = f"#{rep}" if repeats > 1 else ""
-            steps.append((f"+{label}{suffix}", tuple(pos_pose)))
-            steps.append((f"-{label}{suffix}", tuple(neg_pose)))
-        steps.append((f"center({label})", center))
-    return center, steps
+        q_cur = q_center.copy()
+        knots = [q_cur.copy()]
+        total_samples = repeats * samples_per_repeat
+        for k in range(1, total_samples + 1):
+            offset = amp * sin(2.0 * pi * k / samples_per_repeat)
+            xyz = list(center_xyz)
+            rpy = list(center_rpy)
+            if idx < 3:
+                xyz[idx] += offset
+            else:
+                rpy[idx - 3] += offset
+            q_cur = _solve_pose_ik(policy, q_cur, np.asarray(xyz, dtype=float), tuple(rpy), low, high)
+            knots.append(q_cur.copy())
+        # Close smoothly back to exact q_center
+        knots[-1] = q_center.copy()
+        trajs.append((f"{axis.upper()}×{repeats}", np.asarray(knots, dtype=float)))
+    return trajs
 
 
-def _run_step(policy, label, pose, *, tolerance, timeout, hold_s, details, stats):
-    report = {}
-    error = None
-    try:
-        reached = policy.move_to_pose(*pose, tolerance=tolerance, timeout=timeout, diagnostics=report)
-    except MotionRejected as exc:
-        reached = False
-        error = str(exc)
-    else:
-        if not reached:
-            error = "目标超时"
+def _print_result(policy, label, reached, error, report, *, details, stats):
     status = "ok" if reached else f"failed ({short_reason(error or 'unknown')})"
     pos_err = report.get("position_error_mm")
     rot_err = report.get("rotation_error_deg")
@@ -100,19 +129,29 @@ def _run_step(policy, label, pose, *, tolerance, timeout, hold_s, details, stats
             stats["max_rot_deg"] = max(stats["max_rot_deg"], rot_err)
         if track:
             stats["max_track_deg"] = max(stats["max_track_deg"], max(abs(v) for v in track))
-    if hold_s > 0:
-        sleep(hold_s)
-    return reached
 
 
-def _check_offline(arm, center, steps, tolerance):
+def _check_offline(arm, center_xyz, center_rpy, pos_amp, rot_amps, axes, repeats, tolerance, speed_rad):
+    policy = arm.policy._policy
     geometry = arm.policy._geometry
     start = np.deg2rad([0, 80, 75, 0, 0, 0] if arm.policy.hardware_config.arm == "rs" else [0, -80, -75, 0, 0, 0])
-    _, q_center = geometry.plan(start, np.asarray(center[:3]), tolerance, None, pin.rpy.rpyToMatrix(*center[3:]))
-    q_cur = q_center
-    for _, pose in steps:
-        _, q_cur = geometry.plan(q_cur, np.asarray(pose[:3]), tolerance, None, pin.rpy.rpyToMatrix(*pose[3:]))
-    print(f"离线规划通过 / Offline planning passed · 中心/Center {center[:3]} · 路点/Steps {len(steps) + 1}", flush=True)
+    _, q_center = geometry.plan(start, np.asarray(center_xyz), tolerance, None, pin.rpy.rpyToMatrix(*center_rpy))
+    trajs = _build_axis_trajectories(
+        policy, geometry, q_center, center_xyz, center_rpy, pos_amp, rot_amps, axes, repeats=repeats,
+    )
+    planner = geometry.planner
+    planner.sync()
+    for name, knots in trajs:
+        for a, b in zip(knots, knots[1:]):
+            if not planner.edge_valid(a, b):
+                raise MotionRejected(f"{name} 轨迹碰撞或超限")
+        goal, rot, _ = policy.fk(knots[-1])
+        motion = ContinuousTrajectoryMotion(geometry, policy, knots, speed_rad, goal, rot)
+        for u in np.linspace(0., 1., max(80, len(knots) * 2)):
+            if not planner.valid(np.asarray(motion.segment.spline(u), dtype=float)):
+                raise MotionRejected(f"{name} 样条中段碰撞或超限")
+        print(f"  [{name:10s}] knots={len(knots):3d} · dur={motion.segment.duration:.2f} s", flush=True)
+    print(f"离线连续轨迹规划通过 / Offline continuous planning passed · 中心/Center {center_xyz} · 轴数/Axes {len(trajs)}", flush=True)
 
 
 def main(argv=None):
@@ -138,16 +177,16 @@ def main(argv=None):
     parser.add_argument("--cycles", type=int, default=1,
                         help="往复轮数（0 为循环直到 Ctrl+C）/ Sweep cycles, 0 to loop until Ctrl+C (default: 1)")
     parser.add_argument("--hold-s", type=float, default=0.0,
-                        help="每个端点额外停顿秒数 / Extra pause at each endpoint in seconds (default: 0)")
+                        help="每轴结束额外停顿秒数 / Extra pause after each axis in seconds (default: 0)")
     parser.add_argument("--tolerance", type=float, default=0.002, metavar="M",
-                        help="到位位置容差 (m) / Arrival position tolerance in metres (default: 0.002)")
+                        help="中心点到位容差 (m) / Center arrival tolerance in metres (default: 0.002)")
     parser.add_argument("--max-joint-speed-deg-s", type=float, default=DEFAULT_SPEED_DEG_S, metavar="DEG/S",
                         help="每轴路径速度上限 / Joint speed limit (°/s, default: %(default)g)")
-    parser.add_argument("--timeout", type=float, default=20.0, help="单段目标时限 / Timeout per move (s)")
+    parser.add_argument("--timeout", type=float, default=20.0, help="单段中心点时限 / Timeout for center move (s)")
     parser.add_argument("--details", action="store_true", help="显示逐轴运动诊断 / Show detailed motion diagnostics")
     parser.add_argument("--log-csv", type=Path, default=None, metavar="PATH",
                         help="按 100 Hz 记录参考/实测角度、速度与力矩 CSV 用于抖动频谱分析")
-    parser.add_argument("--check-only", action="store_true", help="仅离线检查路径规划 / Plan all waypoints offline")
+    parser.add_argument("--check-only", action="store_true", help="仅离线检查路径规划 / Plan all trajectories offline")
     add_zero_tolerance_arguments(parser)
     args = parser.parse_args(argv)
     quiet_planner()
@@ -163,13 +202,13 @@ def main(argv=None):
     if not 0. < args.max_joint_speed_deg_s <= MAX_JOINT_SPEED_DEG_S:
         parser.error(f"--max-joint-speed-deg-s 有效范围 / Range: 0 < v ≤ {MAX_JOINT_SPEED_DEG_S:g}°/s")
 
+    center_xyz = tuple(args.center)
     center_rpy = tuple(radians(v) for v in args.center_rpy_deg)
     rot_amps = (radians(args.roll_amp_deg), radians(args.pitch_amp_deg), radians(args.yaw_amp_deg))
-    center, steps = _build_steps(tuple(args.center), center_rpy, args.pos_amp, rot_amps, args.axes,
-                                 repeats=args.repeats_per_axis)
+    speed_rad = radians(args.max_joint_speed_deg_s)
     fine_deg_s = min(args.max_joint_speed_deg_s, FINE_SPEED_DEG_S)
 
-    arm = RebotArm(args.config, max_joint_speed=radians(args.max_joint_speed_deg_s),
+    arm = RebotArm(args.config, max_joint_speed=speed_rad,
                    max_fine_speed=radians(fine_deg_s), max_home_speed=radians(HOME_SPEED_DEG_S),
                    j2_zero_tolerance_deg=args.j2_zero_tolerance_deg,
                    j3_zero_tolerance_deg=args.j3_zero_tolerance_deg)
@@ -179,12 +218,13 @@ def main(argv=None):
         print(f"DM · POS_VEL 位速控制 / Position–velocity control · {config.rate:g} Hz")
     elif config.rs_tracking:
         print(f"RS · {config.rs_tracking} · {config.rate:g} Hz · kp={[j.kp for j in config.joints]} kd={[j.kd for j in config.joints]}")
-    print(f"中心/Center XYZ={args.center} m  RPY={args.center_rpy_deg}° · "
+    print(f"中心/Center XYZ={args.center} m  RPY={args.center_rpy_deg}° · 连续 C2 样条 · "
           f"幅值/Amp XYZ ±{args.pos_amp*1000:.0f} mm · R/P/Y ±{args.roll_amp_deg:g}°/±{args.pitch_amp_deg:g}°/±{args.yaw_amp_deg:g}° · "
-          f"速度/Speed {args.max_joint_speed_deg_s:g}°/s", flush=True)
+          f"每轴 {args.repeats_per_axis} 次 · 速度/Speed {args.max_joint_speed_deg_s:g}°/s", flush=True)
 
     if args.check_only:
-        _check_offline(arm, center, steps, args.tolerance)
+        _check_offline(arm, center_xyz, center_rpy, args.pos_amp, rot_amps, args.axes,
+                       args.repeats_per_axis, args.tolerance, speed_rad)
         return 0
 
     policy = arm.policy
@@ -240,18 +280,46 @@ def main(argv=None):
             try:
                 print("\n移动到中心点 / Moving to center...", flush=True)
                 active_step[0] = "CENTER"
-                if not _run_step(policy, "CENTER", center, tolerance=args.tolerance, timeout=args.timeout,
-                                 hold_s=args.hold_s, details=args.details, stats=stats):
+                report = {}
+                error = None
+                try:
+                    reached = policy.move_to_pose(*center_xyz, *center_rpy, tolerance=args.tolerance,
+                                                  timeout=args.timeout, diagnostics=report)
+                except MotionRejected as exc:
+                    reached, error = False, str(exc)
+                else:
+                    if not reached:
+                        error = "目标超时"
+                _print_result(policy, "CENTER", reached, error, report, details=args.details, stats=stats)
+                if not reached:
                     return 1
+
+                # Pre-solve all continuous per-axis splines from the exact settled center reference.
+                q_center = policy._policy.reference.copy()
+                trajs = _build_axis_trajectories(
+                    policy._policy, policy._geometry, q_center, center_xyz, center_rpy,
+                    args.pos_amp, rot_amps, args.axes, repeats=args.repeats_per_axis,
+                )
+
                 cycle = 0
                 while args.cycles == 0 or cycle < args.cycles:
                     cycle += 1
                     tag = f"{cycle}/{args.cycles}" if args.cycles else f"{cycle}/∞"
                     print(f"\n--- 第 {tag} 轮 / Cycle {tag} (Ctrl+C 回零退出 / Ctrl+C to home and exit) ---", flush=True)
-                    for label, pose in steps:
+                    for label, knots in trajs:
                         active_step[0] = label
-                        _run_step(policy, label, pose, tolerance=args.tolerance, timeout=args.timeout,
-                                  hold_s=args.hold_s, details=args.details, stats=stats)
+                        rep = {}
+                        err = None
+                        try:
+                            ok = policy.follow_joint_trajectory(knots, speed=speed_rad, diagnostics=rep)
+                        except MotionRejected as exc:
+                            ok, err = False, str(exc)
+                        else:
+                            if not ok:
+                                err = "目标超时"
+                        _print_result(policy, label, ok, err, rep, details=args.details, stats=stats)
+                        if args.hold_s > 0:
+                            sleep(args.hold_s)
                 active_step[0] = "HOME"
                 print("\n测试完成，正在回零 / Sweep finished, homing...", flush=True)
                 return 0
