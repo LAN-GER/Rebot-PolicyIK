@@ -41,9 +41,10 @@ def resolve_tracking_mode(path, requested):
 
 
 class RSTracking:
-    def __init__(self, compensator, calibration, mode, *, ki_scale=1.):
+    def __init__(self, compensator, calibration, mode, *, ki_scale=1., ripple_scale=1.):
         self.compensator = compensator
         self.ki = KI * float(ki_scale)
+        self.ripple_scale = float(ripple_scale)
         self.unit_terms = None
         if mode == "full_dynamic_ripple":
             rows = _load_joint_rows(calibration)
@@ -71,8 +72,8 @@ class RSTracking:
 
     def torque(self, q, reference, velocity, acceleration):
         tau = self.compensator.compute(q, reference, velocity, acceleration)
-        if self.unit_terms is not None:
+        if self.unit_terms is not None and self.ripple_scale > 0.:
             offset, order, cosine, sine = self.unit_terms
             phase = order * reference
-            tau += offset + cosine * np.cos(phase) + sine * np.sin(phase)
+            tau += self.ripple_scale * (offset + cosine * np.cos(phase) + sine * np.sin(phase))
         return tau + self.integral

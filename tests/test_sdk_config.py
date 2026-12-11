@@ -114,7 +114,7 @@ class HardwareConfiguration(unittest.TestCase):
             copyfile(source.dynamics_yaml, params)
             cfg = load_config(selector)
             self.assertEqual((cfg.gravity_urdf, cfg.dynamics_yaml), (urdf, params))
-            self.assertEqual(cfg.rs_tracking, "full_dynamic")
+            self.assertEqual(cfg.rs_tracking, source.rs_tracking)
 
             raw = yaml.safe_load(params.read_text())
             for row in raw["joints"]:

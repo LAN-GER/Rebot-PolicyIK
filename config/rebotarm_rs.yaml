@@ -9,7 +9,7 @@ gravity_compensation: {kp: 15.0, kd: 0.1, transition_s: 0.5, tau_scale: [1.0, 1.
 joints:
   - {name: joint1, motor_id: 0x01, feedback_id: 0xFD, model: rs-06, kp: 135.0, kd: 10.5}
   - {name: joint2, motor_id: 0x02, feedback_id: 0xFD, model: rs-06, kp: 170.0, kd: 15.0}
-  - {name: joint3, motor_id: 0x03, feedback_id: 0xFD, model: rs-06, kp: 180.0, kd: 17.0}
-  - {name: joint4, motor_id: 0x04, feedback_id: 0xFD, model: rs-00, kp: 70.0,  kd: 4.8}
+  - {name: joint3, motor_id: 0x03, feedback_id: 0xFD, model: rs-06, kp: 180.0, kd: 20.0}
+  - {name: joint4, motor_id: 0x04, feedback_id: 0xFD, model: rs-00, kp: 85.0,  kd: 5.0}
   - {name: joint5, motor_id: 0x05, feedback_id: 0xFD, model: rs-00, kp: 90.0,  kd: 5.0}
   - {name: joint6, motor_id: 0x06, feedback_id: 0xFD, model: rs-00, kp: 85.0,  kd: 4.2}

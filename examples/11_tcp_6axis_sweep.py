@@ -22,7 +22,7 @@ from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/rebotarm_rs_dynamics.yaml"
 AXES = ("x", "y", "z", "roll", "pitch", "yaw")
 MAX_JOINT_SPEED_DEG_S = 90.
-DEFAULT_SPEED_DEG_S = 45.
+DEFAULT_SPEED_DEG_S = 25.
 FINE_SPEED_DEG_S = 15.
 HOME_SPEED_DEG_S = 45.
 

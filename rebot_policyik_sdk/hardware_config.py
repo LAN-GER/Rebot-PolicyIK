@@ -60,6 +60,7 @@ class HardwareConfig:
     home_tolerance_deg: float = 2.
     friction_scale: float = .5
     ki_scale: float = 1.
+    ripple_scale: float = 1.
 
     @property
     def actor(self):
@@ -104,6 +105,7 @@ def load_config(path=DEFAULT_CONFIG):
     tracking_gains = None
     friction_scale = None
     ki_scale = None
+    ripple_scale = None
     gravity_urdf = None
     calibration_dir = None
     while True:
@@ -123,6 +125,8 @@ def load_config(path=DEFAULT_CONFIG):
             friction_scale = raw["friction_scale"]
         if ki_scale is None and "ki_scale" in raw:
             ki_scale = raw["ki_scale"]
+        if ripple_scale is None and "ripple_scale" in raw:
+            ripple_scale = raw["ripple_scale"]
         if gravity_urdf is None and "gravity_urdf" in raw:
             gravity_urdf = (path.parent / raw["gravity_urdf"]).resolve()
         if calibration_dir is None and "calibration_dir" in raw:
@@ -229,6 +233,10 @@ def load_config(path=DEFAULT_CONFIG):
         ki_scale = 1.
     if type(ki_scale) not in (int, float) or not isfinite(ki_scale) or not 0. <= ki_scale <= 2.:
         raise ValueError("ki_scale must be a finite number in [0, 2]")
+    if ripple_scale is None:
+        ripple_scale = 1.
+    if type(ripple_scale) not in (int, float) or not isfinite(ripple_scale) or not 0. <= ripple_scale <= 1.:
+        raise ValueError("ripple_scale must be a finite number in [0, 1]")
     return HardwareConfig(arm, raw["channel"], rate, urdf, raw["end_effector_frame"], motors, home, guide,
                           gravity_urdf, rs_tracking, dynamics_yaml, mode, j2_zero, home_tol,
-                          float(friction_scale), float(ki_scale))
+                          float(friction_scale), float(ki_scale), float(ripple_scale))

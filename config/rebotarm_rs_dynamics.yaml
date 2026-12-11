@@ -1,10 +1,12 @@
 hardware_yaml: rebotarm_rs.yaml
 calibration_dir: rs_calibration
 rs_tracking: auto
-# 摩擦前馈比例 (0.0~1.0)；0.0 为纯重力 + 惯量前馈，低速建议 0.0~0.5 / Friction FF scale (0.0–1.0).
-friction_scale: 0.0
+# 摩擦前馈比例 (0.0~1.0)；配合对称摩擦模型建议 0.2~0.4，0.0 为纯重力+惯量 / Friction FF scale (0.0–1.0).
+friction_scale: 0.35
 # 外环积分比例 (0.0~2.0)；0.0 可关闭外环积分，低速建议 0.0~0.3 / Outer integral scale (0.0–2.0).
 ki_scale: 0.2
+# 谐波齿槽前馈比例 (0.0~1.0)；标定 torque_ripple 后生效，0.0 可快速关闭对比 / Harmonic ripple FF scale.
+ripple_scale: 1.0
 # MIT 跟踪增益，按 J1–J6 排列 / MIT tracking gains in J1–J6 order.
 tracking_gains:
   kp: [135.0, 170.0, 180.0, 70.0, 90.0, 85.0]

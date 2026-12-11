@@ -57,7 +57,7 @@ class JointPolicy:
                                                           dyn_config_path=calibration,
                                                           friction_scale=config.friction_scale)
                 self.tracking = RSTracking(self.feedforward, calibration, config.rs_tracking,
-                                           ki_scale=config.ki_scale)
+                                           ki_scale=config.ki_scale, ripple_scale=config.ripple_scale)
             else:
                 self.feedforward = FeedforwardCompensator(mode="urdf_gravity", urdf_path=config.gravity_urdf)
             model = self.feedforward.model

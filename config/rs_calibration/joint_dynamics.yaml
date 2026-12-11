@@ -25,6 +25,11 @@ joints:
     viscous_neg: 0.0
     stribeck: 0.0
     load_coulomb: 0.0
+  torque_offset_nm: 0.0
+  torque_ripple:
+    harmonic_order: 126.0
+    cos_nm: 0.537684
+    sin_nm: -0.109298
 - name: joint2
   armature_kg_m2: 0.006434883516031203
   f_c_static_nm: 0.3034869996695898
@@ -35,6 +40,11 @@ joints:
     viscous_neg: 0.0
     stribeck: 0.0
     load_coulomb: 0.0
+  torque_offset_nm: 0.0
+  torque_ripple:
+    harmonic_order: 126.0
+    cos_nm: -0.08755
+    sin_nm: 0.276781
 - name: joint3
   armature_kg_m2: 0.0
   f_c_static_nm: 0.32938466121467946
@@ -45,6 +55,11 @@ joints:
     viscous_neg: 0.0
     stribeck: 0.0
     load_coulomb: 0.0
+  torque_offset_nm: 0.0
+  torque_ripple:
+    harmonic_order: 126.0
+    cos_nm: 0.133814
+    sin_nm: 0.788729
 - name: joint4
   armature_kg_m2: 0.0
   f_c_static_nm: 0.16259410046436323
@@ -55,6 +70,11 @@ joints:
     viscous_neg: 0.0
     stribeck: 0.0
     load_coulomb: 0.0
+  torque_offset_nm: 0.0
+  torque_ripple:
+    harmonic_order: 240.0
+    cos_nm: -0.011642
+    sin_nm: 0.075388
 - name: joint5
   armature_kg_m2: 0.0
   f_c_static_nm: 0.13611117723856958
@@ -65,6 +85,11 @@ joints:
     viscous_neg: 0.0
     stribeck: 0.0
     load_coulomb: 0.0
+  torque_offset_nm: 0.0
+  torque_ripple:
+    harmonic_order: 240.0
+    cos_nm: -0.042625
+    sin_nm: 0.117536
 - name: joint6
   armature_kg_m2: 0.0004845775886410844
   f_c_static_nm: 0.1451283024914626
@@ -75,6 +100,11 @@ joints:
     viscous_neg: 0.0
     stribeck: 0.0
     load_coulomb: 0.0
+  torque_offset_nm: 0.0
+  torque_ripple:
+    harmonic_order: 140.0
+    cos_nm: -0.197469
+    sin_nm: -0.040741
 links:
 - name: link1
   mass_kg: 0.4429999997358064
