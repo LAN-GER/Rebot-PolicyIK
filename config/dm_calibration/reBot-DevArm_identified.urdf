@@ -1,5 +1,5 @@
-<?xml version='1.0' encoding='utf-8'?>
-<robot name="rebot_dm">
+<?xml version="1.0" encoding="utf-8"?>
+<robot name="reBot-DevArm_fixend">
   <link name="base_link">
     <inertial>
       <origin xyz="-7.849E-06 -1.1531E-06 0.029841" rpy="0 0 0" />
@@ -24,9 +24,9 @@
   </link>
   <link name="link1">
     <inertial>
-      <origin xyz="0.000113614552951627 -0.000616319527051323 0.0236476372671394" rpy="0 0 0" />
-      <mass value="0.16130000" />
-      <inertia ixx="0.00025207" ixy="0.00000000" ixz="-0.00002832" iyy="0.00015464" iyz="0.00000000" izz="0.00023416" />
+      <origin xyz="0.00000006 -0.00000034 0.02364630" rpy="0 0 0" />
+      <mass value="0.16130002" />
+      <inertia ixx="0.00020343" ixy="0.00000000" ixz="-0.00000000" iyy="0.00020343" iyz="0.00000000" izz="0.00020000" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -50,12 +50,16 @@
     <child link="link1" />
     <axis xyz="0 0 1" />
     <limit lower="-2.8" upper="2.8" effort="27" velocity="50" />
+    <dynamics damping="0.000000" friction="1.771785" />
+    <torque_ripple offset_nm="0.0">
+      <harmonic order="80" cos_nm="0.012994" sin_nm="0.035810" />
+    </torque_ripple>
   </joint>
   <link name="link2">
     <inertial>
-      <origin xyz="-0.13225622308888 -0.0030617036386309 -0.0308306967030205" rpy="0 0 0" />
-      <mass value="1.32660000" />
-      <inertia ixx="0.00073374" ixy="-0.00000043" ixz="0.00000851" iyy="0.01255987" iyz="0.00000128" izz="0.01281387" />
+      <origin xyz="-0.05214373 -0.00208802 -0.03001764" rpy="0 0 0" />
+      <mass value="2.26918065" />
+      <inertia ixx="0.00020009" ixy="-0.00000001" ixz="-0.00000016" iyy="0.00020036" iyz="-0.00000001" izz="0.00020027" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -79,12 +83,17 @@
     <child link="link2" />
     <axis xyz="0 0 -1" />
     <limit lower="-3.14" upper="0" effort="27" velocity="50" />
+    <dynamics damping="0.000000" friction="0.808827" />
+    <torque_ripple offset_nm="0.0">
+      <harmonic order="120" cos_nm="0.035375" sin_nm="0.000937" />
+      <harmonic order="280" cos_nm="-0.020934" sin_nm="0.015759" />
+    </torque_ripple>
   </joint>
   <link name="link3">
     <inertial>
-      <origin xyz="0.121040035791843 -0.0536211076627949 -0.0310137854608077" rpy="0 0 0" />
-      <mass value="0.83530000" />
-      <inertia ixx="0.00046807" ixy="-0.00003456" ixz="-0.00004260" iyy="0.00632695" iyz="0.00000006" izz="0.00648221" />
+      <origin xyz="0.14960478 -0.01568349 -0.02099593" rpy="0 0 0" />
+      <mass value="1.47915398" />
+      <inertia ixx="0.00020007" ixy="0.00000023" ixz="0.00000031" iyy="0.00020228" iyz="-0.00000003" izz="0.00020226" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -108,12 +117,16 @@
     <child link="link3" />
     <axis xyz="0 0 1" />
     <limit lower="-3.14" upper="0" effort="27" velocity="50" />
+    <dynamics damping="0.000000" friction="1.393761" />
+    <torque_ripple offset_nm="0.0">
+      <harmonic order="80" cos_nm="0.000000" sin_nm="0.000000" />
+    </torque_ripple>
   </joint>
   <link name="link4">
     <inertial>
-      <origin xyz="0.0608200956293136 -0.0511711906613122 -0.030299458623927" rpy="0 0 0" />
-      <mass value="0.52000000" />
-      <inertia ixx="0.00045986" ixy="0.00024219" ixz="-0.00000672" iyy="0.00075258" iyz="-0.00000535" izz="0.00066742" />
+      <origin xyz="0.09105762 -0.01706279 -0.02044974" rpy="0 0 0" />
+      <mass value="0.00772923" />
+      <inertia ixx="0.00020007" ixy="0.00000016" ixz="0.00000019" iyy="0.00020088" iyz="-0.00000004" izz="0.00020087" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -137,12 +150,16 @@
     <child link="link4" />
     <axis xyz="0 0 1" />
     <limit lower="-1.87" upper="1.57" effort="7" velocity="200" />
+    <dynamics damping="0.000000" friction="0.238028" />
+    <torque_ripple offset_nm="0.0">
+      <harmonic order="240" cos_nm="0.000000" sin_nm="0.000000" />
+    </torque_ripple>
   </joint>
   <link name="link5">
     <inertial>
-      <origin xyz="-0.00502802058982517 1.73866206692364E-06 0.0386233236326755" rpy="0 0 0" />
-      <mass value="0.38300000" />
-      <inertia ixx="0.00019772" ixy="-0.00000062" ixz="-0.00002426" iyy="0.00021737" iyz="0.00000002" izz="0.00017191" />
+      <origin xyz="0.04461032 -0.00469929 0.02132190" rpy="0 0 0" />
+      <mass value="0.63991234" />
+      <inertia ixx="0.00020005" ixy="0.00000002" ixz="-0.00000010" iyy="0.00020024" iyz="0.00000001" izz="0.00020020" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -166,12 +183,16 @@
     <child link="link5" />
     <axis xyz="0 0 1" />
     <limit lower="-1.57" upper="1.57" effort="7" velocity="200" />
+    <dynamics damping="0.000000" friction="0.141460" />
+    <torque_ripple offset_nm="0.0">
+      <harmonic order="280" cos_nm="0.000000" sin_nm="0.000000" />
+    </torque_ripple>
   </joint>
   <link name="link6">
     <inertial>
-      <origin xyz="3.76418727127126E-06 -0.000100908819946677 0.0253308606425965" rpy="0 0 0" />
-      <mass value="0.36630000" />
-      <inertia ixx="0.00015554" ixy="-0.00000" ixz="-0.00000" iyy="0.00015554" iyz="-0.0000" izz="0.00013966" />
+      <origin xyz="-0.00295811 -0.00030331 0.01778735" rpy="0 0 0" />
+      <mass value="0.86683320" />
+      <inertia ixx="0.00020003" ixy="-0.00000000" ixz="0.00000001" iyy="0.00020003" iyz="0.00000000" izz="0.00020000" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -195,13 +216,12 @@
     <child link="link6" />
     <axis xyz="0 0 1" />
     <limit lower="-3.14" upper="3.14" effort="7" velocity="200" />
+    <dynamics damping="0.000000" friction="0.117466" />
+    <torque_ripple offset_nm="0.0">
+      <harmonic order="240" cos_nm="-0.002805" sin_nm="0.033794" />
+    </torque_ripple>
   </joint>
   <link name="end_link">
-    <inertial>
-      <origin xyz="-0.0737654295815033 -9.5080995865868E-06 7.04327840286845E-06" rpy="0 0 0" />
-      <mass value="0.4500000" />
-      <inertia ixx="0.00037354" ixy="-0.00000011" ixz="0.00000050" iyy="0.00015830" iyz="0.00000348" izz="0.00045353" />
-    </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>

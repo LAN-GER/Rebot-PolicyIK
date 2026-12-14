@@ -19,7 +19,7 @@ from rebot_policyik_sdk.motion import ContinuousTrajectoryMotion
 from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/rebotarm_rs_dynamics.yaml"
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/rebotarm_rs.yaml"
 AXES = ("x", "y", "z", "roll", "pitch", "yaw")
 MAX_JOINT_SPEED_DEG_S = 90.
 DEFAULT_SPEED_DEG_S = 25.
@@ -157,7 +157,7 @@ def _check_offline(arm, center_xyz, center_rpy, pos_amp, rot_amps, axes, repeats
 def main(argv=None):
     parser = CommandParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", default=DEFAULT_CONFIG,
-                        help="硬件/动力学配置 / Hardware or dynamics YAML (default: rebotarm_rs_dynamics.yaml)")
+                        help="机械臂配置 / Arm profile YAML (default: rebotarm_rs.yaml)")
     parser.add_argument("--center", nargs=3, type=float, default=[0.3, 0.0, 0.5], metavar=("X", "Y", "Z"),
                         help="TCP 中心坐标 (m) / Center XYZ in metres (default: 0.3 0 0.5)")
     parser.add_argument("--center-rpy-deg", nargs=3, type=float, default=[0.0, -15.0, 0.0], metavar=("R", "P", "Y"),
@@ -214,10 +214,10 @@ def main(argv=None):
                    j3_zero_tolerance_deg=args.j3_zero_tolerance_deg)
     config = arm.policy.hardware_config
     print_device(arm.policy)
-    if config.arm_control_mode == "posvel":
-        print(f"DM · POS_VEL 位速控制 / Position–velocity control · {config.rate:g} Hz")
-    elif config.rs_tracking:
+    if config.rs_tracking:
         print(f"RS · {config.rs_tracking} · {config.rate:g} Hz · kp={[j.kp for j in config.joints]} kd={[j.kd for j in config.joints]}")
+    else:
+        print(f"{config.arm.upper()} · MIT · {config.rate:g} Hz · kp={[j.kp for j in config.joints]} kd={[j.kd for j in config.joints]}")
     print(f"中心/Center XYZ={args.center} m  RPY={args.center_rpy_deg}° · 连续 C2 样条 · "
           f"幅值/Amp XYZ ±{args.pos_amp*1000:.0f} mm · R/P/Y ±{args.roll_amp_deg:g}°/±{args.pitch_amp_deg:g}°/±{args.yaw_amp_deg:g}° · "
           f"每轴 {args.repeats_per_axis} 次 · 速度/Speed {args.max_joint_speed_deg_s:g}°/s", flush=True)

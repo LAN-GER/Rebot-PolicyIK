@@ -1,16 +1,17 @@
-"""B601-RS 单机磁齿槽谐波力矩标定脚本（开启 full_dynamic_ripple 前馈补偿）。
+"""B601-RS / B601-DM 单机磁齿槽谐波力矩标定脚本。
 
 在无碰撞安全姿态下，逐轴慢速正反双向扫动 J1–J6（默认 6°/s），消除摩擦与动态相位滞后，
-拟合每轴锁定在转角上的周期性磁齿槽谐波 `cos_nm * cos(k*q) + sin_nm * sin(k*q)`，
-并自动备份后写入 `config/rs_calibration/joint_dynamics.yaml`，使 `rs_tracking: auto` 自动启用
-`full_dynamic_ripple` 谐波前馈补偿，显著降低 15~25°/s 低速齿槽抖动。
+拟合每轴锁定在转角上的周期性磁齿槽谐波 `cos_nm * cos(k*q) + sin_nm * sin(k*q)`：
+- **B601-RS**：自动备份并写入 `config/rs_calibration/joint_dynamics.yaml`（开启多谐波 `full_dynamic_ripple` 前馈）；
+- **B601-DM**：自动备份并将 `<torque_ripple>` 直接写入 `config/dm_calibration/*.urdf` 对应 `<joint>` 标签下，
+  运行时由 SDK 自动读取并在 MIT 控制中做转子角锁相前馈补偿。
 """
 
 from math import isfinite, radians
 from pathlib import Path
 from shutil import copyfile
 from threading import Event, Thread
-from time import monotonic
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import pinocchio as pin
@@ -19,21 +20,38 @@ import yaml
 from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli
 from rebot_policyik_sdk.console import print_device, run_console_session
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, JOINTS
 from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/rebotarm_rs_dynamics.yaml"
-BASE_POSE_DEG = [0.0, 45.0, 60.0, 0.0, 0.0, 0.0]
-SWEEP_AMP_DEG = [30.0, 20.0, 20.0, 30.0, 30.0, 30.0]
-CANDIDATE_ORDERS = [
-    (126.0, 252.0),  # J1 RS-06
-    (126.0, 252.0),  # J2 RS-06
-    (126.0, 252.0),  # J3 RS-06
-    (140.0, 240.0, 280.0),  # J4 RS-00
-    (140.0, 240.0, 280.0),  # J5 RS-00
-    (140.0, 240.0, 280.0),  # J6 RS-00
-]
-MAX_RIPPLE_AMP_NM = [1.2, 1.2, 1.2, 0.45, 0.45, 0.45]
+ARM_PRESETS = {
+    "rs": dict(
+        base_pose_deg=[0.0, 45.0, 60.0, 0.0, 0.0, 0.0],
+        sweep_amp_deg=[30.0, 20.0, 20.0, 30.0, 30.0, 30.0],
+        candidate_orders=[
+            (126.0, 252.0),         # J1 RS-06 (9:1 × 14pp)
+            (126.0, 252.0),         # J2 RS-06
+            (126.0, 252.0),         # J3 RS-06
+            (140.0, 240.0, 280.0),  # J4 RS-00 (10:1 × 14pp / 24slot)
+            (140.0, 240.0, 280.0),  # J5 RS-00
+            (140.0, 240.0, 280.0),  # J6 RS-00
+        ],
+        max_ripple_amp_nm=[1.2, 1.2, 1.2, 0.45, 0.45, 0.45],
+    ),
+    "dm": dict(
+        base_pose_deg=[0.0, -45.0, -60.0, 0.0, 0.0, 0.0],
+        sweep_amp_deg=[30.0, 20.0, 20.0, 30.0, 30.0, 30.0],
+        candidate_orders=[
+            (40.0, 80.0, 120.0, 280.0, 480.0, 560.0),  # J1 DM-4340P (40:1 × 14pp)
+            (40.0, 80.0, 120.0, 280.0, 480.0, 560.0),  # J2 DM-4340P
+            (40.0, 80.0, 120.0, 280.0, 480.0, 560.0),  # J3 DM-4340P
+            (120.0, 140.0, 240.0, 280.0),              # J4 DM-4310 (10:1 × 14pp / 24slot)
+            (120.0, 140.0, 240.0, 280.0),              # J5 DM-4310
+            (120.0, 140.0, 240.0, 280.0),              # J6 DM-4310
+        ],
+        max_ripple_amp_nm=[1.5, 1.5, 1.5, 0.45, 0.45, 0.45],
+    ),
+}
 HOME_SPEED_DEG_S = 45.
 
 
@@ -46,6 +64,11 @@ def _fit_joint_harmonic(q, dq, res, orders, max_amp):
     q = np.asarray(q, dtype=float)
     dq = np.asarray(dq, dtype=float)
     res = np.asarray(res, dtype=float)
+    finite = np.isfinite(q) & np.isfinite(dq) & np.isfinite(res)
+    q, dq, res = q[finite], dq[finite], res[finite]
+    if len(q) < 40:
+        return dict(order=orders[0], cos_nm=0.0, sin_nm=0.0, amp=0.0, r2=0.0,
+                    ph_fwd=0.0, ph_bwd=0.0, ph_diff=180.0, extra=[], accepted=False, reason="有效采样不足")
     speed_thresh = max(np.deg2rad(1.5), 0.4 * float(np.median(np.abs(dq))))
     mv = np.abs(dq) >= speed_thresh
     if mv.sum() < 40:
@@ -146,6 +169,40 @@ def _write_ripple_yaml(dynamics_yaml: Path, results_by_joint):
     print(f"已写入单机多谐波齿槽参数 / Saved torque_ripple to: {dynamics_yaml}", flush=True)
 
 
+def _write_ripple_urdf(urdf_path: Path, results_by_joint):
+    backup = urdf_path.with_suffix(urdf_path.suffix + ".bak")
+    if not backup.exists():
+        copyfile(urdf_path, backup)
+        print(f"已备份原文件 / Backed up original URDF: {backup}", flush=True)
+    root = ET.fromstring(urdf_path.read_text(encoding="utf-8"))
+    by_name = {joint.attrib.get("name"): joint for joint in root.findall("joint")}
+    for j, res in sorted(results_by_joint.items()):
+        name = JOINTS[j]
+        joint = by_name.get(name)
+        if joint is None:
+            raise ValueError(f"Joint {name} not found in {urdf_path}")
+        for old in list(joint.findall("torque_ripple")):
+            joint.remove(old)
+        node = ET.SubElement(joint, "torque_ripple", offset_nm="0.0")
+        ET.SubElement(
+            node, "harmonic",
+            order=f"{float(res['order']):g}",
+            cos_nm=f"{round(float(res['cos_nm']), 6):.6f}",
+            sin_nm=f"{round(float(res['sin_nm']), 6):.6f}",
+        )
+        for extra in res.get("extra", ()):
+            ET.SubElement(
+                node, "harmonic",
+                order=f"{float(extra['harmonic_order']):g}",
+                cos_nm=f"{round(float(extra['cos_nm']), 6):.6f}",
+                sin_nm=f"{round(float(extra['sin_nm']), 6):.6f}",
+            )
+    ET.indent(root, space="  ")
+    urdf_path.write_text('<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n",
+                         encoding="utf-8")
+    print(f"已写入单机多谐波齿槽参数到 URDF / Saved <torque_ripple> to: {urdf_path}", flush=True)
+
+
 def _check_offline(arm, q_base, amps_rad):
     planner = arm.policy._geometry.planner
     planner.sync()
@@ -165,13 +222,13 @@ def _check_offline(arm, q_base, amps_rad):
 def main(argv=None):
     parser = CommandParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", default=DEFAULT_CONFIG,
-                        help="RS 动力学配置 / RS dynamics YAML (default: rebotarm_rs_dynamics.yaml)")
+                        help="机械臂配置 / Arm profile YAML (rebotarm_rs.yaml or rebotarm_dm.yaml)")
     parser.add_argument("--speed-deg-s", type=float, default=6.0, metavar="DEG/S",
                         help="标定慢速扫动速度（建议 5~8°/s，避开共振） / Slow sweep speed (default: 6)")
     parser.add_argument("--joints", nargs="+", type=int, choices=[1, 2, 3, 4, 5, 6], default=[1, 2, 3, 4, 5, 6],
                         help="要标定的关节编号，例如 --joints 3 4（默认全部 1 2 3 4 5 6）")
     parser.add_argument("--dry-run", action="store_true",
-                        help="仅标定并打印结果，不修改 joint_dynamics.yaml")
+                        help="仅标定并打印结果，不修改标定文件")
     parser.add_argument("--check-only", action="store_true",
                         help="仅离线检查 6 轴标定扫动路径是否无碰撞")
     add_zero_tolerance_arguments(parser)
@@ -186,15 +243,22 @@ def main(argv=None):
                    j2_zero_tolerance_deg=args.j2_zero_tolerance_deg,
                    j3_zero_tolerance_deg=args.j3_zero_tolerance_deg)
     cfg = arm.policy.hardware_config
-    if cfg.arm != "rs" or cfg.dynamics_yaml is None:
-        parser.error("此脚本仅用于带动力学辨识配置的 B601-RS（如 rebotarm_rs_dynamics.yaml）")
+    if cfg.arm not in ARM_PRESETS:
+        parser.error(f"不支持的机型 / Unsupported arm: {cfg.arm}")
+    preset = ARM_PRESETS[cfg.arm]
+    base_pose_deg = preset["base_pose_deg"]
+    sweep_amp_deg = preset["sweep_amp_deg"]
+    candidate_orders = preset["candidate_orders"]
+    max_ripple_amp_nm = preset["max_ripple_amp_nm"]
 
+    target_file = cfg.dynamics_yaml if cfg.arm == "rs" else cfg.gravity_urdf
+    target_kind = "YAML" if cfg.arm == "rs" else "URDF"
     print_device(arm.policy)
-    print(f"标定目标文件 / Target YAML: {cfg.dynamics_yaml}", flush=True)
-    print(f"标定速度 / Sweep speed: {args.speed_deg_s:g}°/s · 基准姿态 / Base pose: {BASE_POSE_DEG}°", flush=True)
+    print(f"标定目标文件 / Target {target_kind}: {target_file}", flush=True)
+    print(f"标定速度 / Sweep speed: {args.speed_deg_s:g}°/s · 基准姿态 / Base pose: {base_pose_deg}°", flush=True)
 
-    q_base = np.deg2rad(BASE_POSE_DEG)
-    amps_rad = np.deg2rad(SWEEP_AMP_DEG)
+    q_base = np.deg2rad(base_pose_deg)
+    amps_rad = np.deg2rad(sweep_amp_deg)
     if args.check_only:
         _check_offline(arm, q_base, amps_rad)
         return 0
@@ -242,13 +306,26 @@ def main(argv=None):
                 policy._policy.tracking.ripple_scale = 0.0
                 policy._policy.tracking.ki[:] = 0.0
                 policy._policy.tracking.integral[:] = 0.0
-            if policy._policy.feedforward is not None:
+            if policy._policy.urdf_ripple is not None:
+                policy._policy.urdf_ripple.ripple_scale = 0.0
+            if policy._policy.feedforward is not None and hasattr(policy._policy.feedforward, "friction_scale"):
                 policy._policy.feedforward.friction_scale = 0.0
 
             print("\n移动到安全标定姿态 / Moving to safe calibration posture...", flush=True)
-            xyz, rot, _ = policy._policy.fk(q_base)
-            rpy = pin.rpy.matrixToRpy(rot)
-            if not policy.move_to_pose(*xyz, *rpy, tolerance=0.005, timeout=20.0):
+            q_start = policy._policy.reference.copy()
+            with policy._geometry.plan_lock:
+                planner = policy._geometry.planner
+                planner.sync()
+                if planner.edge_valid(q_start, q_base):
+                    waypoints = [q_start, q_base]
+                else:
+                    waypoints = planner.path_to(q_start, [q_base])
+            if not waypoints:
+                print("规划到标定基准姿态失败 / Failed to plan path to calibration base pose", flush=True)
+                return 1
+            segs = [np.linspace(a, b, 25, endpoint=False) for a, b in zip(waypoints, waypoints[1:])]
+            segs.append(np.asarray(waypoints[-1], dtype=float)[None, :])
+            if not policy.follow_joint_trajectory(np.vstack(segs), speed=move_speed):
                 print("移动到标定基准姿态失败 / Failed to reach calibration base pose", flush=True)
                 return 1
             q_anchor = policy._policy.reference.copy()
@@ -259,7 +336,7 @@ def main(argv=None):
                 amp = amps_rad[j]
                 q_lo = q_anchor.copy(); q_lo[j] -= amp
                 q_hi = q_anchor.copy(); q_hi[j] += amp
-                print(f"\n[J{j_num}/6] 双向慢速扫动 ±{SWEEP_AMP_DEG[j]:g}° ({args.speed_deg_s:g}°/s)...", flush=True)
+                print(f"\n[J{j_num}/6] 双向慢速扫动 ±{sweep_amp_deg[j]:g}° ({args.speed_deg_s:g}°/s)...", flush=True)
                 if not policy.follow_joint_trajectory(np.linspace(q_anchor, q_lo, 20), speed=move_speed):
                     return 1
                 ok1, q1, dq1, t1, g1 = _run_and_record(np.linspace(q_lo, q_hi, 40), j, sweep_speed)
@@ -274,7 +351,7 @@ def main(argv=None):
                 q_all = np.concatenate([q1, q2])
                 dq_all = np.concatenate([dq1, dq2])
                 res_all = np.concatenate([t1 - g1, t2 - g2])
-                fit = _fit_joint_harmonic(q_all, dq_all, res_all, CANDIDATE_ORDERS[j], MAX_RIPPLE_AMP_NM[j])
+                fit = _fit_joint_harmonic(q_all, dq_all, res_all, candidate_orders[j], max_ripple_amp_nm[j])
                 results_by_joint[j] = fit
                 tag = "生效/OK" if fit["accepted"] else f"置零/Skip ({fit['reason']})"
                 extra_s = ""
@@ -297,10 +374,13 @@ def main(argv=None):
                       f"(amp={fit['amp']:.3f} Nm{ex}, R²={fit['r2']:.2f})", flush=True)
 
             if args.dry_run:
-                print("\n(--dry-run 模式：未修改 YAML 文件)", flush=True)
-            else:
+                print(f"\n(--dry-run 模式：未修改 {target_kind} 文件)", flush=True)
+            elif cfg.arm == "rs":
                 _write_ripple_yaml(cfg.dynamics_yaml, results_by_joint)
-                print("下次运行 rebotarm_rs_dynamics.yaml 将自动启用多谐波 full_dynamic_ripple 前馈！", flush=True)
+                print("下次运行 rebotarm_rs.yaml 将自动启用多谐波 full_dynamic_ripple 前馈！", flush=True)
+            else:
+                _write_ripple_urdf(cfg.gravity_urdf, results_by_joint)
+                print("下次运行 rebotarm_dm.yaml 将自动从 URDF 加载多谐波齿槽前馈！", flush=True)
 
             print("\n标定完成，正在安全回零 / Calibration finished, homing...", flush=True)
             return 0

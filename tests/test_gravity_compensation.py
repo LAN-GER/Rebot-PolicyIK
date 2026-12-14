@@ -54,7 +54,7 @@ class HandGuiding(unittest.TestCase):
             INTEGRAL_DEADBAND, INTEGRAL_DECAY_RATE, INTEGRAL_GATE_SPEED, KI,
         )
 
-        policy = PolicyIK(config_path="rebotarm_rs_dynamics.yaml")._policy
+        policy = PolicyIK(config_path="rebotarm_rs.yaml")._policy
         cfg = policy.config
         q = np.array([.4, .8, .7, -.2, .1, -.3])
         ref = q + [.012, -.004, .002, .007, -.005, -.01]
@@ -96,7 +96,7 @@ class HandGuiding(unittest.TestCase):
         gains = dict(kp=[148., 177., 158., 58., 34., 29.], kd=[13., 21., 19., 3.4, 2.4, 2.7])
         with TemporaryDirectory() as tmp:
             selector = Path(tmp) / "tuned.yaml"
-            selector.write_text(yaml.safe_dump(dict(hardware_yaml=str(config_path("rebotarm_rs_dynamics.yaml")),
+            selector.write_text(yaml.safe_dump(dict(hardware_yaml=str(config_path("rebotarm_rs.yaml")),
                                                     tracking_gains=gains)))
             arm = RebotArm(selector)
         policy = arm.policy
@@ -127,12 +127,9 @@ class HandGuiding(unittest.TestCase):
             policy.end(home=False)
 
     def test_profiles_follow_measured_pose_and_restore_hold_and_parking(self):
-        for name, dynamics in product(("rs", "dm"), (False, True)):
-            with self.subTest(arm=name, dynamics=dynamics), patch("rebot_policyik_sdk.rs_bus.Controller") as driver:
-                if dynamics and find_spec("rebot_dynamics_id") is None:
-                    self.skipTest("requires the dynamics extra")
-                suffix = "_dynamics" if dynamics else ""
-                arm = PolicyIK(config_path=f"rebotarm_{name}{suffix}.yaml", hand_guiding=name == "dm")
+        for name in ("rs", "dm"):
+            with self.subTest(arm=name), patch("rebot_policyik_sdk.rs_bus.Controller") as driver:
+                arm = PolicyIK(config_path=f"rebotarm_{name}.yaml", hand_guiding=name == "dm")
                 config = arm.hardware_config
                 q = np.deg2rad(config.home_deg) + np.deg2rad([1., 0., 0., .3, .4, .5])
                 motors = [RecordingMotor(angle) for angle in q]
@@ -158,7 +155,7 @@ class HandGuiding(unittest.TestCase):
                         np.testing.assert_allclose(vel, 0)
                         np.testing.assert_allclose(kp, guide.kp)
                         np.testing.assert_allclose(kd, guide.kd)
-                        model = pin.buildModelFromUrdf(str(config.gravity_urdf if dynamics else config.urdf))
+                        model = pin.buildModelFromUrdf(str(config.gravity_urdf))
                         measured = pin.neutral(model)
                         measured[:6] = pos
                         expected = pin.computeGeneralizedGravity(model, model.createData(), measured)[:6]

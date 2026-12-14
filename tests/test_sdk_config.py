@@ -21,6 +21,7 @@ class HardwareConfiguration(unittest.TestCase):
                 nested = Path(tmp) / f"device_{arm}.yaml"
                 raw = yaml.safe_load(profile.read_text())
                 raw["urdf"] = str(profile.parent / raw["urdf"])
+                raw["calibration_dir"] = str(profile.parent / raw["calibration_dir"])
                 nested.write_text(yaml.safe_dump(raw))
                 selector.write_text(f"hardware_yaml: {nested.name}")
                 cfg = load_config(selector)
@@ -33,7 +34,8 @@ class HardwareConfiguration(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch("rebot_policyik_sdk.rs_bus.Controller") as driver:
             folder = Path(tmp)
             (folder / "arm.urdf").write_bytes((DEFAULT_CONFIG.parent / profile["urdf"]).read_bytes())
-            profile.update(channel="can1", urdf="arm.urdf", rate=450)
+            profile.update(channel="can1", urdf="arm.urdf", rate=450,
+                           calibration_dir=str(DEFAULT_CONFIG.parent / profile["calibration_dir"]))
             profile["joints"][0].update(motor_id=10, kp=43, kd=2.5)
             path = folder / "arm.yaml"
             path.write_text(yaml.safe_dump(profile))
@@ -42,38 +44,40 @@ class HardwareConfiguration(unittest.TestCase):
             motor = arm._bus.joints[0]
             self.assertEqual((motor.motor_id, motor.kp, motor.kd), (10, 43, 2.5))
 
+            no_cal = dict(profile)
+            no_cal.pop("calibration_dir")
+            path.write_text(yaml.safe_dump(no_cal))
+            with self.assertRaisesRegex(ValueError, "calibration_dir"):
+                PolicyIK(config_path=path)
+
             profile["joints"][1]["motor_id"] = 10
             path.write_text(yaml.safe_dump(profile))
             with self.assertRaisesRegex(ValueError, "unique CAN motor ID"):
                 PolicyIK(config_path=path)
             driver.assert_not_called()
 
-    def test_dm_dynamics_profile_uses_pos_vel_and_allows_wrapper_override(self):
+    def test_dm_profile_uses_mit_and_rejects_pos_vel(self):
         from rebot_policyik_sdk.hardware_config import load_config
 
-        cfg = load_config("rebotarm_dm_dynamics.yaml")
-        self.assertEqual((cfg.arm, cfg.arm_control_mode), ("dm", "posvel"))
-        self.assertEqual(cfg.gravity_urdf, (DEFAULT_CONFIG.parent / "dm_calibration/rebot_dm.urdf").resolve())
-        self.assertEqual(cfg.dynamics_yaml, (DEFAULT_CONFIG.parent / "dm_calibration/joint_dynamics.yaml").resolve())
-        arm = PolicyIK(config_path="rebotarm_dm_dynamics.yaml")
-        self.assertEqual(arm.arm_control_mode, "posvel")
-        self.assertIsNotNone(arm._bus.pos_vel_speed)
+        cfg = load_config("rebotarm_dm.yaml")
+        self.assertEqual((cfg.arm, cfg.arm_control_mode), ("dm", "mit"))
+        self.assertEqual(cfg.gravity_urdf, (DEFAULT_CONFIG.parent / "dm_calibration/reBot-DevArm_identified.urdf").resolve())
+        self.assertIsNone(cfg.dynamics_yaml)
+        arm = PolicyIK(config_path="rebotarm_dm.yaml")
+        self.assertEqual(arm.arm_control_mode, "mit")
+        self.assertEqual(arm._policy.feedforward.urdf_path, cfg.gravity_urdf)
 
-        guided = PolicyIK(config_path="rebotarm_dm_dynamics.yaml", hand_guiding=True)
+        guided = PolicyIK(config_path="rebotarm_dm.yaml", hand_guiding=True)
         self.assertEqual(guided.arm_control_mode, "mit")
         self.assertEqual(guided._policy.feedforward.urdf_path, cfg.gravity_urdf)
 
-        profile = DEFAULT_CONFIG.parent / "rebotarm_dm_dynamics.yaml"
         with TemporaryDirectory() as tmp:
-            selector = Path(tmp) / "dm_mit.yaml"
-            selector.write_text(yaml.safe_dump(dict(hardware_yaml=str(profile), arm_control_mode="mit")))
-            self.assertEqual(load_config(selector).arm_control_mode, "mit")
-
-            bad = Path(tmp) / "rs_posvel.yaml"
-            bad.write_text(yaml.safe_dump(dict(hardware_yaml=str(DEFAULT_CONFIG.parent / "rebotarm_rs.yaml"),
-                                               arm_control_mode="posvel")))
-            with self.assertRaisesRegex(ValueError, "Unsupported RS arm_control_mode"):
-                load_config(bad)
+            for arm_name in ("dm", "rs"):
+                bad = Path(tmp) / f"{arm_name}_posvel.yaml"
+                bad.write_text(yaml.safe_dump(dict(hardware_yaml=str(DEFAULT_CONFIG.parent / f"rebotarm_{arm_name}.yaml"),
+                                                   arm_control_mode="posvel")))
+                with self.assertRaisesRegex(ValueError, f"Unsupported {arm_name.upper()} arm_control_mode"):
+                    load_config(bad)
 
     def test_dm_tracking_gains_reach_mit_packets(self):
         from time import monotonic
@@ -81,7 +85,7 @@ class HardwareConfiguration(unittest.TestCase):
         from rebot_policyik_sdk.hardware_config import load_config
         from rebot_policyik_sdk.rs_bus import DMBus
 
-        profile = DEFAULT_CONFIG.parent / "rebotarm_dm_dynamics.yaml"
+        profile = DEFAULT_CONFIG.parent / "rebotarm_dm.yaml"
         with TemporaryDirectory() as tmp:
             selector = Path(tmp) / "dm.yaml"
             kp = [118, 119, 120, 17, 18, 19]
@@ -98,7 +102,7 @@ class HardwareConfiguration(unittest.TestCase):
         from shutil import copyfile
 
         profile = DEFAULT_CONFIG.parent / "rebotarm_rs.yaml"
-        source = load_config("rebotarm_rs_dynamics.yaml")
+        source = load_config("rebotarm_rs.yaml")
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             folder = root / "exports"

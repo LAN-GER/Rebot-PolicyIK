@@ -15,15 +15,6 @@ JOINTS = [f"joint{i}" for i in range(1, 7)]
 
 
 @dataclass(frozen=True)
-class PositionVelocityConfig:
-    vel_kp: float
-    vel_ki: float
-    pos_kp: float
-    pos_ki: float
-    vlim: float
-
-
-@dataclass(frozen=True)
 class MotorConfig:
     name: str
     motor_id: int
@@ -31,7 +22,6 @@ class MotorConfig:
     model: str
     kp: float
     kd: float
-    pos_vel: PositionVelocityConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -51,10 +41,10 @@ class HardwareConfig:
     frame: str
     joints: tuple[MotorConfig, ...]
     home_deg: tuple[float, ...]
-    gravity_compensation: GravityCompensationConfig | None = None
-    gravity_urdf: Path | None = None
-    rs_tracking: str | None = None
+    gravity_urdf: Path
     dynamics_yaml: Path | None = None
+    gravity_compensation: GravityCompensationConfig | None = None
+    rs_tracking: str | None = None
     arm_control_mode: str = "mit"
     j2_positive_zero_tolerance_deg: float = 0.
     home_tolerance_deg: float = 2.
@@ -106,7 +96,6 @@ def load_config(path=DEFAULT_CONFIG):
     friction_scale = None
     ki_scale = None
     ripple_scale = None
-    gravity_urdf = None
     calibration_dir = None
     while True:
         if path in visited:
@@ -127,8 +116,6 @@ def load_config(path=DEFAULT_CONFIG):
             ki_scale = raw["ki_scale"]
         if ripple_scale is None and "ripple_scale" in raw:
             ripple_scale = raw["ripple_scale"]
-        if gravity_urdf is None and "gravity_urdf" in raw:
-            gravity_urdf = (path.parent / raw["gravity_urdf"]).resolve()
         if calibration_dir is None and "calibration_dir" in raw:
             calibration_dir = (path.parent / raw["calibration_dir"]).resolve()
         if "hardware_yaml" not in raw:
@@ -139,19 +126,12 @@ def load_config(path=DEFAULT_CONFIG):
         raise ValueError(f"Unknown B601 arm: {arm}")
     models = ("4340P", "4310") if arm == "dm" else ("rs-06", "rs-00")
     mode = "mit" if arm_control_mode is None else arm_control_mode
-    if mode != "mit" and (arm, mode) != ("dm", "posvel"):
+    if mode != "mit":
         raise ValueError(f"Unsupported {arm.upper()} arm_control_mode: {mode}")
     j2_zero = raw.get("j2_positive_zero_tolerance_deg", 0.)
     if type(j2_zero) not in (int, float) or not 0 <= j2_zero <= 2 or (j2_zero and arm != "dm"):
         raise ValueError("j2_positive_zero_tolerance_deg must be within 0–2° for DM")
-    motors = []
-    for values in raw["joints"]:
-        joint = dict(values)
-        params = joint.pop("pos_vel", None)
-        if params is not None:
-            params = PositionVelocityConfig(**params)
-        motors.append(MotorConfig(**joint, pos_vel=params))
-    motors = tuple(motors)
+    motors = tuple(MotorConfig(**values) for values in raw["joints"])
     if [m.name for m in motors] != JOINTS:
         raise ValueError("Expected the six arm joints in J1–J6 order")
     if len({m.motor_id for m in motors}) != 6:
@@ -165,11 +145,6 @@ def load_config(path=DEFAULT_CONFIG):
             raise ValueError(f"Unknown {arm} motor model for {motor.name}")
         if any(not isfinite(gain) or gain < 0 for gain in (motor.kp, motor.kd)):
             raise ValueError(f"Invalid MIT gains for {motor.name}")
-        if mode == "posvel":
-            pv = motor.pos_vel
-            if (pv is None or not all(isfinite(v) and v >= 0 for v in (pv.vel_kp, pv.vel_ki, pv.pos_kp, pv.pos_ki))
-                    or not isfinite(pv.vlim) or pv.vlim <= 0):
-                raise ValueError(f"Invalid POS_VEL parameters for {motor.name}")
     rate = float(raw["rate"])
     if not isfinite(rate) or rate <= 0 or not isinstance(raw["channel"], str) or not raw["channel"].strip():
         raise ValueError("Expected a hardware channel and positive MIT send rate")
@@ -198,37 +173,34 @@ def load_config(path=DEFAULT_CONFIG):
         guide = GravityCompensationConfig(**gc, tau_scale=scale)
         if not all(isfinite(v) and v > 0 for v in (guide.kp, guide.kd, guide.transition_s)):
             raise ValueError("Gravity compensation gains and transition_s must be finite and positive")
+    if calibration_dir is None:
+        raise ValueError("Hardware profile must specify calibration_dir with calibrated URDF")
+    if not calibration_dir.is_dir():
+        raise FileNotFoundError(calibration_dir)
+    gravity_urdf = _calibration_file(calibration_dir, (".urdf",))
     dynamics_yaml = None
-    # Existing custom selectors may name the previous bundled RS gravity file.
-    bundled_rs_urdf = (SDK / "models/rs/gravity.urdf").resolve()
-    if calibration_dir is None and gravity_urdf == bundled_rs_urdf and not bundled_rs_urdf.exists():
-        calibration_dir = DEFAULT_CONFIG.parent / "rs_calibration"
-        gravity_urdf = None
-    if calibration_dir is not None:
-        if gravity_urdf is not None:
-            raise ValueError("calibration_dir supplies both files and cannot be combined with gravity_urdf")
-        gravity_urdf = _calibration_file(calibration_dir, (".urdf",))
+    if arm == "rs":
         dynamics_yaml = _calibration_file(calibration_dir, (".yaml", ".yml"))
-    if gravity_urdf is not None and not gravity_urdf.is_file():
-        raise FileNotFoundError(gravity_urdf)
-    if rs_tracking is not None:
-        if arm != "rs" or gravity_urdf is None or rs_tracking not in ("auto", "full_dynamic", "full_dynamic_ripple"):
-            raise ValueError("Expected an RS gravity URDF and a supported RS tracking mode")
-        if dynamics_yaml is None:
-            # Explicit gravity_urdf profiles predate calibration_dir.
-            dynamics_yaml = _calibration_file(DEFAULT_CONFIG.parent / "rs_calibration", (".yaml", ".yml"))
+        rs_tracking = "auto" if rs_tracking is None else rs_tracking
+        if rs_tracking not in ("auto", "full_dynamic", "full_dynamic_ripple"):
+            raise ValueError(f"Unsupported RS tracking mode: {rs_tracking}")
         from .rs_tracking import resolve_tracking_mode
         rs_tracking = resolve_tracking_mode(dynamics_yaml, rs_tracking)
-        if tracking_gains is None:
-            # Older custom RS tracking profiles inherit the bundled rectangle preset.
-            preset = DEFAULT_CONFIG.parent / "rebotarm_rs_dynamics.yaml"
-            tracking_gains = _tracking_gains(yaml.safe_load(preset.read_text()).get("tracking_gains"))
+    elif rs_tracking is not None:
+        raise ValueError("rs_tracking is only supported for B601-RS profiles")
     if tracking_gains is not None:
         motors = tuple(replace(m, kp=kp, kd=kd) for m, kp, kd in zip(motors, *tracking_gains))
     if friction_scale is None:
         friction_scale = .5
-    if type(friction_scale) not in (int, float) or not isfinite(friction_scale) or not 0. <= friction_scale <= 1.:
-        raise ValueError("friction_scale must be a finite number in [0, 1]")
+    if type(friction_scale) in (int, float):
+        if not isfinite(friction_scale) or not 0. <= friction_scale <= 1.:
+            raise ValueError("friction_scale must be a finite number in [0, 1]")
+        friction_scale = float(friction_scale)
+    elif (arm == "dm" and isinstance(friction_scale, list) and len(friction_scale) == len(JOINTS)
+          and all(type(v) in (int, float) and isfinite(v) and 0. <= v <= 1. for v in friction_scale)):
+        friction_scale = tuple(float(v) for v in friction_scale)
+    else:
+        raise ValueError("friction_scale must be a finite number in [0, 1] (or six numbers in [0, 1] for DM)")
     if ki_scale is None:
         ki_scale = 1.
     if type(ki_scale) not in (int, float) or not isfinite(ki_scale) or not 0. <= ki_scale <= 2.:
@@ -237,6 +209,6 @@ def load_config(path=DEFAULT_CONFIG):
         ripple_scale = 1.
     if type(ripple_scale) not in (int, float) or not isfinite(ripple_scale) or not 0. <= ripple_scale <= 1.:
         raise ValueError("ripple_scale must be a finite number in [0, 1]")
-    return HardwareConfig(arm, raw["channel"], rate, urdf, raw["end_effector_frame"], motors, home, guide,
-                          gravity_urdf, rs_tracking, dynamics_yaml, mode, j2_zero, home_tol,
-                          float(friction_scale), float(ki_scale), float(ripple_scale))
+    return HardwareConfig(arm, raw["channel"], rate, urdf, raw["end_effector_frame"], motors, home,
+                          gravity_urdf, dynamics_yaml, guide, rs_tracking, mode, j2_zero, home_tol,
+                          friction_scale, float(ki_scale), float(ripple_scale))

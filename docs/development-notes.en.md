@@ -8,7 +8,7 @@ Operator commands display Chinese and English together. Use `--details` in examp
 
 ```bash
 .venv/bin/python -m rebot_policyik.train --version
-.venv-hardware/bin/python examples/7_arm_ik_control.py --version
+.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --version
 ```
 
 Train a separate PPO policy for each reBot B601 arm in MuJoCo. On hardware, RRT-Connect plans a six-joint path and PolicyIK refines the endpoint using encoder feedback. Training targets are absolute XYZ in the base frame. The SDK also accepts roll, pitch and yaw. RS controls `gripper_end` and DM controls `end_link`.
@@ -25,7 +25,7 @@ Each arm has its own URDF, MuJoCo model, PPO checkpoint and inference actor. Eac
 
 Run `./compare-ik.sh --config rebotarm_dm.yaml --interactive` for a live DM comparison.
 
-Switch back with `hardware_yaml: rebotarm_rs.yaml`. Use `--config rebotarm_dm.yaml` or `--config rebotarm_rs.yaml` to override one run. Each profile selects its coordinate system, joint limits, tool frame, collision geometry and weights. RS uses SocketCAN. DM uses a serial bridge at 921600 baud, by default on `/dev/ttyACM0`. RS defaults to MIT and DM defaults to position–velocity control (POS_VEL) for six-axis poses. The application controls the gripper separately. [DM device profile](../config/rebotarm_dm.yaml)
+Switch back with `hardware_yaml: rebotarm_rs.yaml`. Use `--config rebotarm_dm.yaml` or `--config rebotarm_rs.yaml` to override one run. Each profile selects its coordinate system, joint limits, tool frame, collision geometry and weights. RS uses SocketCAN. DM uses a serial bridge at 921600 baud, by default on `/dev/ttyACM0`. Both RS and DM use MIT mode with calibrated dynamics feedforward. The application controls the gripper separately. [DM device profile](../config/rebotarm_dm.yaml)
 
 Start the interactive simulator from the repository root.
 
@@ -53,7 +53,7 @@ To reproduce DM training, run `python -m rebot_policyik.train --config rebotarm_
 Both physical arms use the same pose example.
 
 ```bash
-.venv-hardware/bin/python examples/7_arm_ik_control.py
+.venv-hardware/bin/python examples/10_rs_calibrated_pose.py
 ```
 
 **Parking.** DM targets `[0, -1, -1, 0, 0, 0]°`. Its exact zero pose falls below the model's 1.5 mm combined collision clearance. The controller checks the measured start, the parking pose and the path. Before disabling, all six measured angles must be within ±2° of the configured `home_deg` target and stable at low speed for 0.2 s. RS targets six zeros. The negative J2/J3 zero-feedback allowances apply only to RS.
@@ -124,11 +124,11 @@ In the RS workspace, `0 0 0.3` is rejected. Try `0.20 0 0.30` at the same height
    +from rebot_policyik_sdk.controllers import RebotArmEndPose
    ```
 
-Run your application's usual launch command. Existing calls to `ctrl.start()`, `ctrl.move_to_ik(...)` and `ctrl.end()` use the new planner and refinement controller. [Example 7](../examples/7_arm_ik_control.py)
+Run your application's usual launch command. Existing calls to `ctrl.start()`, `ctrl.move_to_ik(...)` and `ctrl.end()` use the new planner and refinement controller. [Example 7](../examples/10_rs_calibrated_pose.py)
 
 `RebotArmEndPose.move_to_ik(x, y, z, roll=0, pitch=0, yaw=0)` accepts a base-frame pose. The interactive script explicitly supplies the current RPY when only XYZ is entered. A successful move returns `True`. A recoverable rejection or timeout returns `False` with a reason in `ctrl.last_error`. Drive faults and blocked homing raise exceptions. If `HomeHoldingError` is raised, the arm is still holding. Clear the return path and retry `ctrl.end()`. The included examples handle this prompt. `PolicyIK.move_to_ik(x,y,z)` allows free orientation.
 
-Compatibility covers example 7’s six-axis pose interface with RS MIT and DM position–velocity control. The gripper is separate (`arm.has_gripper == False`). Example 8 trajectories and other drive modes have separate APIs. Joint position, velocity and torque are reported in rad, rad/s and N·m. Missing torque values are NaN. [Upstream example 7](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/example/7_arm_ik_control.py)
+Compatibility covers example 7’s six-axis pose interface with MIT mode on both RS and DM. The gripper is separate (`arm.has_gripper == False`). Example 8 trajectories and other drive modes have separate APIs. Joint position, velocity and torque are reported in rad, rad/s and N·m. Missing torque values are NaN. [Upstream example 7](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/example/7_arm_ik_control.py)
 
 ## Hardware SDK
 
@@ -143,7 +143,7 @@ python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
 ```
 
-In the base hardware profiles, `channel` selects the SocketCAN interface or DM serial device, `rate` sets the command rate (500 Hz by default), and `joints` lists motor IDs, models and gains in J1–J6 order. Feedback and policy updates run at 30 Hz. Examples 7, 9 and 10, the position-only example, and hardware preflight accept `--config`. In Python, use `PolicyIK(config_path=...)`. Relative paths resolve from the YAML file that declares them, and wrapper profiles may explicitly set or override `arm_control_mode`. [RS profile](../config/rebotarm_rs.yaml) · [DM profile](../config/rebotarm_dm.yaml)
+In the base hardware profiles, `channel` selects the SocketCAN interface or DM serial device, `rate` sets the MIT command rate (250 Hz on RS, 200 Hz on DM), and `joints` lists motor IDs, models and MIT gains in J1–J6 order. Path feedback runs at 100 Hz, and local PolicyIK refinement updates at 30 Hz with linear interpolation at the send rate. Examples 9–13, the position-only example, and hardware preflight accept `--config`. In Python, use `PolicyIK(config_path=...)`. Relative paths resolve from the YAML file that declares them. [RS profile](../config/rebotarm_rs.yaml) · [DM profile](../config/rebotarm_dm.yaml)
 
 ```python
 from rebot_policyik_sdk import MotionRejected, PolicyIK
@@ -183,20 +183,20 @@ Enter `q` once the path is clear and the parking pose is supported. Ctrl+D also 
 
 DM sets `j2_positive_zero_tolerance_deg` to 2° by default. This widens only the J2 encoder feedback range near the 0° upper stop. The first commanded J2 angle is capped at 0°, and takeover checks collisions from the measured angle to the hold target. Preflight records tolerated positive readings in `tolerated_zero_readings`. [DM profile](../config/rebotarm_dm.yaml)
 
-- **RS.** The dynamics profile inherits the RS device settings through `hardware_yaml` and loads one identified URDF and one joint dynamics YAML from `calibration_dir` (`rs_calibration`). Example 10 selects this profile by default. Its `--check-only` option prints the resolved files and mode and exits offline. [RS dynamics profile](../config/rebotarm_rs_dynamics.yaml) · [Calibration workflow](../README.en.md#dynamics-profiles-and-calibration-files)
-- **DM.** Both the base and dynamics profiles select position–velocity control with `arm_control_mode: posvel`. Before enabling the motors, the SDK writes the per-axis `joints[].pos_vel` position and velocity gains to each drive and confirms the mode. Each command uses the lower of the configured `vlim` and the session joint speed limit, in rad/s. [DM dynamics profile](../config/rebotarm_dm_dynamics.yaml) loads the identified DM URDF and joint dynamics YAML from `calibration_dir: dm_calibration`; passing `--config rebotarm_dm_dynamics.yaml` to example 10 runs DM in `POS_VEL` mode, and `--check-only` validates both files offline. [DM profile](../config/rebotarm_dm.yaml) · [Seeed implementation](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/actuator/rebotarm.py)
-- **Gains.** Each dynamics profile’s `tracking_gains.kp` and `tracking_gains.kd` override the base `joints` gains. Each list takes six finite, nonnegative numbers in J1–J6 order. Changes apply on restart. RS defaults to the rectangle gains. DM’s MIT gains apply to MIT sessions such as example 9. Position–velocity control uses the drive’s loop gains. Example 9 reads compliance gains from `gravity_compensation` in the base profile.
+- **RS.** [rebotarm_rs.yaml](../config/rebotarm_rs.yaml) loads one identified URDF and one joint dynamics YAML from `calibration_dir: rs_calibration`, along with tuned MIT gains and `friction_scale`, `ki_scale`, and `ripple_scale`. Example 10 selects this profile by default via `config/rebotarm.yaml`; `--check-only` prints the resolved files and mode and exits offline. [RS profile](../config/rebotarm_rs.yaml) · [Calibration workflow](../README.en.md#dynamics-profiles-and-calibration-files)
+- **DM.** [rebotarm_dm.yaml](../config/rebotarm_dm.yaml) runs uniformly in MIT mode (`arm_control_mode: mit`, `rate: 200`) and loads the single calibrated DM URDF [reBot-DevArm_identified.urdf](../config/dm_calibration/reBot-DevArm_identified.urdf) (with identified inertial parameters, `<dynamics friction>`, and `<torque_ripple>` embedded; no separate YAML required) from `calibration_dir: dm_calibration`. Before enabling the motors, the SDK switches all six drives to `Mode.MIT` and streams position references, smooth spline velocity feedforward, MIT gains, calibrated gravity/friction/ripple feedforward, and host-side extra damping; passing `--config rebotarm_dm.yaml` to example 10 runs DM in calibrated MIT mode, and `--check-only` validates the calibrated URDF offline. [DM profile](../config/rebotarm_dm.yaml)
+- **Gains.** Both RS and DM MIT gains live directly in `joints` inside their respective profiles (custom wrapper selectors can still override them with `tracking_gains.kp/kd`). Example 9 reads compliance gains from `gravity_compensation`.
 
-For RS, `rs_tracking: auto` selects `full_dynamic` for a physical-only export and `full_dynamic_ripple` when the YAML supplies complete six-axis offsets and ripple coefficients (supporting primary `harmonic_order/cos_nm/sin_nm` plus optional multi-harmonic `extra` entries). Motor offsets and ripple coefficients belong to the calibrated physical unit and encoder zeros, and can be measured on-robot with [13_rs_ripple_calibrate.py](../examples/13_rs_ripple_calibrate.py). The dynamics profile also exposes `friction_scale`, `ki_scale`, and `ripple_scale`; set `rs_tracking: full_dynamic` or `ripple_scale: 0.0` to use physical parameters alone. Profile loading fails if a `calibration_dir` is missing either file or contains more than one file of either type.
+For RS, `rs_tracking: auto` selects `full_dynamic` for a physical-only export and `full_dynamic_ripple` when the YAML supplies complete six-axis offsets and ripple coefficients (supporting primary `harmonic_order/cos_nm/sin_nm` plus optional multi-harmonic `extra` entries). Motor offsets and ripple coefficients belong to the calibrated physical unit and encoder zeros, and can be measured on-robot with [13_rs_ripple_calibrate.py](../examples/13_rs_ripple_calibrate.py). The profile also exposes `friction_scale`, `ki_scale`, and `ripple_scale`; set `rs_tracking: full_dynamic` or `ripple_scale: 0.0` to use physical parameters alone. Profile loading fails if `calibration_dir` is omitted, missing either file, or contains more than one file of either type.
 
-RS tracking runs in a **250 Hz fixed-phase, send-first MIT loop** (with 100 Hz path feedback): gravity, inertia, and friction feedforward use the smooth trajectory reference (`q_ref`, `v_ref`, `a_ref`), while **high-order cogging ripple is phase-locked to the per-axis time-extrapolated physical rotor angle `q_rotor = q_meas + v_ref * clip(now - axis_stamps, 0, 0.02)`**. Its bounded outer integral updates with feedback using a deadband, low-speed gating, and fast reversal bleed. DM position–velocity commands carry only target angles and speed limits. Example 9 starts a separate MIT session for either arm and sends gravity torque. Pass `rebotarm_dm_dynamics.yaml` to example 9 to load the calibrated DM URDF in [config/dm_calibration/](../config/dm_calibration/) as the gravity model. Kinematics, collision checks and PPO weights use the base arm profile. [DM dynamics profile](../config/rebotarm_dm_dynamics.yaml) · [DM calibration directory](../config/dm_calibration/)
+RS tracking runs in a **250 Hz fixed-phase, send-first MIT loop** (with 100 Hz path feedback): gravity, inertia, and friction feedforward use the smooth trajectory reference (`q_ref`, `v_ref`, `a_ref`), while **high-order cogging ripple is phase-locked to the per-axis time-extrapolated physical rotor angle `q_rotor = q_meas + v_ref * clip(now - axis_stamps, 0, 0.02)`**. Its bounded outer integral updates with feedback using a deadband, low-speed gating, and fast reversal bleed. DM runs a **200 Hz fixed-phase, send-first MIT loop** (phase-locked 2:1 to 100 Hz path feedback) with calibrated URDF gravity, per-axis `tanh(v / 0.04)` Stribeck friction feedforward, `<torque_ripple>` cogging feedforward, spline velocity feedforward, host-side extra viscous damping for `kd > 5.0`, and a bounded deadbanded integral (`DM_KI`). [DM profile](../config/rebotarm_dm.yaml) · [DM calibration directory](../config/dm_calibration/)
 
 ### Interactive hardware poses
 
 RS defaults to 0.2° and 2° negative zero-feedback allowances on J2 and J3. Command lower limits remain 0°. At exit, all six encoders must settle within ±2° of `home_deg` before disable.
 
 ```bash
-.venv-hardware/bin/python examples/7_arm_ik_control.py
+.venv-hardware/bin/python examples/10_rs_calibrated_pose.py
 ```
 
 A single 0.04 rad tracking discrepancy during motion limits reference advance. Sequential enable still checks the take-over posture.
@@ -227,18 +227,18 @@ With MuJoCo 3.8.1 installed, the tests also execute consecutive XYZ targets thro
 
 ## Technical Roadmap and Hardware Optimization
 
-This section documents the end-to-end engineering roadmap, root-cause telemetry findings, and hardware validation for **B601-RS (RobStride MIT mode)** and **B601-DM (Damiao POS_VEL mode)**.
+This section documents the end-to-end engineering roadmap, root-cause telemetry findings, and hardware validation for **B601-RS (RobStride MIT mode)** and **B601-DM (Damiao MIT mode)**.
 
 ### 1. Architecture and Dual-Arm Control Split
 
 | Layer | B601-RS (RobStride RS-06 / RS-00) | B601-DM (Damiao) |
 | --- | --- | --- |
 | Transport | SocketCAN (`can0`, 1 Mbps) | Serial bridge (`/dev/ttyACM0`, 921600 bps) |
-| Standard IK / Pose Control | **MIT mode** (250 Hz fixed-phase, send-first) | **POS_VEL mode** (drive-side inner pos/vel loops) |
-| Path & Continuous Streaming | RRT-Connect + `ContinuousTrajectoryMotion` (C2 spline) | Same (target angle + per-axis speed cap) |
-| Endpoint Refinement (PolicyIK) | 30 Hz PPO / 6D straight-line DLS + **250 Hz `stream_fine` interpolation & vel FF** | Same |
-| Dynamics & Feedforward | Identified URDF/YAML dynamics + friction/integral shaping + **rotor-phase-locked multi-harmonic cogging FF** | Identified dynamics loaded for example 9 MIT gravity compensation |
-| Hand Guiding (Example 9) | Standalone MIT session, gravity FF + low-damping follow (aligned with Seeed) | Same (optionally loads `config/dm_calibration/`) |
+| Standard IK / Pose Control | **MIT mode** (250 Hz fixed-phase, send-first) | **MIT mode** (200 Hz fixed-phase, send-first, 2:1 locked to 100 Hz feedback) |
+| Path & Continuous Streaming | RRT-Connect + `ContinuousTrajectoryMotion` (C2 spline) | Same |
+| Endpoint Refinement (PolicyIK) | 30 Hz PPO / 6D straight-line DLS + **250 Hz `stream_fine` interpolation & vel FF** | Same (200 Hz `stream_fine`) |
+| Dynamics & Feedforward | Identified URDF/YAML dynamics + friction/integral shaping + **rotor-phase-locked multi-harmonic cogging FF** | Calibrated URDF gravity + **per-axis Stribeck friction FF** + `<torque_ripple>` + host extra damping + `DM_KI` |
+| Hand Guiding (Example 9) | MIT session, gravity FF + low-damping follow (aligned with Seeed) | Same (unified MIT session loading `config/dm_calibration/`) |
 | Homing & Parking | 45°/s planned home to `0°`, ±2° settle confirm | 45°/s planned home to `home_deg=[0,-1,-1,0,0,0]°`, ±`home_tolerance_deg` confirm |
 
 > **Why RS stays on MIT instead of motor-internal POS mode:** On-robot testing showed RobStride `POS_VEL` performs poorly at low speeds compared with MIT. The B601-RS roadmap therefore focuses on **MIT + calibrated dynamics + multi-harmonic cogging cancellation**.
@@ -257,7 +257,7 @@ Using telemetry FFT and spatial-order analysis at `15–25°/s`, five successive
 
 #### Stage 3: Dynamics Identification, Friction/Integral Shaping & MIT Gain Tuning
 - **Root cause:** Full Coulomb friction feedforward amplified `tanh` stick-slip near zero-speed reversals (`±3°/s`); aggressive outer integral pulled across reversals; J5 exhibited wrist cable drag.
-- **Solution:** Added `friction_scale` (`0.35`), `ki_scale` (`0.2`), and `ripple_scale` (`1.0`) in [rebotarm_rs_dynamics.yaml](../config/rebotarm_rs_dynamics.yaml), deadband + speed gating + fast reversal bleed (`INTEGRAL_REVERSE_DECAY = 8.0 /s`) in [rs_tracking.py](../rebot_policyik_sdk/rs_tracking.py), and tuned per-joint gains (`kp=[120, 170, 180, 100, 90, 75]`, `kd=[7.5, 15.0, 17.0, 6.8, 5.0, 2.8]`).
+- **Solution:** Added `friction_scale` (`0.35`), `ki_scale` (`0.2`), and `ripple_scale` (`1.0`) in [rebotarm_rs.yaml](../config/rebotarm_rs.yaml), deadband + speed gating + fast reversal bleed (`INTEGRAL_REVERSE_DECAY = 8.0 /s`) in [rs_tracking.py](../rebot_policyik_sdk/rs_tracking.py), and tuned per-joint gains (`kp=[120, 170, 180, 100, 90, 75]`, `kd=[7.5, 15.0, 17.0, 6.8, 5.0, 2.8]`).
 
 #### Stage 4: Single-Unit Multi-Harmonic Cogging Calibration (`full_dynamic_ripple`)
 - **Root cause:** Spatial-order scans at `15°/s` revealed dominant magnetic cogging harmonics: **`k=126 / 252`** on RS-06 (J1–J3) and **`k=140 / 240 / 280`** on RS-00 (J4–J6).
@@ -277,10 +277,26 @@ Using telemetry FFT and spatial-order analysis at `15–25°/s`, five successive
 
 At `15°/s`, `0.11–0.14 mm RMS` sits near the physical floor of planetary gear backlash and RS-00 magnetic encoder nonlinearity; at typical operating speeds (`25–60°/s`), link inertia smooths motion even further.
 
-### 3. B601-DM POS_VEL & Gravity Compensation Roadmap
-1. **Standardized `POS_VEL` mode:** Both [rebotarm_dm.yaml](../config/rebotarm_dm.yaml) and [rebotarm_dm_dynamics.yaml](../config/rebotarm_dm_dynamics.yaml) default to `arm_control_mode: posvel`, writing per-axis `vel_kp/vel_ki/pos_kp/pos_ki` and speed caps following the Seeed reference.
-2. **Parking tolerance around `home_deg`:** Settle confirmation checks each joint within `±home_tolerance_deg` (default `±2°`) of configured `home_deg` (`[0, -1, -1, 0, 0, 0]°`), eliminating false homing timeouts at park.
-3. **Calibrated gravity model & Seeed-aligned hand guiding:** Integrated measured DM dynamics files into [config/dm_calibration/](../config/dm_calibration/) for example 9 MIT gravity compensation, removed false-positive repeated-sequence pauses, and relaxed overly strict guiding hold limits.
+### 3. B601-DM MIT Control & Hardware Smoothness Roadmap
+1. **Unified MIT mode & single-URDF calibration:** [rebotarm_dm.yaml](../config/rebotarm_dm.yaml) removes `POS_VEL` completely and runs uniformly in `arm_control_mode: mit` with `calibration_dir: dm_calibration`, loading the single identified URDF [reBot-DevArm_identified.urdf](../config/dm_calibration/reBot-DevArm_identified.urdf) (embedding identified COM/inertia, `<dynamics friction>`, and `<torque_ripple>`). Running [13_rs_ripple_calibrate.py](../examples/13_rs_ripple_calibrate.py) with `--config rebotarm_dm.yaml` sweeps DM joints at `[0, -45°, -60°, 0, 0, 0]°` and writes `<torque_ripple>` directly into the URDF.
+2. **200 Hz 2:1 serial phase-lock & monotonic feedback timestamps:**
+   - Dropped DM `rate` from 500/250 Hz to **200 Hz** (5 ms) so it locks cleanly 2:1 to 100 Hz path feedback (10 ms) while relieving 921600-baud USB-CDC bridge traffic, eliminating the 16.7 Hz (60 ms) burst-stall beat seen at 250 Hz.
+   - Set `DMBus.MAX_FEEDBACK_AGE = 4 * CONTROL_DT` (133.3 ms) to absorb occasional Linux USB-CDC scheduling spikes, and fixed [rs_bus.py](../rebot_policyik_sdk/rs_bus.py) so repeated feedback sequences retain their first-observed timestamp rather than jittering backwards from `monotonic() - feedback_age_s` clock skew.
+3. **Spline velocity FF, host-side extra damping & gentle integral:**
+   - Streaming `vel_ff = clip(v_ref, -1.5, 1.5)` cut wrist tracking error by 60–74%.
+   - Because Damiao MIT firmware caps wire `kd` at `5.0 Nm·s/rad` (underdamping 40:1 DM-4340P J1–J3 at 2–5 Hz), the controller adds any configured `kd > 5.0` as zero-lag host-side viscous damping on motor velocity feedback, paired with a gentle bounded deadbanded integral (`DM_KI`) to clear static friction offset.
+4. **Jacobian Z-axis decomposition & per-axis Stribeck friction FF:**
+   - Projecting joint velocity errors through the Z row of the TCP Jacobian isolated ~90% of vertical TCP bounce to **J3 (469 mm/rad lever arm)** exhibiting negative-slope Stribeck friction (`1.59 Nm` at `2–5°/s` vs `1.42 Nm` at `28°/s`).
+   - Added per-axis DM `friction_scale: [0.70, 0.45, 0.85, 0.50, 0.55, 0.55]` with `tanh(v / 0.04)` (compensating 75% of J3's real friction without overcompensating J2's `0.56 Nm`), and tuned gains to `kp=[240, 300, 350, 65, 48, 38]`, `kd=[10.5, 11.0, 11.5, 4.5, 2.8, 2.5]`.
+5. **Parking tolerance & hand guiding:** Settle confirmation checks `±home_tolerance_deg` (`5°`) around `home_deg=[0, -1, -1, 0, 0, 0]°`; example 9 reuses the calibrated URDF gravity model for Seeed-aligned hand guiding.
+
+#### Hardware Progression Summary (B601-DM, `45°/s` Example 12 Continuous TCP-Pivot Orbit)
+
+| Milestone | Key Changes | `CONE×2` Z / 3D RMS | `PITCH×2` Z / 3D RMS | `YAW×2` Z / 3D RMS | `ROLL×2` 3D RMS |
+| --- | --- | --- | --- | --- | --- |
+| `v2` | Initial MIT + velocity FF (`kd=5.0`, CAD URDF) | `0.501` / `0.559 mm` | `0.610` / `0.635 mm` | `0.479` / `0.535 mm` | `0.066 mm` |
+| `v8` | Identified URDF + 200 Hz lock + host extra damping + `DM_KI` | `0.294` / `0.346 mm` | `0.358` / `0.369 mm` | `0.270` / `0.339 mm` | `0.019 mm` |
+| **`v9` (final)** | **+ Per-axis Stribeck friction FF + J2/J3/J4 stiffness boost** | **`0.244` / `0.301 mm`** | **`0.261` / `0.273 mm`** | **`0.243` / `0.303 mm`** | **`0.015 mm`** |
 
 ## Train PPO
 
@@ -435,7 +451,7 @@ On a previously checked RS zero position the minimum readings were −0.07813° 
 .venv-hardware/bin/python examples/policyik_xyz.py --up-5mm
 ```
 
-Replay starts at the final measured posture. It tests a 5 mm lift at up to 0.05 rad/s per axis. The RS plant uses MIT gains and gravity feedforward. The DM plant approximates position–velocity control with a rate-limited reference and an integral loop. Checks cover sample timing, contact, downward excursion above 1 mm, upward travel above 6 mm, lateral motion above 2 mm and final-second error above 1 mm. Every simulated servo cycle is saved. Override the SDK interpreter with `--reader-python`.
+Replay starts at the final measured posture. It tests a 5 mm lift at up to 0.05 rad/s per axis. Both RS and DM plants replay MIT gains and calibrated gravity feedforward. Checks cover sample timing, contact, downward excursion above 1 mm, upward travel above 6 mm, lateral motion above 2 mm and final-second error above 1 mm. Every simulated servo cycle is saved. Override the SDK interpreter with `--reader-python`.
 
 Use `--from-capture` to rehearse entirely offline. Use a new output path. For a machine-readable summary on stdout add `--json`. The complete report is always written to `--output` after evaluation.
 

@@ -1,5 +1,7 @@
 """B601-RS rectangle tracking preset from the calibrated PolicyIK controller."""
 
+import xml.etree.ElementTree as ET
+
 import numpy as np
 import yaml
 
@@ -100,3 +102,61 @@ class RSTracking:
                 ripple = ripple + e_cos * np.cos(e_phase) + e_sin * np.sin(e_phase)
             tau += self.ripple_scale * ripple
         return tau + self.integral
+
+
+class UrdfRipple:
+    """Multi-harmonic cogging ripple loaded from <torque_ripple> tags inside a calibrated URDF."""
+
+    def __init__(self, offsets, harmonics, *, ripple_scale=1.):
+        self.offsets = np.asarray(offsets, dtype=float)
+        self.harmonics = harmonics  # list of (orders_6, cos_6, sin_6) arrays
+        self.ripple_scale = float(ripple_scale)
+
+    def torque(self, q):
+        if self.ripple_scale <= 0.:
+            return np.zeros(6)
+        ripple = self.offsets.copy()
+        for orders, cosines, sines in self.harmonics:
+            phase = orders * q
+            ripple = ripple + cosines * np.cos(phase) + sines * np.sin(phase)
+        return self.ripple_scale * ripple
+
+
+def load_urdf_ripple(urdf_path, *, ripple_scale=1.):
+    """Parse optional <torque_ripple> elements inside J1–J6 <joint> tags of a URDF."""
+    root = ET.fromstring(urdf_path.read_text(encoding="utf-8"))
+    by_name = {joint.attrib.get("name"): joint for joint in root.findall("joint")}
+    offsets = np.zeros(6)
+    per_joint = [[] for _ in range(6)]
+    found_any = False
+    for j, name in enumerate(JOINTS):
+        joint = by_name.get(name)
+        if joint is None:
+            continue
+        node = joint.find("torque_ripple")
+        if node is None:
+            continue
+        found_any = True
+        offsets[j] = float(node.attrib.get("offset_nm", "0.0"))
+        for term in node.findall("harmonic"):
+            order = float(term.attrib["order"])
+            cos_nm = float(term.attrib["cos_nm"])
+            sin_nm = float(term.attrib["sin_nm"])
+            if not np.isfinite([order, cos_nm, sin_nm]).all():
+                raise ValueError(f"Invalid <torque_ripple> harmonic for {name} in {urdf_path}")
+            per_joint[j].append((order, cos_nm, sin_nm))
+    if not found_any:
+        return None
+    if not np.isfinite(offsets).all():
+        raise ValueError(f"Invalid <torque_ripple> offset in {urdf_path}")
+    max_terms = max((len(items) for items in per_joint), default=0)
+    harmonics = []
+    for slot in range(max_terms):
+        orders = np.zeros(6)
+        cosines = np.zeros(6)
+        sines = np.zeros(6)
+        for j, items in enumerate(per_joint):
+            if slot < len(items):
+                orders[j], cosines[j], sines[j] = items[slot]
+        harmonics.append(np.array([orders, cosines, sines]))
+    return UrdfRipple(offsets, harmonics, ripple_scale=ripple_scale)

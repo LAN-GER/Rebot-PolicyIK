@@ -37,10 +37,6 @@ class Plant:
         mujoco.mj_forward(m, d)
         self.offset = offset
         self.references = np.asarray(start).copy()
-        self.drive_reference = self.references.copy()
-        # The replay starts from a settled pose, so initialize the simulated
-        # drive's integrator with the static load. This is not a host torque command.
-        self.drive_integral = d.qfrc_bias[[m.joint(name).dofadr[0] for name in JOINTS]].copy()
         self.origin = None
         self.trace = []
         self.handles = [MemoryMotor(self, i) for i in range(6)]
@@ -52,21 +48,6 @@ class Plant:
         m.actuator_gainprm[aid, 0] = kp
         m.actuator_biasprm[aid, 1:3] = [-kp, -kd]
         d.ctrl[aid] = pos - self.offset[i] + (tau + kd * vel) / kp
-        self._step_after_send(i)
-
-    def send_pos_vel(self, i, pos, vlim):
-        """Approximate the DM drive with a rate-limited reference and bounded integral."""
-        m, d = self.model, self.data
-        self.references[i] = pos
-        dt = m.opt.timestep
-        self.drive_reference[i] += np.clip(pos - self.drive_reference[i], -vlim * dt, vlim * dt)
-        target = self.drive_reference[i] - self.offset[i]
-        aid = self.ids[i]
-        kp = m.actuator_gainprm[aid, 0]
-        lo, hi = m.actuator_forcerange[aid]
-        self.drive_integral[i] = np.clip(self.drive_integral[i] + 2 * kp * (target - d.qpos[self.idx[i]]) * dt,
-                                         lo, hi)
-        d.ctrl[aid] = target + self.drive_integral[i] / kp
         self._step_after_send(i)
 
     def _step_after_send(self, i):
@@ -120,11 +101,6 @@ class MemoryMotor:
         assert self.mode == Mode.MIT
         self.sequence += 1
         self.plant.send(self.i, pos, vel, kp, kd, tau)
-
-    def send_pos_vel(self, pos, vlim):
-        assert self.mode == Mode.POS_VEL
-        self.sequence += 1
-        self.plant.send_pos_vel(self.i, pos, vlim)
 
     def disable(self):
         self.enabled = False

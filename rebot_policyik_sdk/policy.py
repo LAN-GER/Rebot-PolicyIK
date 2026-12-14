@@ -41,14 +41,15 @@ class JointPolicy:
         self.data = self.model.createData()
         self.feedforward = None
         self.tracking = None
+        self.urdf_ripple = None
         self.use_gravity_feedforward = use_gravity_feedforward
-        if use_gravity_feedforward and config.gravity_urdf is not None:
+        if use_gravity_feedforward:
             try:
                 from rebot_dynamics_id import FeedforwardCompensator
             except ModuleNotFoundError as exc:
                 if exc.name != "rebot_dynamics_id":
                     raise
-                raise ImportError("The selected gravity profile requires rebot-policyik-sdk[dynamics]") from exc
+                raise ImportError("Calibrated dynamics feedforward requires rebot-dynamics-id") from exc
 
             if config.rs_tracking:
                 from .rs_tracking import RSTracking
@@ -59,7 +60,9 @@ class JointPolicy:
                 self.tracking = RSTracking(self.feedforward, calibration, config.rs_tracking,
                                            ki_scale=config.ki_scale, ripple_scale=config.ripple_scale)
             else:
+                from .rs_tracking import load_urdf_ripple
                 self.feedforward = FeedforwardCompensator(mode="urdf_gravity", urdf_path=config.gravity_urdf)
+                self.urdf_ripple = load_urdf_ripple(config.gravity_urdf, ripple_scale=config.ripple_scale)
             model = self.feedforward.model
             if model.nq != 6 or list(model.names)[1:] != JOINTS:
                 raise ValueError("Gravity URDF must have six scalar joints in J1–J6 order")
@@ -149,14 +152,31 @@ class JointPolicy:
         limits = self.model.effortLimit[:6]
         return np.clip(tau, -limits, limits)
 
+    def urdf_ripple_torque(self, q_rotor):
+        if self.urdf_ripple is None:
+            return np.zeros(6)
+        return six(self.urdf_ripple.torque(six(q_rotor)))
+
+    def urdf_friction_torque(self, velocity):
+        if self.feedforward is None:
+            return np.zeros(6)
+        scale = np.asarray(self.config.friction_scale, dtype=float)
+        if not np.any(scale > 0.):
+            return np.zeros(6)
+        model = self.feedforward.model
+        fc = np.asarray(model.friction[:6], dtype=float)
+        fv = np.asarray(model.damping[:6], dtype=float)
+        if not (np.any(fc > 0.) or np.any(fv > 0.)):
+            return np.zeros(6)
+        v = six(velocity)
+        # Smooth tanh transition (0.04 rad/s ≈ 2.3 deg/s) pre-loads slow-speed Stribeck friction cleanly.
+        return scale * (fc * np.tanh(v / .04) + fv * v)
+
     def gravity(self, q):
         if not self.use_gravity_feedforward:
             return np.zeros(6)
         q = six(q)
-        if self.feedforward is None:
-            gravity = six(pin.computeGeneralizedGravity(self.model, self.data, self.model_q(q))[:6])
-        else:
-            gravity = six(self.feedforward.compute(q_meas=q))
+        gravity = six(self.feedforward.compute(q_meas=q))
         if np.any(np.abs(gravity) > self.model.effortLimit[:6]):
             raise ValueError("Gravity feedforward exceeds the URDF torque limit")
         return gravity

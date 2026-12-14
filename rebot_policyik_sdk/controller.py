@@ -19,6 +19,9 @@ from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, DEFAULT_J2_ZERO_DEG, DEFAUL
 PATH_FEEDBACK_DT = .01  # 100 Hz feedback, pacing, and outer-loop integral during path/homing
 GUIDE_DT = .01  # 100 Hz feedback and gravity update during hand guiding
 GUIDE_HOME_SETTLE = .5  # seconds to hold home after guided minimum-jerk return
+DM_KI = np.array([25., 25., 25., 12., 8., 6.])  # gentle static-friction clearing integral for DM MIT
+DM_I_LIMIT = np.array([1.2, .8, 1.2, .35, .20, .15])
+DM_I_DEADBAND = .00175  # ~0.10 deg deadband around reference
 
 
 class ControlFault(RuntimeError):
@@ -126,15 +129,14 @@ class PolicyIK:
         self._home_speed = max_home_speed
         config = load_config(config_path)
         self.hardware_config = config
-        self.arm_control_mode = "mit" if hand_guiding else config.arm_control_mode
+        self.arm_control_mode = config.arm_control_mode
         self.frame = config.frame
         weights = config.actor if actor_path is None else actor_path
         self._policy = JointPolicy(weights, config=config, j2_zero_tolerance_deg=j2_zero_tolerance_deg,
                                    j3_zero_tolerance_deg=j3_zero_tolerance_deg,
-                                   use_gravity_feedforward=self.arm_control_mode == "mit")
+                                   use_gravity_feedforward=True)
         self._geometry = HardwareGeometry(self._policy)
-        pos_vel_speed = max(self._speed, self._home_speed) if self.arm_control_mode == "posvel" else None
-        self._bus = DMBus(config, pos_vel_speed=pos_vel_speed) if config.arm == "dm" else RSBus(config)
+        self._bus = DMBus(config) if config.arm == "dm" else RSBus(config)
         self._changed = Condition()
         self._lifecycle = Lock()
         self._stop = Event()
@@ -147,6 +149,8 @@ class PolicyIK:
         self._motion_error = self._home_error = None
         self._request = Lock()
         self._xyz = None
+        self._motor_velocity = None
+        self._dm_integral = np.zeros(6)
         self._move_trace = None
         self._guide_origin = None
         self._guide_blend = 0.
@@ -171,6 +175,7 @@ class PolicyIK:
             with self._changed:
                 if self._policy.tracking is not None:
                     self._policy.tracking.integral.fill(0.)
+                self._dm_integral.fill(0.)
                 self._session += 1
                 self._geometry.set_hand_guiding(self._start_for_guiding)
                 self._guide_origin = None
@@ -219,6 +224,8 @@ class PolicyIK:
         self._previous_q, self._stamp = q, stamp
         self._axis_stamps = np.full(6, stamp)
         self._velocity = np.zeros(6)
+        self._motor_velocity = None
+        self._dm_integral.fill(0.)
 
     def _reset_at_measurement(self, q):
         if self._geometry.hand_guiding:
@@ -266,8 +273,6 @@ class PolicyIK:
         """Follow measured joints with compliant gains, or hold the measured pose."""
         if not isinstance(enabled, (bool, np.bool_)):
             raise TypeError("enabled must be a boolean")
-        if enabled and self.arm_control_mode != "mit":
-            raise MotionRejected("Hand guiding requires a separate MIT session (hand_guiding=True)")
         with self._changed:
             self._check_can_move()
             if self._request.locked():
@@ -299,7 +304,7 @@ class PolicyIK:
         return tau
 
     def get_gravity_torques(self):
-        """Six host gravity feedforward torques (N·m), zero in POS_VEL."""
+        """Six host gravity feedforward torques (N·m)."""
         with self._changed:
             self._require_feedback()
             return self._gravity.copy()
@@ -633,6 +638,22 @@ class PolicyIK:
             if self._policy.tracking is not None and self._ready and not self._geometry.hand_guiding and elapsed > 0:
                 velocity, _ = self._tracking_derivatives()
                 self._policy.tracking.update_integral(q, self._policy.reference, velocity, elapsed)
+            elif self.hardware_config.arm == "dm" and self._ready and elapsed > 0:
+                if self._geometry.hand_guiding or self._hold_reason is not None:
+                    self._dm_integral.fill(0.)
+                else:
+                    dt_i = min(elapsed, .05)
+                    active = self._goal is not None or self._home is not None
+                    if active:
+                        velocity, _ = self._tracking_derivatives()
+                        error = self._policy.reference - q
+                        residual = np.sign(error) * np.maximum(np.abs(error) - DM_I_DEADBAND, 0.)
+                        reversing = (velocity * self._dm_integral) < 0.
+                        self._dm_integral *= np.exp(-dt_i * np.where(reversing, 8., 0.))
+                        self._dm_integral += (DM_KI * self.hardware_config.ki_scale) * residual * dt_i
+                        np.clip(self._dm_integral, -DM_I_LIMIT, DM_I_LIMIT, out=self._dm_integral)
+                    else:
+                        self._dm_integral *= np.exp(-dt_i * 4.)
             if self._guide_origin is not None:
                 self._follow_measured(stamp, q)
             self._geometry.check_hold(q, self._policy.reference)
@@ -768,7 +789,32 @@ class PolicyIK:
                 self._bus.send(self._policy.reference, tau, self._stamp,
                                velocity=np.clip(velocity, -1.5, 1.5))
             elif self._guide_origin is None:
-                self._bus.send(self._policy.reference, self._gravity, self._stamp)
+                tau = self._gravity
+                vel_ff = None
+                if not self._geometry.hand_guiding and self._hold_reason is None:
+                    velocity, _ = self._tracking_derivatives()
+                    motion = self._home if self._home is not None else (self._motion if self._goal is not None else None)
+                    smooth_ff = (motion is not None and not motion.done
+                                 and (motion.traversing or getattr(motion, "fine_streaming", False)))
+                    if smooth_ff:
+                        vel_ff = np.clip(velocity, -1.5, 1.5)
+                        tau = tau + self._policy.urdf_friction_torque(velocity)
+                    limits = self._policy.model.effortLimit[:6]
+                    if self._policy.urdf_ripple is not None:
+                        age = np.clip(now - self._axis_stamps, 0., .02) if smooth_ff else 0.
+                        q_rotor = self._previous_q + velocity * age
+                        tau = tau + self._policy.urdf_ripple_torque(q_rotor)
+                    # Damiao MIT firmware clamps wire kd to 5.0 Nm*s/rad; apply any configured kd > 5.0
+                    # as small zero-lag host-side viscous damping plus gentle bounded static-friction integral.
+                    if self.hardware_config.arm == "dm":
+                        tau = tau + self._dm_integral
+                        if self._motor_velocity is not None:
+                            kd_extra = np.maximum(0., np.array([j.kd for j in self.hardware_config.joints]) - 5.0)
+                            if np.any(kd_extra > 0.):
+                                v_ref = velocity if smooth_ff else np.zeros(6)
+                                tau = tau + np.clip(kd_extra * (v_ref - self._motor_velocity), -4.0, 4.0)
+                    tau = np.clip(tau, -limits, limits)
+                self._bus.send(self._policy.reference, tau, self._stamp, velocity=vel_ff)
             else:
                 self._bus.send(self._policy.reference, self._gravity, self._stamp,
                                guide_blend=self._guide_blend)

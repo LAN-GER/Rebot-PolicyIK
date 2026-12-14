@@ -1,4 +1,4 @@
-"""DM profile selection, serial takeover and bounded parking without hardware."""
+"""DM profile selection, serial MIT takeover and bounded parking without hardware."""
 import unittest
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
@@ -8,7 +8,7 @@ import numpy as np
 from motorbridge import Mode
 
 from rebot_policyik.sdk_shadow_plant import Plant
-from rebot_policyik_sdk import MotionRejected, PolicyIK
+from rebot_policyik_sdk import PolicyIK
 from rebot_policyik_sdk.hardware_config import load_config
 from rebot_policyik_sdk.kinematics import joint_to_pose
 
@@ -39,9 +39,8 @@ class DMHardware(unittest.TestCase):
             motor.ensure_mode.assert_not_called()
             motor.enable.assert_not_called()
             motor.send_mit.assert_not_called()
-            motor.send_pos_vel.assert_not_called()
 
-    def test_pos_vel_setup_failure_aborts_before_enabling(self):
+    def test_mit_setup_failure_aborts_before_enabling(self):
         arm = PolicyIK(config_path="rebotarm_dm.yaml")
         arm._bus.channel = "dm-setup-" + uuid4().hex
         motors = [Mock() for _ in range(6)]
@@ -50,14 +49,14 @@ class DMHardware(unittest.TestCase):
             motor.get_state.return_value = state
             motor.get_state_snapshot.return_value = SimpleNamespace(
                 state=state, feedback_age_s=0., feedback_sequence=1)
-        motors[2].write_register_f32.side_effect = OSError("register write failed")
+        motors[2].ensure_mode.side_effect = OSError("MIT mode switch failed")
         with patch("rebot_policyik_sdk.rs_bus.Controller") as driver:
             driver.from_dm_serial.return_value.add_damiao_motor.side_effect = motors
-            with self.assertRaisesRegex(RuntimeError, "joint3: POS_VEL setup failed"):
+            with self.assertRaisesRegex(OSError, "MIT mode switch failed"):
                 arm.start()
         for motor in motors:
             motor.enable.assert_not_called()
-            motor.send_pos_vel.assert_not_called()
+            motor.send_mit.assert_not_called()
             motor.close.assert_called_once()
 
     def test_park_dwell_checks_configured_tolerance_around_home_target(self):
@@ -77,18 +76,18 @@ class DMHardware(unittest.TestCase):
             segment.advance(CONTROL_DT, i * CONTROL_DT, within, np.zeros(6))
         self.assertTrue(segment.done)
 
-    def test_pos_vel_packets_apply_each_drive_speed_cap(self):
+    def test_mit_packets_send_configured_gains_and_gravity(self):
         from time import monotonic
         from rebot_policyik_sdk.rs_bus import DMBus
 
         cfg = load_config("rebotarm_dm.yaml")
-        bus = DMBus(cfg, pos_vel_speed=4.)
+        bus = DMBus(cfg)
         bus.enabled = [Mock() for _ in cfg.joints]
         target = [0.1, -0.2, -0.3, 0.4, 0.5, 0.6]
-        bus.send(target, [1.] * 6, monotonic())
-        for motor, pos, cap in zip(bus.enabled, target, [4., 4., 4., 3., 3., 3.]):
-            motor.send_pos_vel.assert_called_once_with(pos, cap)
-            motor.send_mit.assert_not_called()
+        gravity = [0.0, 2.5, -1.2, 0.3, 0.1, 0.0]
+        bus.send(target, gravity, monotonic())
+        for motor, joint, pos, tau in zip(bus.enabled, cfg.joints, target, gravity):
+            motor.send_mit.assert_called_once_with(pos, 0., joint.kp, joint.kd, tau)
 
     def test_positive_j2_zero_feedback_keeps_position_targets_at_or_below_zero(self):
         cfg = load_config("rebotarm_dm.yaml")
@@ -99,7 +98,7 @@ class DMHardware(unittest.TestCase):
         arm._bus.channel = "dm-j2-zero-" + uuid4().hex
         j2 = plant.handles[1]
         with patch("rebot_policyik_sdk.rs_bus.Controller") as driver, patch.object(
-            j2, "send_pos_vel", wraps=j2.send_pos_vel
+            j2, "send_mit", wraps=j2.send_mit
         ) as send:
             driver.from_dm_serial.return_value.add_damiao_motor.side_effect = lambda i, *_: plant.handles[i - 1]
             offset[1] = np.deg2rad(2.001)
@@ -132,13 +131,11 @@ class DMHardware(unittest.TestCase):
                 driver.from_dm_serial.assert_called_once_with(arm._bus.channel, 921600)
                 self.assertEqual(serial.add_damiao_motor.call_count, 6)
                 driver.assert_not_called()
-                self.assertEqual(arm.arm_control_mode, "posvel")
-                for motor, joint in zip(plant.handles, cfg.joints):
-                    self.assertEqual(motor.mode, Mode.POS_VEL)
-                    pv = joint.pos_vel
-                    self.assertEqual(motor.registers, {25: pv.vel_kp, 26: pv.vel_ki, 27: pv.pos_kp, 28: pv.pos_ki})
-                with self.assertRaisesRegex(MotionRejected, "separate MIT session"):
-                    arm.set_hand_guiding(True)
+                self.assertEqual(arm.arm_control_mode, "mit")
+                for motor in plant.handles:
+                    self.assertEqual(motor.mode, Mode.MIT)
+                arm.set_hand_guiding(True)
+                arm.set_hand_guiding(False)
                 with arm._changed:
                     expected, _ = joint_to_pose(arm.get_joint_positions(), config_path="rebotarm_dm.yaml")
                     np.testing.assert_allclose(arm.get_position(), expected, atol=1e-9)
@@ -152,3 +149,109 @@ class DMHardware(unittest.TestCase):
                 self.assertTrue(all(not m.enabled for m in plant.handles))
             finally:
                 arm.end(home=False)
+
+    def test_urdf_ripple_writeback_and_runtime_loading(self):
+        from pathlib import Path
+        from runpy import run_path
+        from tempfile import TemporaryDirectory
+        import yaml
+
+        from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
+
+        script = run_path(str(Path(__file__).resolve().parents[1] / "examples/13_rs_ripple_calibrate.py"))
+        write_urdf = script["_write_ripple_urdf"]
+        dm_cfg = load_config("rebotarm_dm.yaml")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cal = root / "dm_cal"
+            cal.mkdir()
+            urdf = cal / dm_cfg.gravity_urdf.name
+            import xml.etree.ElementTree as ET
+            root_xml = ET.fromstring(dm_cfg.gravity_urdf.read_text(encoding="utf-8"))
+            for jnode in root_xml.findall("joint"):
+                for old in list(jnode.findall("torque_ripple")):
+                    jnode.remove(old)
+            urdf.write_text('<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root_xml, encoding="unicode") + "\n",
+                            encoding="utf-8")
+            selector = root / "dm.yaml"
+            selector.write_text(yaml.safe_dump(dict(
+                hardware_yaml=str(DEFAULT_CONFIG.parent / "rebotarm_dm.yaml"),
+                calibration_dir=str(cal),
+                ripple_scale=0.5,
+            )))
+
+            # Before calibration, urdf_ripple is None.
+            arm_before = PolicyIK(config_path=selector)
+            self.assertIsNone(arm_before._policy.urdf_ripple)
+
+            # Write J1 (with extra harmonic) and J4 directly into the DM URDF.
+            write_urdf(urdf, {
+                0: dict(order=560.0, cos_nm=0.2, sin_nm=-0.1,
+                        extra=[dict(harmonic_order=40.0, cos_nm=0.05, sin_nm=0.02)]),
+                3: dict(order=240.0, cos_nm=-0.04, sin_nm=0.08, extra=[]),
+            })
+            self.assertTrue(urdf.with_suffix(".urdf.bak").is_file())
+
+            # Partial update on J4 alone must preserve J1's existing <torque_ripple>.
+            write_urdf(urdf, {
+                3: dict(order=140.0, cos_nm=0.03, sin_nm=-0.06, extra=[]),
+            })
+
+            arm_after = PolicyIK(config_path=selector)
+            self.assertIsNotNone(arm_after._policy.urdf_ripple)
+            q = np.array([0.3, -0.5, -0.7, 0.2, -0.1, 0.4])
+            tau = arm_after._policy.urdf_ripple_torque(q)
+            exp0 = 0.5 * (0.2 * np.cos(560. * q[0]) - 0.1 * np.sin(560. * q[0])
+                          + 0.05 * np.cos(40. * q[0]) + 0.02 * np.sin(40. * q[0]))
+            exp3 = 0.5 * (0.03 * np.cos(140. * q[3]) - 0.06 * np.sin(140. * q[3]))
+            np.testing.assert_allclose(tau, [exp0, 0., 0., exp3, 0., 0.], atol=1e-6)
+
+    def test_urdf_friction_scale_per_axis_and_smooth_zero_crossing(self):
+        arm = PolicyIK(config_path="rebotarm_dm.yaml")
+        cfg = arm.hardware_config
+        self.assertIsInstance(cfg.friction_scale, tuple)
+        self.assertEqual(len(cfg.friction_scale), 6)
+        # Zero velocity yields zero friction torque; positive/negative velocities are odd-symmetric.
+        np.testing.assert_allclose(arm._policy.urdf_friction_torque(np.zeros(6)), np.zeros(6), atol=1e-12)
+        v = np.array([0.5, -0.5, 0.08, -0.08, 0.2, -0.2])
+        tau_pos = arm._policy.urdf_friction_torque(v)
+        tau_neg = arm._policy.urdf_friction_torque(-v)
+        np.testing.assert_allclose(tau_pos, -tau_neg, atol=1e-12)
+        fc = np.asarray(arm._policy.feedforward.model.friction[:6], dtype=float)
+        expected = np.asarray(cfg.friction_scale) * fc * np.tanh(v / 0.04)
+        np.testing.assert_allclose(tau_pos, expected, atol=1e-6)
+
+    def test_repeated_sequence_preserves_monotonic_sample_time(self):
+        from types import SimpleNamespace
+        from rebot_policyik_sdk.rs_bus import DMBus
+
+        bus = DMBus(load_config("rebotarm_dm.yaml"))
+        age = [0.001] * 6
+        seq = [10] * 6
+
+        class FakeMotor:
+            def __init__(self, idx):
+                self.idx = idx
+
+            def get_state(self):
+                return SimpleNamespace(fault_code=0, status_code=1, pos=0., vel=0., torq=0.)
+
+            def get_state_snapshot(self):
+                return SimpleNamespace(
+                    state=self.get_state(),
+                    feedback_age_s=age[self.idx],
+                    feedback_sequence=seq[self.idx],
+                )
+
+        bus.bus = SimpleNamespace(poll_feedback_once=lambda: None)
+        bus.motors = [FakeMotor(i) for i in range(6)]
+        bus.enabled = list(bus.motors)
+        stamp1, _, _ = bus.feedback()
+        # Simulate slight upward jitter in native feedback_age_s on repeated sequence:
+        # sample_time must stay at first-observed timestamp rather than moving backwards below stamp1.
+        age[0] = 0.004
+        stamp2, _, _ = bus.feedback()
+        self.assertGreaterEqual(stamp2, stamp1)
+
+

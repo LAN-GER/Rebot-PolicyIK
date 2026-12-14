@@ -16,6 +16,8 @@ class DriveFeedbackFault(RuntimeError):
 
 
 class RSBus:
+    MAX_FEEDBACK_AGE = 2 * CONTROL_DT
+
     def __init__(self, config=None):
         config = load_config() if config is None else config
         self.config = config
@@ -37,11 +39,10 @@ class RSBus:
         for j in self.joints:
             self.motors.append(self.bus.add_robstride_motor(j.motor_id, j.feedback_id, j.model))
 
-    @staticmethod
-    def require_fresh(stamp, stage):
+    def require_fresh(self, stamp, stage):
         age = monotonic() - stamp
-        if not 0 <= age <= 2 * CONTROL_DT:
-            raise RuntimeError(f"{stage}: pose age {age*1000:.1f} ms exceeds {2*CONTROL_DT*1000:.1f} ms")
+        if not 0 <= age <= self.MAX_FEEDBACK_AGE:
+            raise RuntimeError(f"{stage}: pose age {age*1000:.1f} ms exceeds {self.MAX_FEEDBACK_AGE*1000:.1f} ms")
 
     def measured_start(self, readers, stage):
         def read_position(m, j):
@@ -94,7 +95,7 @@ class RSBus:
             state = m.get_state()  # motorbridge 0.6 snapshots omit the decoded fault bits.
             if state is not None and state.fault_code:
                 raise DriveFeedbackFault(f"{j.name} fault {state.fault_code}")
-            if snap is None or state is None or not 0 <= snap.feedback_age_s <= 2 * CONTROL_DT:
+            if snap is None or state is None or not 0 <= snap.feedback_age_s <= self.MAX_FEEDBACK_AGE:
                 if after is not None:
                     continue  # During the handoff the first streamed frame can still be in flight.
                 raise RuntimeError(f"Missing or stale feedback from {j.name}")
@@ -105,10 +106,13 @@ class RSBus:
                 if snap.feedback_sequence < self.sequences[i]:
                     raise DriveFeedbackFault(f"Feedback sequence went backwards on {j.name}")
                 if snap.feedback_sequence == self.sequences[i]:
-                    sample_time = min(sample_time, self.sample_times[i])
+                    sample_time = self.sample_times[i]
                     if after is not None and sample_time <= after:
                         continue
                     self.require_fresh(sample_time, f"Stale feedback on {j.name}")
+                elif sample_time < self.sample_times[i]:
+                    # Guard against sub-millisecond skew between Python monotonic() and native feedback_age_s.
+                    sample_time = self.sample_times[i]
             if self.config.arm == "dm":
                 expected_status = int(m in self.enabled)
                 if snap.state.status_code != expected_status:
@@ -160,36 +164,15 @@ class RSBus:
 
 
 class DMBus(RSBus):
-    """DM serial bridge. Takeover uses timestamped DM state replies at every stage."""
+    """DM serial bridge in MIT mode. Takeover uses timestamped DM state replies at every stage."""
 
-    def __init__(self, config, *, pos_vel_speed=None):
-        super().__init__(config)
-        self.pos_vel_speed = pos_vel_speed
+    # USB-CDC serial bridges can see occasional 60–80 ms host scheduling hiccups; allow 4 control ticks (~133 ms).
+    MAX_FEEDBACK_AGE = 4 * CONTROL_DT
 
     def _open_motors(self):
         self.bus = Controller.from_dm_serial(self.channel, 921600)
         for j in self.joints:
             self.motors.append(self.bus.add_damiao_motor(j.motor_id, j.feedback_id, j.model))
-
-    def configure_mode(self):
-        if self.pos_vel_speed is None:
-            return super().configure_mode()
-        for motor, joint in zip(self.motors, self.joints):
-            pv = joint.pos_vel
-            try:
-                for register, gain in enumerate((pv.vel_kp, pv.vel_ki, pv.pos_kp, pv.pos_ki), 25):
-                    motor.write_register_f32(register, gain)
-                sleep(.02)  # Allow the drive to process POS_VEL parameters before switching.
-                motor.ensure_mode(Mode.POS_VEL, 1000)
-            except Exception as exc:
-                raise RuntimeError(f"{joint.name}: POS_VEL setup failed: {exc}") from exc
-
-    def send(self, reference, gravity, stamp, *, guide_blend=0., velocity=None):
-        if self.pos_vel_speed is None:
-            return super().send(reference, gravity, stamp, guide_blend=guide_blend, velocity=velocity)
-        for motor, joint, position in zip(self.enabled, self.joints, reference):
-            self.require_fresh(stamp, f"Before POS_VEL output to {joint.name}")
-            motor.send_pos_vel(float(position), min(joint.pos_vel.vlim, self.pos_vel_speed))
 
     def measured_start(self, readers, stage):
         requested = monotonic()

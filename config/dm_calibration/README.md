@@ -1,3 +1,3 @@
 # B601-DM 辨识文件
 
-此目录存放同一次 DM 辨识导出的一个 URDF 和一个关节动力学 YAML。DM 的位姿控制默认使用位速模式（`POS_VEL`）；[DM 动力学配置](../rebotarm_dm_dynamics.yaml) 通过 `calibration_dir` 加载该目录中的辨识文件（供示例 9 重力补偿与示例 10 `--config rebotarm_dm_dynamics.yaml` 使用）。
+此目录仅需存放一个参数辨识后的 DM URDF 文件（当前为 `reBot-DevArm_identified.urdf`，辨识惯量、质心、`<dynamics friction="..."/>` 摩擦参数与 `<torque_ripple>` 齿槽参数均直接包含在 URDF 中）。[DM 配置](../rebotarm_dm.yaml) 统一采用 MIT 控制，并通过 `calibration_dir` 加载该 URDF 作为重力、摩擦与齿槽前馈模型。

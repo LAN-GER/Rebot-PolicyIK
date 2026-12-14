@@ -43,7 +43,7 @@ class Motor:
         self.enabled = True
 
     def send_mit(self, pos, vel, kp, kd, tau):
-        assert self.enabled and vel == 0 and kp > 0 and kd > 0 and np.isfinite(tau)
+        assert self.enabled and np.isfinite(vel) and abs(vel) <= 1.5 and kp > 0 and kd > 0 and np.isfinite(tau)
         if self.fail_send:
             raise OSError("MIT transport error")
         self.sequence += 1

@@ -39,9 +39,9 @@ class HardwarePaths(unittest.TestCase):
         delayed = False
         bound = arm._speed / arm._bus.rate
 
-        def record(ref, gravity, stamp):
+        def record(ref, gravity, stamp, **kwargs):
             nonlocal delayed
-            send(ref, gravity, stamp)
+            send(ref, gravity, stamp, **kwargs)
             if arm._motion is not None and arm._motion.traversing:
                 samples.append((stamp, ref.copy()))
                 if not delayed and ref[0] > self.q[0] + .012:
@@ -74,8 +74,8 @@ class HardwarePaths(unittest.TestCase):
                 raise MotionRejected("interpolated step blocked")
             check(q, previous, candidate, velocity)
 
-        def record(ref, gravity, stamp):
-            send(ref, gravity, stamp)
+        def record(ref, gravity, stamp, **kwargs):
+            send(ref, gravity, stamp, **kwargs)
             sent.append(ref[0])
 
         with patch.object(arm._geometry, "plan", return_value=([self.q.copy(), target], target)), patch.object(

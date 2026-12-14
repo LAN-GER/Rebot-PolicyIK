@@ -20,6 +20,7 @@ class SimulatedArrival(unittest.TestCase):
 
         arm = PolicyIK(config_path="rebotarm_rs.yaml", max_joint_speed=np.deg2rad(20), max_fine_speed=np.deg2rad(15),
                        max_home_speed=np.deg2rad(15))
+        arm._policy.tracking.ripple_scale = 0.  # Ideal MuJoCo plant has no physical magnetic cogging.
         arm._bus.channel = f"mujoco-{uuid4().hex}"
         plant = Plant(np.zeros(6), np.zeros(6), arm._bus.rate)
         xyz, rotation, _ = arm._policy.fk(np.deg2rad([25., 12., 8., -5., 4., 2.]))
@@ -28,12 +29,15 @@ class SimulatedArrival(unittest.TestCase):
             motor.disable = lambda: at_disable.append(plant.data.qpos[plant.idx].copy())
         with patch("rebot_policyik_sdk.rs_bus.Controller") as bus:
             bus.return_value.add_robstride_motor.side_effect = lambda i, host, model: plant.handles[i - 1]
-            with arm:
-                self.assertTrue(arm.move_to_pose(*xyz, *pin.rpy.matrixToRpy(rotation), timeout=12.))
-                pose = arm.get_pose()
-                self.assertLessEqual(np.linalg.norm(xyz - pose[:3]), .001)
-                self.assertLessEqual(np.linalg.norm(pin.log3(rotation @ pin.rpy.rpyToMatrix(*pose[3:]).T)),
-                                     np.deg2rad(1.))
+            try:
+                with arm:
+                    self.assertTrue(arm.move_to_pose(*xyz, *pin.rpy.matrixToRpy(rotation), timeout=12.))
+                    pose = arm.get_pose()
+                    self.assertLessEqual(np.linalg.norm(xyz - pose[:3]), .001)
+                    self.assertLessEqual(np.linalg.norm(pin.log3(rotation @ pin.rpy.rpyToMatrix(*pose[3:]).T)),
+                                         np.deg2rad(1.))
+            finally:
+                arm.end(home=False)
         self.assertEqual(len(at_disable), 6)
         self.assertLessEqual(np.max(np.abs(at_disable)), .01)
 
@@ -76,7 +80,8 @@ class SimulatedArrival(unittest.TestCase):
                     raise AssertionError("Negative J2/J3 MIT position target")
                 data.ctrl[index] = pos - encoder_offset[self.i] + (tau + kd * vel) / kp
                 if self.i == 5:
-                    mujoco.mj_step(model, data)
+                    for _ in range(substeps):
+                        mujoco.mj_step(model, data)
                     mujoco.mj_forward(model, data)
                     if data.ncon:
                         raise RuntimeError("Contact in MuJoCo")
@@ -87,15 +92,20 @@ class SimulatedArrival(unittest.TestCase):
         with patch("rebot_policyik_sdk.rs_bus.Controller") as bus:
             bus.return_value.add_robstride_motor.side_effect = lambda i, host, model: motors[i - 1]
             controller = PolicyIK(config_path="rebotarm_rs.yaml")
+            controller._policy.tracking.ripple_scale = 0.  # Ideal MuJoCo plant has no physical magnetic cogging.
+            substeps = max(1, round(1. / (controller._bus.rate * model.opt.timestep)))
             controller._bus.channel = f"mujoco-{uuid4().hex}"
-            with controller as arm:
-                origin = np.array(arm.get_position())
-                for offset in offsets:
-                    goal = origin + offset
-                    self.assertTrue(arm.move_to_ik(*goal, tolerance=.001, timeout=timeout))
-                    error = np.linalg.norm(np.asarray(arm.get_position()) - goal)
-                    self.assertLessEqual(error, .001)
-                    print(f"MuJoCo offset {np.round(np.array(offset)*1000)} mm, TCP error {error*1000:.3f} mm")
+            try:
+                with controller as arm:
+                    origin = np.array(arm.get_position())
+                    for offset in offsets:
+                        goal = origin + offset
+                        self.assertTrue(arm.move_to_ik(*goal, tolerance=.001, timeout=timeout))
+                        error = np.linalg.norm(np.asarray(arm.get_position()) - goal)
+                        self.assertLessEqual(error, .001)
+                        print(f"MuJoCo offset {np.round(np.array(offset)*1000)} mm, TCP error {error*1000:.3f} mm")
+            finally:
+                controller.end(home=False)
             self.assertTrue(all(m.disabled for m in motors))
             peak_deg = max(abs(np.rad2deg(m.pos)) for m in motors)
             self.assertLessEqual(peak_deg, .5)

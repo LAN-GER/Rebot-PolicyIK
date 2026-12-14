@@ -29,7 +29,7 @@ Enter an XYZ goal in the terminal. The left arm uses Pinocchio position IK and t
 
 ## Use the hardware SDK
 
-Install the SDK from the repository root. RS defaults to SocketCAN on `can0`. DM defaults to a serial bridge on `/dev/ttyACM0`. Check the arm profile and channel, and allow clearance for motion and parking. DM has been tested in simulation and with memory-backed drives. Physical DM validation is pending. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
+Install the SDK from the repository root. RS defaults to SocketCAN on `can0`. DM defaults to a serial bridge on `/dev/ttyACM0`. Check the arm profile and channel, and allow clearance for motion and parking. Both RS and DM have been validated on physical hardware in calibrated MIT mode. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
 
 ```bash
 python3.10 -m venv .venv-hardware
@@ -41,7 +41,7 @@ The read-only preflight samples all six encoders and rehearses a 5 mm lift on si
 ```bash
 .venv/bin/python -m rebot_policyik.hardware_shadow \
   --output "runs/shadow-$(date +%Y%m%d-%H%M%S).json" && \
-.venv-hardware/bin/python examples/7_arm_ik_control.py
+.venv-hardware/bin/python examples/10_rs_calibrated_pose.py
 ```
 
 - **Enter a goal.** `x y z` keeps the current tool orientation. `x y z roll pitch yaw` sets the complete pose. Use metres and radians. For free tool orientation, use the [position-only example](examples/policyik_xyz.py).
@@ -50,65 +50,70 @@ The read-only preflight samples all six encoders and rehearses a 5 mm lift on si
 
 ### Dynamics profiles and calibration files
 
-Install the feedforward dependency once to use calibrated dynamics or gravity feedforward.
-
-```bash
-.venv-hardware/bin/python -m pip install -e "./rebot_policyik_sdk[dynamics]"
-```
+This project is unified around **calibrated dynamics profiles**: both [rebotarm_rs.yaml](config/rebotarm_rs.yaml) and [rebotarm_dm.yaml](config/rebotarm_dm.yaml) load their identified dynamics pair via `calibration_dir`, and `rebot-dynamics-id` is installed automatically with the SDK.
 
 **Calibrated pose control (example 10)**
 
-After identification, stop the controller and replace the previous pair in [config/rs_calibration/](config/rs_calibration/) (RS) or [config/dm_calibration/](config/dm_calibration/) (DM) with one URDF and one joint dynamics YAML from the same run. Keep the original export names. The example loads the pair at startup and prints both paths and the active control mode.
+After identification, stop the controller and place one URDF + one joint dynamics YAML from the same RS run into [config/rs_calibration/](config/rs_calibration/), or a **single calibrated URDF** (with identified inertial parameters embedded) into [config/dm_calibration/](config/dm_calibration/) for DM, replacing the previous files. Keep the original export names. The example loads them at startup and prints the resolved paths and control mode.
 
 ```bash
-# RS (default)
+# RS (default via config/rebotarm.yaml -> rebotarm_rs.yaml)
 .venv-hardware/bin/python examples/10_rs_calibrated_pose.py --check-only
 .venv-hardware/bin/python examples/10_rs_calibrated_pose.py
 
-# DM (loads config/dm_calibration/, POS_VEL control)
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm_dynamics.yaml --check-only
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm_dynamics.yaml
+# DM (loads config/dm_calibration/, MIT control with calibrated gravity FF)
+.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm.yaml --check-only
+.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm.yaml
 ```
 
-Use `--check-only` to load and validate the calibration files offline. In a hardware session, targets and homing work as in example 7. You can also pass `--config rebotarm_rs_dynamics.yaml` or `--config rebotarm_dm_dynamics.yaml` directly to example 7.
+Use `--check-only` to load and validate the calibration files offline.
 
-RS MIT gains and low-speed smoothness parameters (`tracking_gains.kp/kd`, `friction_scale`, `ki_scale`, `ripple_scale`) are configured in [rebotarm_rs_dynamics.yaml](config/rebotarm_rs_dynamics.yaml) and take effect on restart. RS runs a **250 Hz fixed-phase, send-first MIT loop** to avoid 1 Mbps CAN saturation, with single-unit multi-harmonic cogging feedforward (`full_dynamic_ripple`) phase-locked to the extrapolated rotor angle. [RS dynamics profile](config/rebotarm_rs_dynamics.yaml) · [DM dynamics profile](config/rebotarm_dm_dynamics.yaml)
+RS MIT gains (`joints[].kp/kd`) and low-speed smoothness parameters (`friction_scale`, `ki_scale`, `ripple_scale`) are configured directly in [rebotarm_rs.yaml](config/rebotarm_rs.yaml) and take effect on restart. RS runs a **250 Hz fixed-phase, send-first MIT loop** to avoid 1 Mbps CAN saturation, with single-unit multi-harmonic cogging feedforward (`full_dynamic_ripple`) phase-locked to the extrapolated rotor angle. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
 
-**RS ripple calibration & continuous trajectory demos (examples 11–13)**
+**RS / DM ripple calibration & continuous trajectory demos (examples 11–13)**
 
 ```bash
-# Example 13: Single-unit multi-harmonic RS cogging ripple calibration (writes config/rs_calibration/joint_dynamics.yaml)
+# Example 13: Single-unit multi-harmonic cogging ripple calibration
+# RS (writes config/rs_calibration/joint_dynamics.yaml)
 .venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --check-only
 .venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --joints 1 2 3 4 5 6
+
+# DM (writes <torque_ripple> tags directly into config/dm_calibration/*.urdf)
+.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --config rebotarm_dm.yaml --check-only
+.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --config rebotarm_dm.yaml --joints 1 2 3 4 5 6
 
 # Example 11: Six-axis continuous C2 spline TCP sweep (supports --max-joint-speed-deg-s, --axes, --log-csv)
 .venv-hardware/bin/python examples/11_tcp_6axis_sweep.py --max-joint-speed-deg-s 15 --axes x z --repeats-per-axis 1
 
-# Example 12: Continuous TCP-pivot orientation & cone-orbit demo
+# Example 12: Continuous TCP-pivot orientation & cone-orbit demo (RS / DM)
 .venv-hardware/bin/python examples/12_tcp_point_orbit.py
+.venv-hardware/bin/python examples/12_tcp_point_orbit.py --config rebotarm_dm.yaml --max-joint-speed-deg-s 45
 ```
 
 See the full engineering roadmap and hardware measurements in [Development notes & technical roadmap](docs/development-notes.en.md#technical-roadmap-and-hardware-optimization).
 
-### DM position–velocity control
+### DM MIT control
 
 ```bash
-.venv-hardware/bin/python examples/7_arm_ik_control.py --config rebotarm_dm.yaml
+.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm.yaml
 ```
 
-DM uses `POS_VEL` by default for six-axis IK, holding and homing (both [rebotarm_dm.yaml](config/rebotarm_dm.yaml) and [rebotarm_dm_dynamics.yaml](config/rebotarm_dm_dynamics.yaml) set `arm_control_mode: posvel`). The base DM profile configures the inner position and velocity loops and each joint’s speed limit under `joints[].pos_vel`. Each command carries only a target angle and a speed limit. The calibrated DM dynamics files in [config/dm_calibration/](config/dm_calibration/) supply the gravity model for example 9 (MIT hand guiding) and can be verified offline with example 10 `--check-only`. [DM profile](config/rebotarm_dm.yaml) · [DM calibration directory](config/dm_calibration/) · [Development notes](docs/development-notes.en.md#dynamics-profiles-and-gains)
+DM uses **MIT mode** uniformly for six-axis IK, holding, hand guiding, and homing ([rebotarm_dm.yaml](config/rebotarm_dm.yaml) sets `arm_control_mode: mit`, `rate: 200` locked 2:1 to 100 Hz path feedback with send-first scheduling, and `calibration_dir: dm_calibration`). It loads [config/dm_calibration/reBot-DevArm_identified.urdf](config/dm_calibration/reBot-DevArm_identified.urdf) directly for calibrated gravity, per-axis `<dynamics friction>` Stribeck feedforward (`friction_scale`), and `<torque_ripple>` cogging feedforward, alongside spline velocity feedforward, host-side extra damping above Damiao's `5.0 Nm·s/rad` wire cap, and a gentle bounded integral term. [DM profile](config/rebotarm_dm.yaml) · [DM calibration directory](config/dm_calibration/) · [Development notes](docs/development-notes.en.md#dynamics-profiles-and-gains)
 
-DM accepts J2 zero-position readings up to +2° by default. The initial hold target is capped at 0°. The controller collision-checks the sweep from the measured angle to the hold target. Parking settle confirmation checks that each measured joint angle is within ±2° of its configured `home_deg` target (`[0, -1, -1, 0, 0, 0]°` on DM).
+DM accepts J2 zero-position readings up to +2° by default. The initial hold target is capped at 0°. The controller collision-checks the sweep from the measured angle to the hold target. Parking settle confirmation checks that each measured joint angle is within `±home_tolerance_deg` of its configured `home_deg` target (`[0, -1, -1, 0, 0, 0]°` on DM).
 
 ### Hand guiding with gravity compensation
 
-Example 9 starts a separate MIT session for either arm and computes the joint gravity torques `g(q)` from the six measured angles and sends them as MIT feedforward. Feedback and gravity torques update at 30 Hz. MIT commands stream at 250 Hz by default on RS and 500 Hz on DM. Support the unloaded arm at startup. After taking over at the measured pose, the controller blends from holding gains to compliant gains over 0.5 s. The joint references then follow the arm as you guide it by hand. Compensation depends on the model and load. Support the arm and keep its path clear. [Example code](examples/9_gravity_compensation.py) · [Seeed reference implementation](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/gravity_compensation.py)
+Example 9 starts a separate MIT session for either arm and computes the joint gravity torques `g(q)` from the six measured angles and calibrated gravity model, sending them as MIT feedforward. Guiding feedback and gravity torques update at 100 Hz; MIT commands stream at 250 Hz on RS and 200 Hz on DM. Support the unloaded arm at startup. After taking over at the measured pose, the controller blends from holding gains to compliant gains over 0.5 s. The joint references then follow the arm as you guide it by hand. Compensation depends on the model and load. Support the arm and keep its path clear. [Example code](examples/9_gravity_compensation.py) · [Seeed reference implementation](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/gravity_compensation.py)
 
 ```bash
-.venv-hardware/bin/python examples/9_gravity_compensation.py --config rebotarm_rs_dynamics.yaml
+# RS (default)
+.venv-hardware/bin/python examples/9_gravity_compensation.py
+# DM
+.venv-hardware/bin/python examples/9_gravity_compensation.py --config rebotarm_dm.yaml
 ```
 
-Enter `tau` to show the six model feedforward torques in N·m, `hold` to hold the current posture, or `guide` to resume hand guiding. With the arm still and the return path clear, enter `q` to park the selected arm (examples default to a 45°/s per-joint homing cap) and disable after settling. Hand guiding uses the compliance gains under `gravity_compensation` in the base device profile. Holding restores the selected profile’s per-joint MIT gains. To use the calibrated DM gravity model from [config/dm_calibration/](config/dm_calibration/) and MIT holding gains on DM, install the feedforward dependency and pass `--config rebotarm_dm_dynamics.yaml` to example 9.
+Enter `tau` to show the six model feedforward torques in N·m, `hold` to hold the current posture, or `guide` to resume hand guiding. With the arm still and the return path clear, enter `q` to park the selected arm (examples default to a 45°/s per-joint homing cap) and disable after settling. Hand guiding uses the compliance gains under `gravity_compensation`, and holding restores the profile’s per-joint MIT gains.
 
 Hand guiding and stationary hold use the measured joint angles directly. On `q`, the controller plans the return within the URDF joint ranges. If the measured pose is outside the homing range, the controller holds it and reports the reason.
 
@@ -123,7 +128,7 @@ from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.controllers import RebotArmEndPose
 ```
 
-`RebotArm()` reads this project's arm selector. If your application passes a hardware YAML explicitly, point it to the corresponding project profile. Continue using `ctrl.start()`, `ctrl.move_to_ik(...)` and `ctrl.end()`. Compatibility covers the six-axis pose interface in example 7, with MIT on RS and position–velocity control on DM by default. The application manages the gripper separately. [Complete example](examples/7_arm_ik_control.py)
+`RebotArm()` reads this project's arm selector. If your application passes a hardware YAML explicitly, point it to the corresponding project profile. Continue using `ctrl.start()`, `ctrl.move_to_ik(...)` and `ctrl.end()`. Compatibility covers six-axis pose control, with calibrated MIT control on both RS and DM. The application manages the gripper separately. [Complete example](examples/10_rs_calibrated_pose.py)
 
 ## Train and evaluate
 

@@ -24,7 +24,7 @@ from rebot_policyik_sdk.motion import ContinuousTrajectoryMotion
 from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/rebotarm_rs_dynamics.yaml"
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/rebotarm_rs.yaml"
 MAX_JOINT_SPEED_DEG_S = 90.
 DEFAULT_SPEED_DEG_S = 90.
 FINE_SPEED_DEG_S = 15.
@@ -185,7 +185,7 @@ def _check_offline(arm, point_xyz, base_rpy, *, mode, tilt_rad, roll_rad, radius
 def main(argv=None):
     parser = CommandParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", default=DEFAULT_CONFIG,
-                        help="硬件/动力学配置 / Hardware or dynamics YAML (default: rebotarm_rs_dynamics.yaml)")
+                        help="机械臂配置 / Arm profile YAML (default: rebotarm_rs.yaml)")
     parser.add_argument("--point", nargs=3, type=float, default=[0.3, 0.0, 0.3], metavar=("X", "Y", "Z"),
                         help="TCP 固定目标点 (m) / Target TCP point XYZ in metres (default: 0.3 0 0.3)")
     parser.add_argument("--center-rpy-deg", nargs=3, type=float, default=[0.0, 25.0, 0.0], metavar=("R", "P", "Y"),
@@ -234,10 +234,10 @@ def main(argv=None):
                    j3_zero_tolerance_deg=args.j3_zero_tolerance_deg)
     config = arm.policy.hardware_config
     print_device(arm.policy)
-    if config.arm_control_mode == "posvel":
-        print(f"DM · POS_VEL 位速控制 / Position–velocity control · {config.rate:g} Hz")
-    elif config.rs_tracking:
+    if config.rs_tracking:
         print(f"RS · {config.rs_tracking} · {config.rate:g} Hz · kp={[j.kp for j in config.joints]} kd={[j.kd for j in config.joints]}")
+    else:
+        print(f"{config.arm.upper()} · MIT · {config.rate:g} Hz · kp={[j.kp for j in config.joints]} kd={[j.kd for j in config.joints]}")
     print(f"目标点/Point XYZ={args.point} m  基准姿态/Base RPY={args.center_rpy_deg}° · 模式/Mode {args.mode} (连续 C2 样条) · "
           f"倾角/Tilt ±{args.tilt_deg:g}° · 自转/Roll ±{args.roll_deg:g}° · 半径/Radius {args.radius*1000:.0f} mm · "
           f"速度/Speed {args.max_joint_speed_deg_s:g}°/s", flush=True)
