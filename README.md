@@ -41,29 +41,31 @@ python3.10 -m venv .venv-hardware
 ```bash
 .venv/bin/python -m rebot_policyik.hardware_shadow \
   --output "runs/shadow-$(date +%Y%m%d-%H%M%S).json" && \
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py
+.venv-hardware/bin/python examples/10_policyIK_pose.py
 ```
 
 - **输入目标**　`x y z` 保持当前末端姿态，`x y z roll pitch yaw` 指定完整位姿。位置用米，角度用弧度。只控制位置、允许末端自由转向时，使用 [纯位置示例](examples/policyik_xyz.py)。
 - **查看状态**　`state` 显示六个关节角，`end_state` 显示末端位姿。可恢复的目标错误会显示原因，机械臂保持位置，等待下一次输入。
 - **退出**　`q` 规划回零，确认稳定后失能。若回零受阻且仍能保持，清空路径后输入 `q` 重试。支撑好机械臂后可输入 `disable` 手动失能。
 
+示例 10 每个目标默认限时 60 秒。路径、精调和回零的每轴参考速度上限分别为 40°/s、15°/s 和 45°/s。`--max-joint-speed-deg-s` 调整路径上限（`0 < v ≤ 90°/s`），精调上限取路径上限与 15°/s 中的较小值。用 `--timeout` 调整目标时限。
+
 ### 动力学配置与辨识文件
 
 本工程已统一为**全参数辨识版本**，所有真机配置（[RS 配置](config/rebotarm_rs.yaml) 与 [DM 配置](config/rebotarm_dm.yaml)）均默认通过 `calibration_dir` 加载辨识动力学文件，安装 SDK 时会自动安装 `rebot-dynamics-id` 前馈依赖。
 
-**辨识位姿控制（示例 10）**
+**PolicyIK 位姿控制（示例 10）**
 
 每次辨识完成后，停止当前控制程序，将 **RS** 同一次导出的 **一个 URDF 和一个关节动力学 YAML** 放入 [config/rs_calibration/](config/rs_calibration/)，或将 **DM** 辨识后的 **单个 URDF 文件**（辨识参数内嵌于 URDF 中）放入 [config/dm_calibration/](config/dm_calibration/)，替换上一组。可直接保留导出文件名。程序每次启动时自动加载并打印实际路径和模式。模型网格、MJCF 和辨识报告无需复制。
 
 ```bash
 # RS（默认，通过 config/rebotarm.yaml 指向 rebotarm_rs.yaml）
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --check-only
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py
+.venv-hardware/bin/python examples/10_policyIK_pose.py --check-only
+.venv-hardware/bin/python examples/10_policyIK_pose.py
 
 # DM（加载 config/dm_calibration/，MIT 控制 + 辨识重力前馈）
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm.yaml --check-only
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm.yaml
+.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml --check-only
+.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml
 ```
 
 `--check-only` 会在连接电机前完成加载和离线校验并退出。
@@ -93,7 +95,7 @@ RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scal
 # 仅离线物理估算初值（不连真机；加 --apply 可直接写回配置）
 .venv-hardware/bin/python examples/14_mit_autotune.py --offline-only
 .venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --check-only
-# 真机两阶段全自动寻优（分轴摩擦校验 + 安全闭环 kp/kd 寻优，自动备份并写回 YAML；可加 --dry-run 预览）
+# 真机两阶段自动调参（--dry-run 仍执行真机试验，跳过 YAML 写回）
 .venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --dry-run
 ```
 
@@ -102,12 +104,14 @@ RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scal
 ### DM MIT 控制
 
 ```bash
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm.yaml
+.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml
 ```
 
 DM 的六轴 IK、保持、手动拖动与回零统一使用 **MIT 模式**（[DM 配置](config/rebotarm_dm.yaml) 设置 `arm_control_mode: mit`、`rate: 200` 与 `calibration_dir: dm_calibration`），与 100 Hz 路径反馈严格 `2:1` 锁相并启用发送拍优先；直接加载 [config/dm_calibration/reBot-DevArm_identified.urdf](config/dm_calibration/reBot-DevArm_identified.urdf) 中的辨识重力、分轴 `<dynamics friction>` 摩擦前馈（`friction_scale`）与 `<torque_ripple>` 齿槽前馈，并在运行中自动叠加样条速度前馈、主机侧补充阻尼（突破达妙协议 `kd ≤ 5.0` 上限）及轻量限幅积分。[DM 配置](config/rebotarm_dm.yaml) · [DM 辨识目录](config/dm_calibration/) · [开发文档](docs/development-notes.md#动力学配置和增益)
 
-DM 的 J2 零位反馈默认可到 +2°，首次保持指令最高仍为 0°。控制器会用实测角度检查当前位置到保持指令之间的碰撞。回零停放判稳按配置的停放参考 `home_deg`（DM 为 `[0, -1, -1, 0, 0, 0]°`）检查各轴实测误差在 `home_tolerance_deg` 以内。
+DM 配置允许 J2、J3 的零位反馈最高到 +2°，两轴的位置指令上限为 0°。位姿控制退出时，DM 的停放目标为 `home_deg: [0, -1, -1, 0, 0, 0]`，逐轴判稳容差为 `home_tolerance_deg: 5.0`，单位均为度。RS 的停放目标为六轴 0°，逐轴判稳容差为 ±2°。
+
+DM 位姿控制启动时，`j3_positive_zero_tolerance_deg: 2.0` 允许从 J3 实测角位于 `(-0.5°, +2°]` 的折叠区起抬，J3 首次保持目标为 `-1°`。起抬只允许解除启动时已有的 `link2 ↔ link4` 和 `link2 ↔ link5` 接触。每对连杆分离后立即恢复该对的碰撞检查，其他碰撞照常拦截。反馈确认退出折叠区且通过完整碰撞检查后，才进入正常控制。
 
 ### 手动拖动与重力补偿
 
@@ -120,9 +124,9 @@ DM 的 J2 零位反馈默认可到 +2°，首次保持指令最高仍为 0°。�
 .venv-hardware/bin/python examples/9_gravity_compensation.py --config rebotarm_dm.yaml
 ```
 
-输入 `tau` 查看 J1–J6 的模型重力力矩（N·m），`hold` 固定当前位置，`guide` 恢复拖动。停稳并清空回程路径后输入 `q`，控制器按所选型号规划回零（示例默认回零参考速度上限为 45°/s），确认停稳到位后失能。拖动时的柔顺增益来自配置的 `gravity_compensation`，保持时会恢复各轴 MIT 增益。
+输入 `tau` 查看 J1–J6 的模型重力力矩（N·m），`hold` 固定当前位置，`guide` 恢复拖动。停稳并确认路径净空后输入 `q` 开始回程，参考速度上限为 45°/s。拖动时的柔顺增益来自配置的 `gravity_compensation`，保持时会恢复各轴 MIT 增益。
 
-手动拖动和原位保持直接使用实测关节角。输入 `q` 时，控制器按 URDF 的关节范围规划回零。若当前位置超出回零范围，控制器保持当前位置并提示原因。
+手动拖动和原位保持直接使用实测关节角。示例 9 从实测姿态沿五次曲线直接回到配置的停放位，操作者负责监护回程并确认路径净空。
 
 拖动或回零期间若程序出错，只要六轴反馈仍有效且能安全发送保持指令，机械臂就锁定当前姿态，终端显示原因。拖动暂停后可输入 `guide` 恢复，回零暂停后可输入 `q` 重试。若反馈持续过期、驱动报告故障或保持指令无法安全执行，控制器会请求失能。
 
@@ -135,7 +139,7 @@ from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.controllers import RebotArmEndPose
 ```
 
-使用 `RebotArm()` 会读取本项目的选型配置。若原来显式传入硬件 YAML，请改为本项目对应的配置。继续使用原有的 `ctrl.start()`、`ctrl.move_to_ik(...)` 和 `ctrl.end()`。兼容范围为六轴位姿控制，RS 与 DM 均统一使用带辨识动力学前馈的 MIT 模式。夹爪由应用单独管理。[完整示例](examples/10_rs_calibrated_pose.py)
+使用 `RebotArm()` 会读取本项目的选型配置。若原来显式传入硬件 YAML，请改为本项目对应的配置。继续使用原有的 `ctrl.start()`、`ctrl.move_to_ik(...)` 和 `ctrl.end()`。兼容范围为六轴位姿控制，RS 与 DM 均统一使用带辨识动力学前馈的 MIT 模式。夹爪由应用单独管理。[完整示例](examples/10_policyIK_pose.py)
 
 ## 训练与评估
 

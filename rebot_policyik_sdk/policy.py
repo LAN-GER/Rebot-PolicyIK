@@ -85,8 +85,9 @@ class JointPolicy:
         for i, tolerance in ((1, j2_zero_tolerance_deg), (2, j3_zero_tolerance_deg)):
             if self.low[i] == 0:
                 self.feedback_low[i] -= np.deg2rad(tolerance)
-        if self.high[1] == 0:
-            self.feedback_high[1] += np.deg2rad(config.j2_positive_zero_tolerance_deg)
+        for i, tolerance in ((1, config.j2_positive_zero_tolerance_deg), (2, config.j3_positive_zero_tolerance_deg)):
+            if self.high[i] == 0:
+                self.feedback_high[i] += np.deg2rad(tolerance)
         for pose in setup["fk_checks"]:
             p, r, _ = self.fk(six(pose["q"]))
             if max(np.abs(p - pose["xyz"]).max(), np.abs(r - pose["rotation"]).max()) > 1e-5:

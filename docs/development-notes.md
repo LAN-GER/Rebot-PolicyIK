@@ -4,18 +4,18 @@
 
 **版本**　训练与仿真 0.1.0 · 真机 SDK 0.6.0
 
-终端同时显示中文和英文。示例 7 和纯位置示例加 `--details` 可查看逐轴运动诊断，评估加 `--details` 可查看逐回合指标。影子预检默认显示结论和报告路径，脚本需读取标准输出 JSON 时请加 `--json`。命令行遇到未处理异常时会显示一行原因；开发调试时可设置 `POLICYIK_DEBUG=1` 查看该异常的调用栈。下列命令仅查询版本。
+终端同时显示中文和英文。示例 10 和纯位置示例加 `--details` 可查看逐轴运动诊断，评估加 `--details` 可查看逐回合指标。影子预检默认显示结论和报告路径，脚本需读取标准输出 JSON 时请加 `--json`。命令行遇到未处理异常时会显示一行原因。开发调试时可设置 `POLICYIK_DEBUG=1` 查看该异常的调用栈。下列命令仅查询版本。
 
 ```bash
 .venv/bin/python -m rebot_policyik.train --version
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --version
+.venv-hardware/bin/python examples/10_policyIK_pose.py --version
 ```
 
 用 MuJoCo 和 PPO 分别训练 reBot B601-RS 和 B601-DM，并通过 Python SDK 控制六轴真机。运动时，RRT-Connect 在关节空间规划整臂路径，PolicyIK 在目标附近闭环精调。训练任务跟踪基座系绝对 XYZ；真机 SDK 另提供带 RPY 的位姿接口，RS 控制 Seeed 模型的 `gripper_end`，DM 控制 `end_link`。
 
 ## 选择 RS 或 DM
 
-训练、交互仿真、实时 IK 对比、影子预检和真机示例 7 共用仓库根目录下的 [config/rebotarm.yaml](../config/rebotarm.yaml)。默认是 RS。使用 DM 时，把文件中唯一的 `hardware_yaml` 改为下面这一行，然后重新启动程序。
+训练、交互仿真、实时 IK 对比、影子预检和真机示例 10 共用选型配置。默认是 RS。使用 DM 时，修改 `hardware_yaml` 后重启程序。[选型配置](../config/rebotarm.yaml)
 
 ```yaml
 hardware_yaml: rebotarm_dm.yaml
@@ -53,12 +53,12 @@ DM 预览显示由官方碰撞网格生成的凸分片，手指覆盖整个开�
 两款真机共用同一个命令：
 
 ```bash
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py
+.venv-hardware/bin/python examples/10_policyIK_pose.py
 ```
 
-**DM 回零**采用 `[0, -1, -1, 0, 0, 0]°` 停放参考。严格六轴零位在当前模型中不满足 1.5 mm 的总碰撞余量。启动会检查实测起点，回程会检查停放位和整条路径；六轴实测角度须各自在配置的停放参考 `home_deg` ±2° 内、低速连续稳定 0.2 秒才会失能。若实测起点就在模型拒绝的区域，启动会在使能前报告原因。RS 的回零参考仍为六轴 0°。DM 使用独立的关节限位，RS 的 J2/J3 下限反馈容差仅适用于 RS。
+**位姿控制回零**使用所选配置的 `home_deg` 和 `home_tolerance_deg`。DM 目标为 `[0, -1, -1, 0, 0, 0]°`，逐轴判稳容差为 ±5°。RS 目标为六轴 0°，容差为 ±2°。回零检查停放位与整条路径，到达目标容差且六轴低速连续稳定 0.2 秒后失能。[RS 配置](../config/rebotarm_rs.yaml) · [DM 配置](../config/rebotarm_dm.yaml)
 
-DM 的串口路径和电机反馈已用内存驱动与 MuJoCo 验证，尚未在 DM 实机验证。可先运行以下只读预检，它采集实际编码器数据，在模拟电机中预演向上 5 mm。预检报告记录所选型号。
+DM 可以先运行只读影子预检，采集实际编码器数据并在模拟电机中预演向上 5 mm。预检报告记录所选型号。
 
 ```bash
 .venv/bin/python -m rebot_policyik.hardware_shadow --config rebotarm_dm.yaml --output "runs/dm-shadow-$(date +%Y%m%d-%H%M%S).json"
@@ -83,12 +83,12 @@ uv run --frozen python -m rebot_policyik.sim_xyz
 
 ### 真机交互行为
 
-`examples/10_rs_calibrated_pose.py` 输入三个数时保持当前末端姿态，输入六个数时采用指定姿态。只关心位置、允许夹爪自由转向时，运行 `examples/policyik_xyz.py`。同一个 XYZ 在两种姿态要求下可能得到不同的规划结果。
+`examples/10_policyIK_pose.py` 输入三个数时保持当前末端姿态，输入六个数时采用指定姿态。只关心位置、允许夹爪自由转向时，运行 `examples/policyik_xyz.py`。同一个 XYZ 在两种姿态要求下可能得到不同的规划结果。
 
 - **目标被拒绝**：例如固定姿态下找不到无碰撞终点，终端输出原因，继续发送上一条保持指令，可以直接输入新目标。
 - **运动途中超时或出错**：控制器取消目标，在可验证的位置保持，终端继续等待输入。已走过的路段不会自动反向执行。
-- **退出**：输入 `q` 后规划回零。六轴编码器全部进入停放参考 `home_deg` ±2° 内且低速稳定后失能。回零受阻时，只要仍能保持，终端允许重试。
-- **反馈有效期**：每轴反馈按该序号首次采样的时间计算新鲜度，有效期为两个控制周期（约 66.7 ms）；超过有效期仍未收到新帧时视为反馈过期并触发故障保护。
+- **退出**　输入 `q` 后规划回零。六轴编码器全部进入 `home_deg` 的逐轴容差且低速稳定后失能。回零受阻时，只要仍能保持，终端允许重试。
+- **反馈有效期**　每轴反馈沿用相同序号首次采样的时间戳。最大年龄约为 RS 66.7 ms、DM 133.3 ms。反馈过期会触发故障保护。
 - **驱动或通信故障**：如果无法验证或维持位置，控制循环报告故障并尝试失能。
 
 ## 在仿真窗口里输入位置
@@ -124,7 +124,7 @@ uv run --frozen python -m rebot_policyik.sim_xyz
    +from rebot_policyik_sdk.controllers import RebotArmEndPose
    ```
 
-**然后照常运行原工程的启动命令。** 原来的 `ctrl.start()`、`ctrl.move_to_ik(...)` 和 `ctrl.end()` 可以原样使用，运动由 RRT-Connect 规划路径，PolicyIK 负责末端精调。[本项目对应的示例 7](../examples/10_rs_calibrated_pose.py)
+**然后照常运行原工程的启动命令。** 原来的 `ctrl.start()`、`ctrl.move_to_ik(...)` 和 `ctrl.end()` 可以原样使用，运动由 RRT-Connect 规划路径，PolicyIK 负责末端精调。[本项目的位姿示例 10](../examples/10_policyIK_pose.py)
 
 `RebotArmEndPose.move_to_ik(x, y, z, roll=0, pitch=0, yaw=0)` 使用基座系位姿。交互示例只输入 XYZ 时会读取当前 RPY 并显式传入。成功返回 `True`，超时或可恢复的拒绝返回 `False`，原因见 `ctrl.last_error`。驱动和回零故障继续以异常报告。正常退出执行规划回零并确认到位后失能。自行集成时需处理 `HomeHoldingError`：回零受阻时保持有力，排除障碍后可再次调用 `ctrl.end()`。项目自带的交互示例已接入重试提示。原有 `PolicyIK.move_to_ik(x,y,z)` 保留自由姿态的纯位置语义。
 
@@ -143,7 +143,7 @@ python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
 ```
 
-**基础真机参数**按型号保存在 YAML 中。`channel` 为 SocketCAN 接口或 DM 串口路径，`rate` 为 MIT 发送频率（RS 默认 250 Hz，DM 默认 200 Hz），`joints` 按 J1–J6 列出电机型号、ID 和各轴 MIT 增益。路径阶段反馈为 100 Hz，末端精调 PPO 更新为 30 Hz（配合发送拍线性插值）。示例 9–13、纯位置示例和影子预检均支持 `--config 文件路径`，Python 接口使用 `PolicyIK(config_path=...)`。配置中的相对路径从声明它的 YAML 所在目录解析。[RS 配置](../config/rebotarm_rs.yaml) · [DM 配置](../config/rebotarm_dm.yaml)
+**基础真机参数**按型号保存在 YAML 中。`channel` 为 SocketCAN 接口或 DM 串口路径，`rate` 为 MIT 发送频率（RS 默认 250 Hz，DM 默认 200 Hz），`joints` 按 J1–J6 列出电机型号、ID 和各轴 MIT 增益。路径阶段反馈为 100 Hz，末端精调 PPO 更新为 30 Hz（配合发送拍线性插值）。示例 9–14、纯位置示例和影子预检均支持 `--config 文件路径`，Python 接口使用 `PolicyIK(config_path=...)`。配置中的相对路径从声明它的 YAML 所在目录解析。[RS 配置](../config/rebotarm_rs.yaml) · [DM 配置](../config/rebotarm_dm.yaml)
 
 ```python
 from rebot_policyik_sdk import MotionRejected, PolicyIK
@@ -162,10 +162,10 @@ with PolicyIK() as arm:
 ```
 
 - `start()` 打开所选型号的通道，读取六轴实测角并初始化保持参考。RS 的 J2、J3 默认分别容许零位反馈低至 −0.2° 和 −2°。用 `PolicyIK(j2_zero_tolerance_deg=0.10, j3_zero_tolerance_deg=2.0)` 可为本次会话分别选择 −0.10° 和 −2° 的反馈下限。J3 在 0° 到 +2° 之间的读数按实际角度处理。两轴的负反馈在所选容差内时，首次 MIT 位置参考取 0°。后续位置指令同样受训练模型与 Seeed URDF 的共同限位约束，末端位置和重力前馈使用原始反馈角度。进入 `with` 会调用此方法。连接期间应由本程序独占六轴控制权。
-- 启动时六轴并行读取编码器，依次使能。每轴确认使能后，程序重新采集六轴位置、核对与保持参考的偏差、再按所选模式向已使能的轴发送保持指令。每次下发使用的姿态须在 66.7 ms 内。六轴均取得接管后的实时反馈，`start()` 才返回。日志中的 `physical_setpoints_sent` 统计影子预检阶段，实机启动可在设置 XYZ 目标之前发送保持指令。
+- 启动时先读取六轴实测角并校验保持路径，再切换到 MIT 模式并依次使能。每轴确认使能后，重新采集六轴位置、核对保持参考并向已使能的轴发送保持指令。RS 用并行寄存器读取，DM 请求新鲜的六轴状态帧。六轴均取得接管后的实时反馈，`start()` 才返回。
 - `move_to_ik(x, y, z, *, tolerance=0.001, timeout=15.0)` 阻塞等待，超时包含求解、规划与实际运动。每段按速度上限运行，长距离换点可显式指定更长的 `timeout`。规划在调用方线程运行，电机线程继续发送保持参考。目标被拒绝时继续发送原保持指令。运动中出错时取消当前目标，转为经检查的位置保持并抛出 `MotionRejected`。两个交互示例会显示原因并等待下一次输入。编码器估算的末端位置进入容差后保持参考，持续判稳 0.20 秒后返回 `True`。超时后保持位置并返回 `False`。到位误差由编码器和官方正运动学估计。调用者负责选择可达目标并保证运动空间净空。当前策略跟踪 XYZ，末端方向自由。
 - `get_position()` 返回最新有效反馈对应的 `(x, y, z)`。反馈超时、关节越界、驱动或发送故障会中止控制并报告异常。
-- `end()` 或正常离开 `with` 时，以六轴实测角为起点，沿 RRT-Connect 检查过的关节路径到达所选型号的回零参考 `home_deg`。回零采用 Seeed 的五次最小跃度曲线，每段时长按最大关节角差的两倍除以速度上限计算。如果保持指令与规划起点有微小差别，会先平滑衔接两个参考，然后进入回程。回零每轴速度上限由 `max_home_speed` 指定，默认 0.05 rad/s，同时受 `max_joint_speed` 限制。最后保持配置的回零参考，给反馈单独留出 3 秒。当 J1–J6 的实测角度各自与 `home_deg` 的偏差不超过 2°（含边界），且各轴实测速度的绝对值均不超过 0.05 rad/s，连续满足 0.2 秒后，程序确认回零并失能。回程需要净空，零位需要有支撑。[Seeed 官方 safe_home 实现](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/rebotarm_endpose_controller.py#L175-L227)
+- 位姿控制调用 `end()` 或正常离开 `with` 时，从六轴实测角沿经 RRT-Connect 检查的路径回到 `home_deg`。五次最小跃度曲线的段时长由行程、速度和加速度上限决定。`PolicyIK` 的回零速度上限由 `max_home_speed` 独立指定，默认 0.05 rad/s。最后一个参考下发后最多等待 3 秒。实测角进入 `home_tolerance_deg` 的逐轴容差、各轴速度不超过 0.05 rad/s，连续保持 0.2 秒后确认回零并失能。[Seeed 官方 safe_home 实现](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/rebotarm_endpose_controller.py#L175-L227)
 - `end(home=False)` 可直接失能。在示例按下 Ctrl+C 时会请求回零。普通 Python 异常传出已启动的 `with` 块时，SDK 尝试保持并抛出 `PositionHoldingError`。此时伺服线程仍在运行，终端显示原始错误，等待操作者输入 `q` 回零或在支撑好后输入 `disable`。自行集成时，在 `with` 外捕获该异常并保留控制器供人工处理。如果业务代码在 `finally` 里显式调用 `end()`，该调用仍会请求回零。回程无路、被拒或超时且可验证保持时，SDK 抛出 `HomeHoldingError`，继续发送经检查的保持指令和重力补偿，拒绝新运动。排除障碍后调用 `arm.end()` 重试，支撑好后可显式调用 `arm.end(home=False)` 手动失能。硬件急停、驱动故障、反馈或发送中断、无可验证保持姿态时无法保证回零；软件停止运动并尽力关闭驱动。
 - `PolicyIK(actor_path=..., max_joint_speed=...)` 可替换同格式模型或设置关节参考速度上限。默认使用包内 TorchScript 模型及每轴 0.05 rad/s。
 
@@ -177,26 +177,31 @@ with PolicyIK() as arm:
 
 启动后终端显示 `RRT-Connect + PolicyIK`。每行输入三个用空格分隔的基座系绝对坐标，单位为米。到位后机械臂保持位置，可继续输入下一组坐标。超时会报告原因并保持当前位置，继续等待输入。加 `--details` 可查看详细诊断，SDK 调用者可通过 `diagnostics=report` 取得完整数据。可在启动命令末尾加三个坐标作为首个目标，也可加 `--up-5mm` 先从当前位置上移 5 mm。两种方式到位后都进入同一个输入提示。
 
-确认回零路径畅通、零位有支撑后，输入 `q` 并回车，六轴将回到关节零位再失能。输入结束（Ctrl+D）也会正常回零退出，空行继续等待。Ctrl+C 也会请求回零。
+确认回零路径畅通、停放位有支撑后，输入 `q` 并回车，六轴将回到所选配置的停放位再失能。Ctrl+D 和 Ctrl+C 也会请求回零。空行继续等待。
 
 ### 动力学配置和增益
 
-DM 的 `j2_positive_zero_tolerance_deg` 默认设为 2°，仅放宽 J2 在 0° 上限附近的编码器反馈范围。接管时首条 J2 指令最高为 0°，控制器用原始反馈检查到保持指令之间的碰撞。影子预检在 `tolerated_zero_readings` 中记录容差内的正向读数。[DM 配置](../config/rebotarm_dm.yaml)
+DM 配置中的 `j2_positive_zero_tolerance_deg` 和 `j3_positive_zero_tolerance_deg` 均为 `2.0`，用于两轴在 0° 上限附近的正向反馈。两轴位置指令上限为 0°。影子预检在 `tolerated_zero_readings` 中记录容差内的读数。[DM 配置](../config/rebotarm_dm.yaml)
+
+DM 位姿控制启动时，J3 在 `(-0.5°, +2°]` 内会将首次保持参考设为 `-1°`。起抬只允许解除启动时已有的 `link2 ↔ link4` 和 `link2 ↔ link5` 接触，每对分离后立即恢复该对的检查。其余接触、超限与反馈故障会中止接管。六轴使能后，控制器等待 J3 实测降到 `-0.5°` 或以下且保持路径通过完整碰撞检查，再进入正常控制。若等待超过 2 秒，启动中止并尝试失能。[DM 接管实现](../rebot_policyik_sdk/controller.py)
 
 - **RS**　[RS 配置](../config/rebotarm_rs.yaml)统一通过 `calibration_dir: rs_calibration` 加载一份辨识 URDF 和一份关节动力学 YAML，并直接配置 MIT 增益与 `friction_scale`、`ki_scale`、`ripple_scale`。示例 10 默认通过 `config/rebotarm.yaml` 选择此配置，`--check-only` 会打印实际文件和解析后的模式，然后离线退出。完整的更新步骤见[快速使用](../README.md#动力学配置与辨识文件)。
-- **DM**　[DM 配置](../config/rebotarm_dm.yaml)统一使用 `arm_control_mode: mit`、`rate: 200`，并通过 `calibration_dir: dm_calibration` 加载 [config/dm_calibration/reBot-DevArm_identified.urdf](../config/dm_calibration/reBot-DevArm_identified.urdf)（辨识质心、惯量、`<dynamics friction>` 摩擦参数与 `<torque_ripple>` 齿槽参数均直接写在单一 URDF 中，无需额外的 YAML）。启动时，SDK 在使能前将六个关节切换为 `Mode.MIT`，所有控制帧发送位置参考、平滑样条速度前馈、MIT 增益以及辨识重力/分轴摩擦/齿槽前馈与主机侧补充阻尼；示例 10 传入 `--config rebotarm_dm.yaml` 时即以全辨识 MIT 模式运行，`--check-only` 会离线校验该辨识模型。[DM 配置](../config/rebotarm_dm.yaml)
+- **DM**　使用 `arm_control_mode: mit` 和 `rate: 200`，从 `calibration_dir: dm_calibration` 加载单一辨识 URDF。质心、惯量、`<dynamics friction>` 摩擦参数与 `<torque_ripple>` 齿槽参数来自该 URDF。启动时先设置 MIT 模式再使能，运行时按控制阶段叠加重力、速度、摩擦、齿槽前馈和主机侧补充阻尼。[DM 配置](../config/rebotarm_dm.yaml) · [辨识 URDF](../config/dm_calibration/reBot-DevArm_identified.urdf)
 - **增益**　RS 和 DM 的 MIT 增益均直接在各自配置的 `joints` 中设置（自定义外层包装配置仍可用 `tracking_gains.kp/kd` 覆盖）。示例 9 的柔顺增益在 `gravity_compensation` 中调整。
+
+随仓库提供的 RS 配置使用 `friction_scale: 0.45`、`ki_scale: 0.2` 和 `ripple_scale: 1.0`，`rs_tracking: auto` 读取当前辨识文件后解析为 `full_dynamic_ripple`。DM 的 `friction_scale` 按 J1–J6 为 `[0.75, 0.55, 0.85, 0.50, 0.65, 0.70]`，`ripple_scale` 为 `1.0`。[RS 配置](../config/rebotarm_rs.yaml) · [DM 配置](../config/rebotarm_dm.yaml)
 
 RS 的 `rs_tracking: auto` 根据辨识 YAML 选择模式。纯物理参数使用 `full_dynamic`，包含完整六轴偏置和齿槽谐波系数时使用 `full_dynamic_ripple`（支持主谐波 `harmonic_order/cos_nm/sin_nm` 及可选多谐波列表 `extra`）。本机偏置和谐波适用于辨识时的机械臂及编码器零位，可用 [13_rs_ripple_calibrate.py](../examples/13_rs_ripple_calibrate.py) 按单机现场快速标定。配置同时提供 `friction_scale`（摩擦前馈缩放）、`ki_scale`（外环积分缩放）和 `ripple_scale`（齿槽前馈缩放）；若只需使用物理参数，可显式设置 `rs_tracking: full_dynamic` 或 `ripple_scale: 0.0`。同一目录留多份同类型文件、缺失其中一份或配置缺少 `calibration_dir` 时，加载会报错。
 
 RS 全动力学跟踪在 **250 Hz 固定相位 MIT 发送循环**中运行（路径阶段上层反馈为 100 Hz，反馈新鲜时发送拍优先于反馈读取执行）：重力、惯量与摩擦前馈基于连续轨迹参考 `q_ref`、`v_ref`、`a_ref` 计算，**高阶齿槽前馈则单独按每轴实测角 + 平滑参考速度的时间外推 `q_rotor = q_meas + v_ref * clip(now - axis_stamps, 0, 0.02)` 锁相计算**；外环积分按反馈周期更新，带死区、低速门控与换向快速泄放。DM 在 **200 Hz 固定相位、发送拍优先 MIT 循环**（与 100 Hz 路径反馈严格 2:1 锁相）中发送位置参考、平滑样条速度前馈、MIT 增益以及 URDF 辨识重力、分轴 `tanh(v / 0.04)` 摩擦前馈与 `<torque_ripple>` 齿槽前馈，并对配置中超过达妙协议硬件上限（`5.0 Nm·s/rad`）的阻尼叠加主机侧零延迟粘性阻尼及轻量限幅积分 `DM_KI`。[DM 配置](../config/rebotarm_dm.yaml) · [DM 辨识目录](../config/dm_calibration/)
 
-### 按官方示例输入末端位姿
+### 在真机上输入末端位姿
 
-从项目根目录启动位姿示例。默认零位反馈容差为 J2 0.2°、J3 2°，两轴指令下限均为 0°。输入 `q` 后，六轴沿规划路径回到配置的停放位置 `home_deg`，各轴实测角度与 `home_deg` 的偏差在 ±2° 内且低速稳定后自动失能。
+从项目根目录启动 PolicyIK 位姿示例。默认由选型配置选择 RS，单次切换 DM 时传入 `--config rebotarm_dm.yaml`。加 `--check-only` 可离线加载模型、策略和辨识文件，并打印解析后的模式和频率。
 
 ```bash
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py
+.venv-hardware/bin/python examples/10_policyIK_pose.py
+.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml --check-only
 ```
 
 运行中单帧跟踪误差超过 0.04 rad 不触发失能。控制器根据编码器反馈限制新参考沿误差增大方向的推进量，落后时减速或等待追上。逐轴使能时仍核对接管姿态。
@@ -207,11 +212,11 @@ RS 全动力学跟踪在 **250 Hz 固定相位 MIT 发送循环**中运行（路
 
 位姿目标超时后，终端显示保持状态、执行阶段、耗时和末端误差。加 `--details` 可查看动作结束时的 PPO 次数、估算 XYZ 和逐轴诊断。
 
-从 SDK 0.4.11 起，沿规划路径运动和回零时，每次发送关节指令都在当前关节路径段上重新计算五次曲线的位置参考，并用最近有效的六轴反馈复查该步的限位和碰撞。按 RS 配置的 500 Hz 发送频率和 20°/s 路径速度上限，每次发送的关节路径增量最多约 0.04°。发送延迟时路径进度相应放慢。反馈、路点交接、到位判稳和 PPO 精调仍按 30 Hz 运行。
+沿规划路径运动和回零时，每次 MIT 发送都重算五次曲线上的位置参考，并用最近有效的六轴反馈复查限位和碰撞。RS 与 DM 的默认发送频率分别为 250 Hz 和 200 Hz，路径和回零反馈为 100 Hz，末端精调反馈和 PPO 更新为 30 Hz。发送延迟或关节跟踪滞后时，参考推进相应放慢。
 
 SDK 0.4.12 在运动中按每帧编码器反馈调整路径推进速度。关节跟不上时，将剩余可用的参考提前量分摊到后续发送周期，减少在同一反馈周期内先走后停。末端精调根据当前位姿残差和雅可比估算每次修正造成的平移与旋转，限制参考累积速度。加 `--details` 可查看路径跟踪降速的周期数和发送间隔最大值。
 
-位姿示例沿规划路径移动时，每轴参考速度上限为 **20°/s**。末端精调和退出回零时，每轴上限为 **15°/s**。进入位姿容差后，精调自动减速以稳定到位。传入 `--max-joint-speed-deg-s 5` 会将三个阶段都限制在 5°/s。直接调用 SDK 时可用 `PolicyIK(max_joint_speed=math.radians(20), max_fine_speed=math.radians(15), max_home_speed=math.radians(15))` 配置同样的速度。
+位姿示例默认每轴路径上限为 **40°/s**，精调上限为 **15°/s**，回零上限为 **45°/s**。`--max-joint-speed-deg-s 5` 将路径和精调限制在 5°/s，回零仍采用独立的 45°/s 上限。直接调用 SDK 时可用 `PolicyIK(max_joint_speed=math.radians(40), max_fine_speed=math.radians(15), max_home_speed=math.radians(45))` 配置相同的默认速度。
 
 输入 `x y z roll pitch yaw`，位置是基座坐标系中的米，姿态是弧度，采用 Seeed 的 RPY 约定。输入 `x y z` 时，目标姿态取输入时的实测 RPY。RS 的控制点为 `gripper_end`，DM 的控制点为 `end_link`。输入 `state` 查看六个关节角，`end_state` 查看当前 XYZ 和 RPY。可复制当前的六个数作为第一次输入；到位后保持，等待下一目标。
 
@@ -239,7 +244,7 @@ SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)
 | 末端精调（PolicyIK） | 30 Hz PPO / 6D 直线 DLS + **250 Hz 线性插值与速度前馈**（`stream_fine`） | 同左（200 Hz `stream_fine`） |
 | 动力学与前馈 | 辨识 URDF/YAML 全动力学 + 摩擦/积分整形 + **多谐波齿槽转子角锁相前馈** | 辨识 URDF 重力 + **分轴 Stribeck 摩擦前馈** + `<torque_ripple>` + 主机侧超 5.0 阻尼 + 轻积分 |
 | 手动拖动（示例 9） | MIT 会话，纯重力补偿 + 低阻尼跟随（对齐 Seeed 体验） | 同左（统一 MIT 会话，直接加载 `config/dm_calibration/`） |
-| 回零与安全停放 | 45°/s 规划回零至 `0°`，±2° 判稳失能 | 45°/s 规划回零至 `home_deg=[0,-1,-1,0,0,0]°`，±`home_tolerance_deg` 判稳 |
+| 示例 10 回零 | 45°/s 上限，目标为六轴 `0°`，逐轴 ±2° 判稳 | 45°/s 上限，目标为 `[0, -1, -1, 0, 0, 0]°`，逐轴 ±5° 判稳 |
 
 > **为什么 RS 坚持走 MIT 而不走电机内置 POS 模式？** 实机对比表明 RobStride 电机在 `POS_VEL` 模式下低速跟踪与平顺度明显劣于 MIT，因此 B601-RS 的技术路线明确锁定在 **MIT + 辨识动力学前馈 + 多谐波齿槽抑制**。
 
@@ -489,7 +494,7 @@ Seeed 每个目标从当前实测仿真关节角求解一次，再用求出的�
 
 复查某份已有报告时，加 `--capture 报告路径 --from-capture` 即可按该记录的实测起点检查。此命令只读取文件。
 
-回调位于 [rs_mit_trial.py](../rebot_policyik/rs_mit_trial.py)。官方示例 7 的 `move_to_ik()` 用 Pinocchio 根据 XYZ 和姿态计算关节目标。本项目的 PPO 策略根据 XYZ 和六轴反馈以 30 Hz 更新关节参考，使用项目内的 `gripper_end` 模型、按实测角度计算的重力前馈和内存电机组。SDK 按 RS 配置的 500 Hz 发送位置参考、零期望速度、配置的刚度与阻尼以及重力力矩。[官方示例 7](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/example/7_arm_ik_control.py) · [官方控制循环](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/reBotArm_control_py/controllers/rebotarm_endpose_controller.py)
+离线回调根据 XYZ 和六轴反馈以 30 Hz 更新关节参考，使用项目内的 `gripper_end` 模型、按实测角度计算的重力前馈和内存电机组。回放按 RS 配置的 MIT 发送频率输出位置参考、零期望速度、各轴增益与重力力矩。[RS 回调实现](../rebot_policyik/rs_mit_trial.py)
 
 需要保留硬件 Python 可加载的策略时，可加 `--save-actor runs/rs-servo-16k/actor.pt`，输出路径须为新文件。诊断回调是 `RSMITTrial(actor_path, latest, holding_reference, hold)`。由已经负责机械臂保持的控制器在自己的 SDK 循环内调用它，提供带单调时钟时间戳的六轴实测角度和速度、当前保持参考，以及接管保持的回调。当前实现只控制六轴，首次试验固定为 4 秒。参考变化限制为每轴 0.05 rad/s，试验结束、反馈超时、关节越界或轨迹越出本次试验范围时，控制权交回保持回调。本节的验证命令使用内存电机。上面的公开 `PolicyIK` 接口管理实际六轴电机的生命周期。
 

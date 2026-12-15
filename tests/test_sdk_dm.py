@@ -116,6 +116,93 @@ class DMHardware(unittest.TestCase):
             self.assertEqual(send.call_args_list[0].args[0], 0.)
             self.assertTrue(all(packet.args[0] <= 0. for packet in send.call_args_list))
 
+    def test_folded_start_lifts_j3_to_clearance_before_streaming(self):
+        arm = PolicyIK(config_path="rebotarm_dm.yaml")
+        cfg = arm.hardware_config
+        arm._bus.channel = "dm-folded-start-" + uuid4().hex
+        folded = np.deg2rad([0., -1., .57920, 0., 0., 0.])
+        target = folded.copy()
+        target[2] = np.deg2rad(-1.)
+        plant = Plant(folded, np.zeros(6), cfg.rate, cfg)
+        j3_pos = plant.idx[2]
+
+        def step(axis):
+            if axis == 5:
+                plant.data.qpos[j3_pos] = max(target[2], plant.data.qpos[j3_pos] - np.deg2rad(.25))
+
+        with patch("rebot_policyik_sdk.rs_bus.Controller") as driver, patch.object(
+            plant, "_step_after_send", side_effect=step
+        ), patch.object(plant.handles[2], "send_mit", wraps=plant.handles[2].send_mit) as send:
+            driver.from_dm_serial.return_value.add_damiao_motor.side_effect = lambda i, *_: plant.handles[i - 1]
+            try:
+                arm.start()
+                np.testing.assert_allclose(arm._policy.reference, target)
+                self.assertLessEqual(arm.get_joint_positions()[2], np.deg2rad(-.5))
+            finally:
+                arm.end(home=False)
+            self.assertTrue(send.called)
+            self.assertTrue(all(packet.args[0] == target[2] for packet in send.call_args_list))
+        with self.assertRaisesRegex(RuntimeError, "violates the collision model"):
+            arm._geometry.check_hold(folded, target)
+
+    def test_folded_start_rejects_other_contacts_and_feedback_above_two_degrees(self):
+        arm = PolicyIK(config_path="rebotarm_dm.yaml")
+        cfg = arm.hardware_config
+        arm._bus.channel = "dm-folded-blocked-" + uuid4().hex
+        for j3, j4, error in ((.57920, 30., "violates the collision model"),
+                              (2., -30., "violates the collision model"),
+                              (2.001, -30., r"joint3 measured 2.00100 deg .*2.00000 deg")):
+            with self.subTest(j3=j3, j4=j4):
+                q = np.deg2rad([0., -1., j3, j4, 0., 0.])
+                plant = Plant(q, np.zeros(6), cfg.rate, cfg)
+                with patch("rebot_policyik_sdk.rs_bus.Controller") as driver:
+                    driver.from_dm_serial.return_value.add_damiao_motor.side_effect = lambda i, *_: plant.handles[i - 1]
+                    with self.assertRaisesRegex((RuntimeError, ValueError), error):
+                        arm.start()
+                self.assertTrue(all(m.mode is None and not m.enabled for m in plant.handles))
+
+    def test_folded_start_rejects_new_or_returning_contact_while_the_other_pair_remains(self):
+        arm = PolicyIK(config_path="rebotarm_dm.yaml")
+        cfg = arm.hardware_config
+        arm._bus.channel = "dm-folded-recontact-" + uuid4().hex
+        # At -0.3° only link2↔link5 remains. At +0.57920° both pairs are in contact.
+        for initial, feedback in ((-.3, (.57920,)), (.57920, (-.3, .57920))):
+            with self.subTest(initial=initial):
+                q = np.deg2rad([0., -1., initial, 0., 0., 0.])
+                plant = Plant(q, np.zeros(6), cfg.rate, cfg)
+                measured = []
+
+                def step(axis):
+                    if axis == 5:
+                        degrees = feedback[len(measured)]
+                        plant.data.qpos[plant.idx[2]] = np.deg2rad(degrees)
+                        measured.append(degrees)
+
+                with patch("rebot_policyik_sdk.rs_bus.Controller") as driver, patch.object(
+                    plant, "_step_after_send", side_effect=step
+                ):
+                    driver.from_dm_serial.return_value.add_damiao_motor.side_effect = lambda i, *_: plant.handles[i - 1]
+                    with self.assertRaisesRegex(RuntimeError, "violates the collision model"):
+                        arm.start()
+                self.assertEqual(tuple(measured), feedback)
+                self.assertTrue(all(not m.enabled for m in plant.handles))
+                self.assertIsNone(arm._thread)
+
+    def test_folded_start_disables_drives_if_j3_does_not_clear(self):
+        arm = PolicyIK(config_path="rebotarm_dm.yaml")
+        cfg = arm.hardware_config
+        arm._bus.channel = "dm-folded-timeout-" + uuid4().hex
+        q = np.deg2rad([0., -1., .57920, -30., 0., 0.])
+        plant = Plant(q, np.zeros(6), cfg.rate, cfg)
+        with patch("rebot_policyik_sdk.rs_bus.Controller") as driver, patch.object(
+            plant, "_step_after_send"
+        ), patch("rebot_policyik_sdk.controller.DM_FOLD_CLEAR_TIMEOUT", 0.):
+            driver.from_dm_serial.return_value.add_damiao_motor.side_effect = lambda i, *_: plant.handles[i - 1]
+            with self.assertRaisesRegex(RuntimeError, "DM folded startup timed out"):
+                arm.start()
+        self.assertTrue(all(m.mode == Mode.MIT and not m.enabled for m in plant.handles))
+        self.assertIsNone(arm._thread)
+
     def test_six_axis_serial_move_and_park(self):
         cfg = load_config("rebotarm_dm.yaml")
         arm = PolicyIK(config_path="rebotarm_dm.yaml", max_joint_speed=np.deg2rad(20),

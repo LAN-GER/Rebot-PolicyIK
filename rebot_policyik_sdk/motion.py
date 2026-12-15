@@ -92,11 +92,16 @@ class HardwareGeometry:
         self.command_low[:] = self.model_low if enabled else self.ik_low
         self.command_high[:] = self.model_high if enabled else self.ik_high
 
-    def check_hold(self, q, reference):
+    def check_hold(self, q, reference, *, initial_contact_pairs=frozenset()):
         if self.hand_guiding:
-            return
-        if not self.guard.measured_edge_valid(q, reference):
-            raise RuntimeError("Measured pose or holding reference violates the collision model")
+            return frozenset()
+        if initial_contact_pairs:
+            measured_pairs = self.guard.departure_contacts(q, reference, initial_contact_pairs)
+            if measured_pairs is not None:
+                return measured_pairs
+        elif self.guard.measured_edge_valid(q, reference):
+            return frozenset()
+        raise RuntimeError("Measured pose or holding reference violates the collision model")
 
     def check_guided_step(self, measured, previous, target, velocity):
         # Hand guiding is operator-supervised (like Seeed GravityCompensation):

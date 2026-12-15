@@ -13,6 +13,13 @@ GEOM_PADDING = .00075  # metres per collision geom, in the planning model only
 ROTATION_WEIGHT = .10
 
 
+def edge_samples(start, end):
+    delta = end - start
+    count = max(1, int(np.ceil(np.linalg.norm(delta) / EDGE_RESOLUTION)))
+    for i in range(count + 1):
+        yield start + delta * (i / count)
+
+
 def rotation_error(target, actual):
     """Shortest rotation taking actual to target, expressed in base axes (rad)."""
     quat, delta = np.empty(4), np.empty(3)
@@ -60,12 +67,31 @@ class JointPlanner:
         return self.in_bounds(end) and self.collision_free_edge(start, end)
 
     def collision_free_edge(self, start, end):
-        count = max(1, int(np.ceil(np.linalg.norm(end - start) / EDGE_RESOLUTION)))
-        for i in range(count + 1):
-            self.probe.qpos[self.env.q_idx] = start + (end - start) * (i / count)
+        for q in edge_samples(start, end):
+            self.probe.qpos[self.env.q_idx] = q
             if not self.clear_geometry():
                 return False
         return True
+
+    def departure_contacts(self, start, end, allowed_pairs):
+        """Return the measured contact pairs if the sweep only releases them and ends clear."""
+        if not self.in_bounds(end):
+            return None
+        geom_bodies = self.model.geom_bodyid
+        start_pairs = None
+        remaining_pairs = allowed_pairs
+        for q in edge_samples(start, end):
+            self.probe.qpos[self.env.q_idx] = q
+            if self.clear_geometry():
+                pairs = frozenset()
+            else:
+                pairs = frozenset(frozenset((geom_bodies[c.geom1], geom_bodies[c.geom2])) for c in self.probe.contact)
+            if not pairs <= remaining_pairs:
+                return None
+            if start_pairs is None:
+                start_pairs = pairs
+            remaining_pairs = pairs
+        return start_pairs if not remaining_pairs else None
 
     def tcp_at(self, q):
         self.probe.qpos[self.env.q_idx] = q

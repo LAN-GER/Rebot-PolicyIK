@@ -41,29 +41,31 @@ The read-only preflight samples all six encoders and rehearses a 5 mm lift on si
 ```bash
 .venv/bin/python -m rebot_policyik.hardware_shadow \
   --output "runs/shadow-$(date +%Y%m%d-%H%M%S).json" && \
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py
+.venv-hardware/bin/python examples/10_policyIK_pose.py
 ```
 
 - **Enter a goal.** `x y z` keeps the current tool orientation. `x y z roll pitch yaw` sets the complete pose. Use metres and radians. For free tool orientation, use the [position-only example](examples/policyik_xyz.py).
 - **Inspect the arm.** `state` shows the six joint angles. `end_state` shows the tool pose. After a recoverable rejection the terminal reports the reason and the arm holds while waiting for another goal.
 - **Exit.** Enter `q` to plan the return to park. The drives disable after settling. If parking is blocked and a hold can be maintained, clear the path and enter `q` to retry. Support the arm before entering `disable` to disable manually.
 
+Example 10 gives each target 60 s by default. The per-joint reference speed caps are 40°/s for the path, 15°/s for refinement and 45°/s for parking. `--max-joint-speed-deg-s` sets the path cap (`0 < v ≤ 90°/s`) and also caps refinement at the lower of that value and 15°/s. Use `--timeout` to change the target timeout.
+
 ### Dynamics profiles and calibration files
 
-This project is unified around **calibrated dynamics profiles**: both [rebotarm_rs.yaml](config/rebotarm_rs.yaml) and [rebotarm_dm.yaml](config/rebotarm_dm.yaml) load their identified dynamics pair via `calibration_dir`, and `rebot-dynamics-id` is installed automatically with the SDK.
+Both hardware profiles load their calibration through `calibration_dir`. The SDK installs `rebot-dynamics-id` as a dependency. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
 
-**Calibrated pose control (example 10)**
+**PolicyIK pose control (example 10)**
 
 After identification, stop the controller and place one URDF + one joint dynamics YAML from the same RS run into [config/rs_calibration/](config/rs_calibration/), or a **single calibrated URDF** (with identified inertial parameters embedded) into [config/dm_calibration/](config/dm_calibration/) for DM, replacing the previous files. Keep the original export names. The example loads them at startup and prints the resolved paths and control mode.
 
 ```bash
 # RS (default via config/rebotarm.yaml -> rebotarm_rs.yaml)
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --check-only
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py
+.venv-hardware/bin/python examples/10_policyIK_pose.py --check-only
+.venv-hardware/bin/python examples/10_policyIK_pose.py
 
 # DM (loads config/dm_calibration/, MIT control with calibrated gravity FF)
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm.yaml --check-only
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm.yaml
+.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml --check-only
+.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml
 ```
 
 Use `--check-only` to load and validate the calibration files offline.
@@ -93,7 +95,7 @@ RS MIT gains (`joints[].kp/kd`) and low-speed smoothness parameters (`friction_s
 # Offline physics-based initial estimate only (add --apply to write directly)
 .venv-hardware/bin/python examples/14_mit_autotune.py --offline-only
 .venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --check-only
-# Live two-stage hardware auto-tune (per-axis friction check + guarded kp/kd search; add --dry-run to preview)
+# Live two-stage hardware auto-tune (--dry-run still runs the hardware trials and skips YAML writeback)
 .venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --dry-run
 ```
 
@@ -102,12 +104,14 @@ See the full engineering roadmap and hardware measurements in [Development notes
 ### DM MIT control
 
 ```bash
-.venv-hardware/bin/python examples/10_rs_calibrated_pose.py --config rebotarm_dm.yaml
+.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml
 ```
 
 DM uses **MIT mode** uniformly for six-axis IK, holding, hand guiding, and homing ([rebotarm_dm.yaml](config/rebotarm_dm.yaml) sets `arm_control_mode: mit`, `rate: 200` locked 2:1 to 100 Hz path feedback with send-first scheduling, and `calibration_dir: dm_calibration`). It loads [config/dm_calibration/reBot-DevArm_identified.urdf](config/dm_calibration/reBot-DevArm_identified.urdf) directly for calibrated gravity, per-axis `<dynamics friction>` Stribeck feedforward (`friction_scale`), and `<torque_ripple>` cogging feedforward, alongside spline velocity feedforward, host-side extra damping above Damiao's `5.0 Nm·s/rad` wire cap, and a gentle bounded integral term. [DM profile](config/rebotarm_dm.yaml) · [DM calibration directory](config/dm_calibration/) · [Development notes](docs/development-notes.en.md#dynamics-profiles-and-gains)
 
-DM accepts J2 zero-position readings up to +2° by default. The initial hold target is capped at 0°. The controller collision-checks the sweep from the measured angle to the hold target. Parking settle confirmation checks that each measured joint angle is within `±home_tolerance_deg` of its configured `home_deg` target (`[0, -1, -1, 0, 0, 0]°` on DM).
+The DM profile accepts J2 and J3 zero-position readings up to +2°. Both joints have a 0° position command ceiling. On exit from pose control, DM targets `home_deg: [0, -1, -1, 0, 0, 0]` with a per-joint settling tolerance of `home_tolerance_deg: 5.0`, in degrees. RS targets six zeros with a ±2° tolerance per joint.
+
+With `j3_positive_zero_tolerance_deg: 2.0`, DM pose control can start with J3 in the folded range `(-0.5°, +2°]` and initially holds J3 at a `-1°` target. Takeover can release initial contacts between `link2` and `link4` or between `link2` and `link5`. Collision checks resume for each pair as soon as it separates. All other collisions block takeover. Normal control begins once feedback confirms that J3 has left the folded range and the full collision check passes.
 
 ### Hand guiding with gravity compensation
 
@@ -120,9 +124,9 @@ Example 9 starts a separate MIT session for either arm and computes the joint gr
 .venv-hardware/bin/python examples/9_gravity_compensation.py --config rebotarm_dm.yaml
 ```
 
-Enter `tau` to show the six model feedforward torques in N·m, `hold` to hold the current posture, or `guide` to resume hand guiding. With the arm still and the return path clear, enter `q` to park the selected arm (examples default to a 45°/s per-joint homing cap) and disable after settling. Hand guiding uses the compliance gains under `gravity_compensation`, and holding restores the profile’s per-joint MIT gains.
+Enter `tau` to show the six model feedforward torques in N·m, `hold` to hold the current posture, or `guide` to resume hand guiding. With the arm still and the return path clear, enter `q` to return to park at a per-joint reference speed cap of 45°/s. Hand guiding uses the compliance gains under `gravity_compensation`, and holding restores the profile's per-joint MIT gains.
 
-Hand guiding and stationary hold use the measured joint angles directly. On `q`, the controller plans the return within the URDF joint ranges. If the measured pose is outside the homing range, the controller holds it and reports the reason.
+Hand guiding and stationary hold use the measured joint angles directly. Example 9 follows a direct quintic return from the measured pose to the configured parking pose. The operator supervises the return and checks clearance along that path.
 
 If a software error occurs during guiding or homing, the controller holds the current posture when all six readings remain valid and a safe hold command can be sent. The terminal displays the reason. Enter `guide` to resume paused guiding or `q` to retry paused homing. If feedback expires, a drive faults, or the controller cannot safely sustain the hold, it requests drive disable.
 
@@ -135,7 +139,7 @@ from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.controllers import RebotArmEndPose
 ```
 
-`RebotArm()` reads this project's arm selector. If your application passes a hardware YAML explicitly, point it to the corresponding project profile. Continue using `ctrl.start()`, `ctrl.move_to_ik(...)` and `ctrl.end()`. Compatibility covers six-axis pose control, with calibrated MIT control on both RS and DM. The application manages the gripper separately. [Complete example](examples/10_rs_calibrated_pose.py)
+`RebotArm()` reads this project's arm selector. If your application passes a hardware YAML explicitly, point it to the corresponding project profile. Continue using `ctrl.start()`, `ctrl.move_to_ik(...)` and `ctrl.end()`. Compatibility covers six-axis pose control, with calibrated MIT control on both RS and DM. The application manages the gripper separately. [Complete example](examples/10_policyIK_pose.py)
 
 ## Train and evaluate
 

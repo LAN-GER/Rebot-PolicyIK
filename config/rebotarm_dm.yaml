@@ -1,8 +1,9 @@
 # 达妙串口桥（921600 波特），统一采用 MIT 控制与辨识重力前馈 / Damiao over Seeed DM serial bridge (921600 baud), MIT control with calibrated gravity FF.
 arm: dm
 arm_control_mode: mit
-# J2 正向零位反馈容差，单位为度 / Positive J2 zero feedback tolerance in degrees.
+# J2/J3 正向零位反馈容差，单位为度 / Positive J2/J3 zero feedback tolerances in degrees.
 j2_positive_zero_tolerance_deg: 2.0
+j3_positive_zero_tolerance_deg: 2.0
 channel: /dev/ttyACM0
 rate: 200
 home_deg: [0, -1, -1, 0, 0, 0]

@@ -51,6 +51,7 @@ class HardwareConfig:
     friction_scale: float = .5
     ki_scale: float = 1.
     ripple_scale: float = 1.
+    j3_positive_zero_tolerance_deg: float = 0.
 
     @property
     def actor(self):
@@ -129,8 +130,10 @@ def load_config(path=DEFAULT_CONFIG):
     if mode != "mit":
         raise ValueError(f"Unsupported {arm.upper()} arm_control_mode: {mode}")
     j2_zero = raw.get("j2_positive_zero_tolerance_deg", 0.)
-    if type(j2_zero) not in (int, float) or not 0 <= j2_zero <= 2 or (j2_zero and arm != "dm"):
-        raise ValueError("j2_positive_zero_tolerance_deg must be within 0–2° for DM")
+    j3_zero = raw.get("j3_positive_zero_tolerance_deg", 0.)
+    for joint, tolerance in ((2, j2_zero), (3, j3_zero)):
+        if type(tolerance) not in (int, float) or not 0 <= tolerance <= 2 or (tolerance and arm != "dm"):
+            raise ValueError(f"j{joint}_positive_zero_tolerance_deg must be within 0–2° for DM")
     motors = tuple(MotorConfig(**values) for values in raw["joints"])
     if [m.name for m in motors] != JOINTS:
         raise ValueError("Expected the six arm joints in J1–J6 order")
@@ -211,4 +214,5 @@ def load_config(path=DEFAULT_CONFIG):
         raise ValueError("ripple_scale must be a finite number in [0, 1]")
     return HardwareConfig(arm, raw["channel"], rate, urdf, raw["end_effector_frame"], motors, home,
                           gravity_urdf, dynamics_yaml, guide, rs_tracking, mode, j2_zero, home_tol,
-                          friction_scale, float(ki_scale), float(ripple_scale))
+                          friction_scale, float(ki_scale), float(ripple_scale),
+                          j3_positive_zero_tolerance_deg=float(j3_zero))
