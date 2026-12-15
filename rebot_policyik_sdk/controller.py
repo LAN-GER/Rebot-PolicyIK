@@ -23,8 +23,12 @@ GUIDE_HOME_SETTLE = .5  # seconds to hold home after guided minimum-jerk return
 DM_KI = np.array([25., 25., 25., 12., 8., 6.])  # gentle static-friction clearing integral for DM MIT
 DM_I_LIMIT = np.array([1.2, .8, 1.2, .35, .20, .15])
 DM_I_DEADBAND = .00175  # ~0.10 deg deadband around reference
-DM_FOLDED_J3_MIN = np.deg2rad(-.5)
+DM_FOLDED_J3_LIMIT = np.deg2rad(3.)
+DM_FOLD_CLEAR_J3 = np.deg2rad(-.5)
 DM_FOLDED_J3_HOLD = np.deg2rad(-1.)
+DM_FOLD_MAX_LIFT = DM_FOLDED_J3_LIMIT - DM_FOLDED_J3_HOLD
+DM_FOLD_EXTRA_LIFTS = np.deg2rad([.5, 1., 1.5, 2.])
+DM_FOLD_CLEAR_DWELL = .1  # Let the lift settle before sampling the first planning origin.
 DM_FOLD_CLEAR_TIMEOUT = 2.
 DM_FOLDED_CONTACT_PAIRS = (("link2", "link4"), ("link2", "link5"))
 
@@ -211,17 +215,19 @@ class PolicyIK:
             folded_start = (not self._geometry.hand_guiding and self.hardware_config.arm == "dm"
                             and self.hardware_config.j3_positive_zero_tolerance_deg > 0
                             and self._policy.high[2] == 0
-                            and DM_FOLDED_J3_MIN < q[2] <= self._policy.feedback_high[2])
+                            and abs(q[2]) <= DM_FOLDED_J3_LIMIT)
             folded_contacts = frozenset()
+            j3_lead = 0.
             if folded_start:
-                self._policy.reference[2] = DM_FOLDED_J3_HOLD
+                self._select_folded_hold(q)
+                j3_lead = q[2] - self._policy.reference[2]
                 model = self._geometry.model
                 folded_contacts = frozenset(frozenset(model.body(name).id for name in pair)
                                             for pair in DM_FOLDED_CONTACT_PAIRS)
             folded_contacts = self._geometry.check_hold(q, self._policy.reference, initial_contact_pairs=folded_contacts)
             self._bus.configure_mode()
             stamp, q = self._bus.measured_start(readers, "After switching drive mode")
-            self._check_takeover_pose(q, folded_start=folded_start)
+            self._check_takeover_pose(q, j3_lead=j3_lead)
             if not folded_start:
                 self._reset_at_measurement(q)
             folded_contacts = self._geometry.check_hold(q, self._policy.reference, initial_contact_pairs=folded_contacts)
@@ -230,7 +236,7 @@ class PolicyIK:
             for index, name in enumerate(JOINTS):
                 self._bus.enable_joint(index, stamp)
                 stamp, q = self._bus.measured_start(readers, f"After enabling {name}")
-                self._check_takeover_pose(q, folded_start=folded_start)
+                self._check_takeover_pose(q, j3_lead=j3_lead)
                 folded_contacts = self._geometry.check_hold(q, self._policy.reference,
                                                             initial_contact_pairs=folded_contacts)
                 self._gravity = self._compute_gravity(q)
@@ -239,27 +245,53 @@ class PolicyIK:
                     torque = self._policy.tracking_torque(q, self._policy.reference, np.zeros(6), np.zeros(6))
                 self._bus.send(self._policy.reference, torque, stamp)
             if folded_start:
-                stamp, q = self._finish_folded_start(readers, stamp, q, folded_contacts)
+                stamp, q = self._finish_folded_start(readers, stamp, q, folded_contacts, j3_lead)
         self._previous_q, self._stamp = q, stamp
         self._axis_stamps = np.full(6, stamp)
         self._velocity = np.zeros(6)
         self._motor_velocity = None
         self._dm_integral.fill(0.)
 
-    def _finish_folded_start(self, readers, stamp, q, folded_contacts):
+    def _select_folded_hold(self, q):
+        """Choose the nearest clear J3 target without folding back toward zero."""
+        reference = self._policy.reference
+        preferred = min(q[2], DM_FOLDED_J3_HOLD)
+        reference[2] = preferred
+        if self._geometry.guard.valid(reference):
+            return
+        # A wrist offset can leave link5 inside the margin at the nominal hold.
+        # Only probe endpoints here. check_hold validates the entire sweep before enabling.
+        for extra in DM_FOLD_EXTRA_LIFTS:
+            candidate = preferred - extra
+            if q[2] - candidate > DM_FOLD_MAX_LIFT:
+                break
+            reference[2] = candidate
+            if self._geometry.guard.valid(reference):
+                return
+        # Report the original blocked hold through the normal collision check.
+        reference[2] = preferred
+
+    def _finish_folded_start(self, readers, stamp, q, folded_contacts, j3_lead):
         """Wait for actual clearance before starting the regular servo loop."""
         deadline = monotonic() + DM_FOLD_CLEAR_TIMEOUT
-        while q[2] > DM_FOLDED_J3_MIN or folded_contacts:
+        clear_since = None
+        while True:
+            if q[2] <= DM_FOLD_CLEAR_J3 and not folded_contacts:
+                if clear_since is None:
+                    clear_since = stamp
+                elif stamp - clear_since >= DM_FOLD_CLEAR_DWELL:
+                    return stamp, q
+            else:
+                clear_since = None
             if self._stop.wait(1 / self._bus.rate):
                 raise RuntimeError("DM folded startup interrupted")
             stamp, q = self._bus.measured_start(readers, "During DM folded startup")
-            self._check_takeover_pose(q, folded_start=True)
+            self._check_takeover_pose(q, j3_lead=j3_lead)
             folded_contacts = self._geometry.check_hold(q, self._policy.reference, initial_contact_pairs=folded_contacts)
             if monotonic() >= deadline:
                 raise RuntimeError("DM folded startup timed out before J3 cleared the folded position")
             self._gravity = self._compute_gravity(q)
             self._bus.send(self._policy.reference, self._gravity, stamp)
-        return stamp, q
 
     def _reset_at_measurement(self, q):
         if self._geometry.hand_guiding:
@@ -268,14 +300,13 @@ class PolicyIK:
         else:
             self._policy.reset(q)
 
-    def _check_takeover_pose(self, q, *, folded_start=False):
+    def _check_takeover_pose(self, q, *, j3_lead=0.):
         if not self._geometry.hand_guiding:
             self._policy.check_feedback_limits(q)
         error = np.abs(self._policy.reference - q)
         limit = np.full(6, .04)
-        if folded_start and q[2] > self._policy.reference[2]:
-            # J3 may start up to three degrees above the verified unfolding target.
-            limit[2] = max(limit[2], self._policy.feedback_high[2] - self._policy.reference[2])
+        if q[2] > self._policy.reference[2]:
+            limit[2] = max(limit[2], j3_lead)
         axis = int(np.argmax(error - limit))
         if error[axis] > limit[axis]:
             raise RuntimeError(f"{JOINTS[axis]} tracking error {error[axis]:.4f} rad exceeds {limit[axis]:.2f} rad")

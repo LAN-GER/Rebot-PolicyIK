@@ -79,6 +79,18 @@ class HardwareConfiguration(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"Unsupported {arm_name.upper()} arm_control_mode"):
                     load_config(bad)
 
+    def test_dm_positive_zero_tolerance_limits_are_joint_specific(self):
+        from rebot_policyik_sdk.hardware_config import load_config
+
+        profile = yaml.safe_load((DEFAULT_CONFIG.parent / "rebotarm_dm.yaml").read_text())
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dm.yaml"
+            for joint, maximum in ((2, 2), (3, 3)):
+                key = f"j{joint}_positive_zero_tolerance_deg"
+                path.write_text(yaml.safe_dump({**profile, key: maximum + .001}))
+                with self.subTest(joint=joint), self.assertRaisesRegex(ValueError, key):
+                    load_config(path)
+
     def test_dm_tracking_gains_reach_mit_packets(self):
         from time import monotonic
         from unittest.mock import Mock

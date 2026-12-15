@@ -145,13 +145,66 @@ class DMHardware(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "violates the collision model"):
             arm._geometry.check_hold(folded, target)
 
-    def test_folded_start_rejects_other_contacts_and_feedback_above_two_degrees(self):
+    def test_folded_start_clears_link5_margin_at_recorded_parking_pose(self):
+        arm = PolicyIK(config_path="rebotarm_dm.yaml")
+        arm._bus.channel = "dm-parked-" + uuid4().hex
+        cfg = arm.hardware_config
+        q = np.deg2rad([-.57920, .09835, -1.01633, 2.32778, .64477, .01093])
+        plant = Plant(q, np.zeros(6), cfg.rate, cfg)
+        nominal = q.copy()
+        nominal[1:3] = np.deg2rad([0., -1.])
+        with self.assertRaisesRegex(RuntimeError, "link2 ↔ link5 模型间距不足"):
+            arm._geometry.check_hold(q, nominal)
+        with patch("rebot_policyik_sdk.rs_bus.Controller") as driver:
+            driver.from_dm_serial.return_value.add_damiao_motor.side_effect = lambda i, *_: plant.handles[i - 1]
+            try:
+                arm.start()
+                with arm._changed:
+                    target = arm._policy.reference.copy()
+                    self.assertAlmostEqual(target[2], q[2] - np.deg2rad(.5))
+                    self.assertEqual(target[1], 0.)
+                    arm._geometry.check_hold(arm.get_joint_positions(), target)
+                    with self.assertRaisesRegex(RuntimeError, "link2 ↔ link5"):
+                        arm._geometry.check_hold(q, target)
+            finally:
+                arm.end(home=False)
+
+    def test_folded_start_includes_both_three_degree_boundaries_without_folding_back(self):
+        arm = PolicyIK(config_path="rebotarm_dm.yaml")
+        # Inspect the first hold request before collision checks can reject a pose.
+        for j3, target, folded in ((-3.001, -3.001, False), (-3., -3., True), (-2., -2., True),
+                                   (-.5, -1., True), (0., -1., True), (2.001, -1., True), (3., -1., True)):
+            q = np.deg2rad([0., -1., j3, -30., 0., 0.])
+            with self.subTest(j3=j3), patch.object(arm, "_bus") as bus, patch.object(
+                arm._geometry, "check_hold", side_effect=RuntimeError("stop at first hold")
+            ) as check:
+                bus.measured_start.return_value = (0., q)
+                with self.assertRaisesRegex(RuntimeError, "stop at first hold"):
+                    arm._take_over()
+                self.assertEqual(check.call_args.args[1][2], np.deg2rad(target))
+                self.assertEqual(bool(check.call_args.kwargs["initial_contact_pairs"]), folded)
+
+    def test_folded_takeover_rejects_excessive_tracking_drift(self):
+        arm = PolicyIK(config_path="rebotarm_dm.yaml")
+        q = np.deg2rad([0., -1., .57920, -30., 0., 0.])
+        drift = q.copy()
+        drift[2] = np.deg2rad(2.001)
+        with patch.object(arm, "_bus") as bus:
+            bus.measured_start.side_effect = [(0., q), (1., drift)]
+            with self.assertRaisesRegex(RuntimeError, "joint3 tracking error"):
+                arm._take_over()
+            bus.enable_joint.assert_not_called()
+
+    def test_folded_start_rejects_other_contacts_and_feedback_above_three_degrees(self):
         arm = PolicyIK(config_path="rebotarm_dm.yaml")
         cfg = arm.hardware_config
         arm._bus.channel = "dm-folded-blocked-" + uuid4().hex
         for j3, j4, error in ((.57920, 30., "violates the collision model"),
                               (2., -30., "violates the collision model"),
-                              (2.001, -30., r"joint3 measured 2.00100 deg .*2.00000 deg")):
+                              (3., -30., "violates the collision model"),
+                              (-3., 15., "violates the collision model"),
+                              (-3.001, 8., "violates the collision model"),
+                              (3.001, -30., r"joint3 measured 3.00100 deg .*3.00000 deg")):
             with self.subTest(j3=j3, j4=j4):
                 q = np.deg2rad([0., -1., j3, j4, 0., 0.])
                 plant = Plant(q, np.zeros(6), cfg.rate, cfg)

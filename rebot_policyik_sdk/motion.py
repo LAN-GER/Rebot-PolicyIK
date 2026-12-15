@@ -101,7 +101,18 @@ class HardwareGeometry:
                 return measured_pairs
         elif self.guard.measured_edge_valid(q, reference):
             return frozenset()
-        raise RuntimeError("Measured pose or holding reference violates the collision model")
+        reason = "Measured pose or holding reference violates the collision model"
+        # The guard stops at the rejected sample. A padded contact can still have a positive gap.
+        if self.guard.in_bounds(reference) and self.guard.probe.ncon:
+            model = self.guard.model
+            contacts = self.guard.probe.contact
+            blocked = [c for c in contacts if frozenset(model.geom_bodyid[c.geom]) not in initial_contact_pairs]
+            contact = min(blocked or contacts, key=lambda c: c.dist)
+            a, b = (model.body(model.geom_bodyid[i]).name for i in contact.geom)
+            kind = "模型间距不足" if contact.dist > 0 else "模型接触或重叠"
+            reason += (f" · {a} ↔ {b} {kind} · gap={1000 * contact.dist:.3f} mm"
+                       f", margin={1000 * contact.includemargin:.3f} mm · J3={np.rad2deg(q[2]):+.3f}°")
+        raise RuntimeError(reason)
 
     def check_guided_step(self, measured, previous, target, velocity):
         # Hand guiding is operator-supervised (like Seeed GravityCompensation):

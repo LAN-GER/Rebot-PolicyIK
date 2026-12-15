@@ -179,11 +179,26 @@ Enter three absolute base-frame coordinates per line. A timeout or rejection rep
 
 Enter `q` once the path is clear and the parking pose is supported. Ctrl+D also requests home. A blank line keeps waiting.
 
+### DM folded startup and clearance diagnostics
+
+The [DM profile](../config/rebotarm_dm.yaml) sets `j2_positive_zero_tolerance_deg: 2.0` and `j3_positive_zero_tolerance_deg: 3.0` for positive encoder feedback near the upper stops. Both joints retain a 0° position command ceiling. Preflight records tolerated readings in `tolerated_zero_readings`.
+
+When J3 starts in `[-3°, +3°]`, DM pose control first checks the hold target at `min(measured J3, -1°)`. If blocked, it tests up to 2° farther in the negative direction in 0.5° increments in the model, with a maximum total lift of 4° from the measured angle. Before enabling the drives, the controller verifies the full lift path. Only existing contacts between `link2` and `link4` or between `link2` and `link5` can be released. Checks resume for each pair as soon as it separates. Each collision geometry has a 0.75 mm margin, so even a positive gap can trigger a check if it is below 1.5 mm.
+
+After all drives are enabled, J3 must stay at or below `-0.5°` and the hold path must pass full collision checks for 100 ms before normal control starts. If this takes more than 2 s, startup aborts and the controller attempts to disable the drives. [DM takeover code](../rebot_policyik_sdk/controller.py)
+
+The [parked-pose regression test](../tests/test_sdk_dm.py) replays a recorded pose with J3 at −1.016° and J4 at +2.328°. The initial `link2 ↔ link5` gap is 1.130 mm. Moving J3 back to −1° would reduce the gap to 1.081 mm. The controller selects −1.516° and checks the sweep before takeover. A positive gap below the margin indicates insufficient clearance. A zero or negative gap indicates contact or overlap in the model.
+
+Both commands below run without connecting to the arm. The first tests folded startup with simulated motors. The second checks the example 12 trajectory from a predefined pose without reading the current encoder positions.
+
+```bash
+.venv-hardware/bin/python -m unittest discover -s tests -p test_sdk_dm.py -k folded -v
+.venv-hardware/bin/python examples/12_tcp_point_orbit.py --config rebotarm_dm.yaml --check-only
+```
+
 ### Dynamics profiles and gains
 
-The DM profile sets `j2_positive_zero_tolerance_deg` and `j3_positive_zero_tolerance_deg` to `2.0` for encoder feedback near the 0° upper stops. Both joints have a 0° position command ceiling. Preflight records readings within the allowances in `tolerated_zero_readings`. [DM profile](../config/rebotarm_dm.yaml)
-
-When J3 starts in `(-0.5°, +2°]`, DM pose control sets the initial J3 hold target to `-1°`. Takeover permits only the release of contacts already present between `link2` and `link4` or between `link2` and `link5`. Checks resume for each pair as soon as it separates. Other contacts, limit violations and feedback faults abort takeover. After all drives are enabled, normal control starts once feedback puts J3 at or below `-0.5°` and the hold path passes the full collision check. If this takes more than 2 s, startup aborts and the controller attempts to disable the drives. [DM takeover code](../rebot_policyik_sdk/controller.py)
+Example 13 writes machine-specific cogging coefficients to the [RS joint dynamics file](../config/rs_calibration/joint_dynamics.yaml) or the [DM URDF](../config/dm_calibration/reBot-DevArm_identified.urdf). The first write creates a local `.bak` copy. Git ignores these backups. The hardware measurements below describe the calibration used for each recorded run.
 
 - **RS.** [rebotarm_rs.yaml](../config/rebotarm_rs.yaml) loads one identified URDF and one joint dynamics YAML from `calibration_dir: rs_calibration`, along with tuned MIT gains and `friction_scale`, `ki_scale`, and `ripple_scale`. Example 10 selects this profile by default via `config/rebotarm.yaml`; `--check-only` prints the resolved files and mode and exits offline. [RS profile](../config/rebotarm_rs.yaml) · [Calibration workflow](../README.en.md#dynamics-profiles-and-calibration-files)
 - **DM.** The profile uses `arm_control_mode: mit` and `rate: 200` and loads one identified URDF from `calibration_dir: dm_calibration`. The URDF supplies the identified mass properties, `<dynamics friction>` and `<torque_ripple>` terms. Startup sets MIT mode before enabling the drives. Gravity, velocity, friction and ripple feedforward and host-side damping are applied according to the control stage. [DM profile](../config/rebotarm_dm.yaml) · [Identified URDF](../config/dm_calibration/reBot-DevArm_identified.urdf)

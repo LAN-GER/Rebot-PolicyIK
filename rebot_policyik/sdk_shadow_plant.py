@@ -138,7 +138,8 @@ def replay(samples, actor, *, config_path=DEFAULT_CONFIG, j2_zero_tolerance_deg=
     setup = dict(controller=arm.controller_name, sdk_version=__version__, rate=rate,
                  j2_zero_tolerance_deg=float(np.rad2deg((policy.low[1] - policy.feedback_low[1])
                                                        + (policy.feedback_high[1] - policy.high[1]))),
-                 j3_zero_tolerance_deg=float(np.rad2deg(policy.low[2] - policy.feedback_low[2])),
+                 j3_zero_tolerance_deg=float(np.rad2deg((policy.low[2] - policy.feedback_low[2])
+                                                       + (policy.feedback_high[2] - policy.high[2]))),
                  outside_joint_details=details, tolerated_zero_readings=tolerated)
     if details:
         return setup, [], "measured_joints_outside_limits"

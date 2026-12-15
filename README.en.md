@@ -109,9 +109,15 @@ See the full engineering roadmap and hardware measurements in [Development notes
 
 DM uses **MIT mode** uniformly for six-axis IK, holding, hand guiding, and homing ([rebotarm_dm.yaml](config/rebotarm_dm.yaml) sets `arm_control_mode: mit`, `rate: 200` locked 2:1 to 100 Hz path feedback with send-first scheduling, and `calibration_dir: dm_calibration`). It loads [config/dm_calibration/reBot-DevArm_identified.urdf](config/dm_calibration/reBot-DevArm_identified.urdf) directly for calibrated gravity, per-axis `<dynamics friction>` Stribeck feedforward (`friction_scale`), and `<torque_ripple>` cogging feedforward, alongside spline velocity feedforward, host-side extra damping above Damiao's `5.0 Nm·s/rad` wire cap, and a gentle bounded integral term. [DM profile](config/rebotarm_dm.yaml) · [DM calibration directory](config/dm_calibration/) · [Development notes](docs/development-notes.en.md#dynamics-profiles-and-gains)
 
-The DM profile accepts J2 and J3 zero-position readings up to +2°. Both joints have a 0° position command ceiling. On exit from pose control, DM targets `home_deg: [0, -1, -1, 0, 0, 0]` with a per-joint settling tolerance of `home_tolerance_deg: 5.0`, in degrees. RS targets six zeros with a ±2° tolerance per joint.
+The DM profile accepts zero-position readings up to +2° for J2 and +3° for J3. Both joints have a 0° position command ceiling. On exit from pose control, DM targets `home_deg: [0, -1, -1, 0, 0, 0]` with a per-joint settling tolerance of `home_tolerance_deg: 5.0`, in degrees. RS targets six zeros with a ±2° tolerance per joint.
 
-With `j3_positive_zero_tolerance_deg: 2.0`, DM pose control can start with J3 in the folded range `(-0.5°, +2°]` and initially holds J3 at a `-1°` target. Takeover can release initial contacts between `link2` and `link4` or between `link2` and `link5`. Collision checks resume for each pair as soon as it separates. All other collisions block takeover. Normal control begins once feedback confirms that J3 has left the folded range and the full collision check passes.
+#### Starting DM from a folded pose
+
+Examples 10 and 12 check the initial pose automatically. When J3 starts **between −3° and +3°, inclusive**, the controller first tries a −1° hold or the measured angle if J3 is already farther unfolded. If the target lacks clearance, the controller tests a further lift in the model. It verifies the entire path before enabling the drives.
+
+Takeover can only release existing contacts between `link2` and `link4` or between `link2` and `link5`. Each pair is checked again as soon as it separates. Normal control starts after J3 stays at or below −0.5° and full collision checks pass for 100 ms.
+
+**Why can a parked arm fail the clearance check?** The error reports the modeled distance as `gap` and the required clearance as `margin`. For example, `gap=1.130 mm` means the modeled links are separated, but the gap falls short of the 1.500 mm margin. See [startup diagnostics and offline verification](docs/development-notes.en.md#dm-folded-startup-and-clearance-diagnostics).
 
 ### Hand guiding with gravity compensation
 

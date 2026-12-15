@@ -179,11 +179,26 @@ with PolicyIK() as arm:
 
 确认回零路径畅通、停放位有支撑后，输入 `q` 并回车，六轴将回到所选配置的停放位再失能。Ctrl+D 和 Ctrl+C 也会请求回零。空行继续等待。
 
+### DM 折叠启动与间距诊断
+
+[DM 配置](../config/rebotarm_dm.yaml)中的 `j2_positive_zero_tolerance_deg: 2.0` 和 `j3_positive_zero_tolerance_deg: 3.0` 只放宽正向零位反馈。两轴的位置指令上限仍为 0°。影子预检在 `tolerated_zero_readings` 中记录容差内的读数。
+
+DM 位姿控制在 J3 实测角位于 `[-3°, +3°]` 时，先检查 `min(J3 实测角, -1°)` 对应的保持目标。如果该目标未通过检查，控制器会在模型中以 0.5° 为步长向负方向再试最多 2°，起抬目标与实测角的总差值不超过 4°。控制器在使能前验证整段起抬路径，只允许解除启动时已有的 `link2 ↔ link4` 和 `link2 ↔ link5` 接触。每对分离后立即恢复该对的检查。模型为每个碰撞体预留 0.75 毫米，两连杆即使有正间距，也可能因不足 1.5 毫米触发检查。
+
+六轴使能后，J3 实测角须连续 100 毫秒保持在 `-0.5°` 或以下且保持路径通过完整碰撞检查，才进入正常控制。等待超过 2 秒会中止启动并尝试失能。[DM 接管实现](../rebot_policyik_sdk/controller.py)
+
+[停放姿态回归测试](../tests/test_sdk_dm.py)复现了 J3 为 −1.016°、J4 为 +2.328° 的编码器读数。此时 `link2 ↔ link5` 模型间距为 1.130 毫米，若将 J3 拉回 −1°，间距会减至 1.081 毫米。控制器选取 −1.516°，并在接管前检查整条路径。报错中 `0 < gap < margin` 表示模型间距不足，`gap ≤ 0` 表示模型接触或重叠。
+
+以下两条命令均不会连接电机。第一条用模拟电机验证折叠接管。第二条从预设姿态检查示例 12 的轨迹，不读取当前机械臂的编码器。
+
+```bash
+.venv-hardware/bin/python -m unittest discover -s tests -p test_sdk_dm.py -k folded -v
+.venv-hardware/bin/python examples/12_tcp_point_orbit.py --config rebotarm_dm.yaml --check-only
+```
+
 ### 动力学配置和增益
 
-DM 配置中的 `j2_positive_zero_tolerance_deg` 和 `j3_positive_zero_tolerance_deg` 均为 `2.0`，用于两轴在 0° 上限附近的正向反馈。两轴位置指令上限为 0°。影子预检在 `tolerated_zero_readings` 中记录容差内的读数。[DM 配置](../config/rebotarm_dm.yaml)
-
-DM 位姿控制启动时，J3 在 `(-0.5°, +2°]` 内会将首次保持参考设为 `-1°`。起抬只允许解除启动时已有的 `link2 ↔ link4` 和 `link2 ↔ link5` 接触，每对分离后立即恢复该对的检查。其余接触、超限与反馈故障会中止接管。六轴使能后，控制器等待 J3 实测降到 `-0.5°` 或以下且保持路径通过完整碰撞检查，再进入正常控制。若等待超过 2 秒，启动中止并尝试失能。[DM 接管实现](../rebot_policyik_sdk/controller.py)
+示例 13 将单机齿槽标定系数写入 [RS 关节动力学文件](../config/rs_calibration/joint_dynamics.yaml)或 [DM URDF](../config/dm_calibration/reBot-DevArm_identified.urdf)。首次写回时会在原文件旁生成 `.bak` 备份，Git 会忽略这些本机备份。下文的真机测试数据对应各次试验当时的标定参数。
 
 - **RS**　[RS 配置](../config/rebotarm_rs.yaml)统一通过 `calibration_dir: rs_calibration` 加载一份辨识 URDF 和一份关节动力学 YAML，并直接配置 MIT 增益与 `friction_scale`、`ki_scale`、`ripple_scale`。示例 10 默认通过 `config/rebotarm.yaml` 选择此配置，`--check-only` 会打印实际文件和解析后的模式，然后离线退出。完整的更新步骤见[快速使用](../README.md#动力学配置与辨识文件)。
 - **DM**　使用 `arm_control_mode: mit` 和 `rate: 200`，从 `calibration_dir: dm_calibration` 加载单一辨识 URDF。质心、惯量、`<dynamics friction>` 摩擦参数与 `<torque_ripple>` 齿槽参数来自该 URDF。启动时先设置 MIT 模式再使能，运行时按控制阶段叠加重力、速度、摩擦、齿槽前馈和主机侧补充阻尼。[DM 配置](../config/rebotarm_dm.yaml) · [辨识 URDF](../config/dm_calibration/reBot-DevArm_identified.urdf)

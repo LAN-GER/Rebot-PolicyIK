@@ -109,9 +109,15 @@ RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scal
 
 DM 的六轴 IK、保持、手动拖动与回零统一使用 **MIT 模式**（[DM 配置](config/rebotarm_dm.yaml) 设置 `arm_control_mode: mit`、`rate: 200` 与 `calibration_dir: dm_calibration`），与 100 Hz 路径反馈严格 `2:1` 锁相并启用发送拍优先；直接加载 [config/dm_calibration/reBot-DevArm_identified.urdf](config/dm_calibration/reBot-DevArm_identified.urdf) 中的辨识重力、分轴 `<dynamics friction>` 摩擦前馈（`friction_scale`）与 `<torque_ripple>` 齿槽前馈，并在运行中自动叠加样条速度前馈、主机侧补充阻尼（突破达妙协议 `kd ≤ 5.0` 上限）及轻量限幅积分。[DM 配置](config/rebotarm_dm.yaml) · [DM 辨识目录](config/dm_calibration/) · [开发文档](docs/development-notes.md#动力学配置和增益)
 
-DM 配置允许 J2、J3 的零位反馈最高到 +2°，两轴的位置指令上限为 0°。位姿控制退出时，DM 的停放目标为 `home_deg: [0, -1, -1, 0, 0, 0]`，逐轴判稳容差为 `home_tolerance_deg: 5.0`，单位均为度。RS 的停放目标为六轴 0°，逐轴判稳容差为 ±2°。
+DM 配置允许 J2、J3 的零位反馈分别达到 +2° 和 +3°，两轴的位置指令上限为 0°。位姿控制退出时，DM 的停放目标为 `home_deg: [0, -1, -1, 0, 0, 0]`，逐轴判稳容差为 `home_tolerance_deg: 5.0`，单位均为度。RS 的停放目标为六轴 0°，逐轴判稳容差为 ±2°。
 
-DM 位姿控制启动时，`j3_positive_zero_tolerance_deg: 2.0` 允许从 J3 实测角位于 `(-0.5°, +2°]` 的折叠区起抬，J3 首次保持目标为 `-1°`。起抬只允许解除启动时已有的 `link2 ↔ link4` 和 `link2 ↔ link5` 接触。每对连杆分离后立即恢复该对的碰撞检查，其他碰撞照常拦截。反馈确认退出折叠区且通过完整碰撞检查后，才进入正常控制。
+#### DM 从折叠位置启动
+
+示例 10 和 12 会自动检查启动姿态，无需额外参数。J3 实测角在 **−3° 到 +3°（含两端）** 时，控制器优先将 J3 保持在 −1°。若 J3 已经展开得更多，则先尝试保持当前角度。目标间距不足时，程序会在模型中尝试继续展开，验证整段路径后才使能电机。
+
+起抬只允许解除启动时已有的 `link2 ↔ link4` 和 `link2 ↔ link5` 接触。每对连杆分离后立即恢复检查。J3 保持在 −0.5° 或以下、完整碰撞检查连续通过 100 毫秒后，程序才进入正常控制。
+
+**零点附近为什么会提示间距不足？** 报错中的 `gap` 是模型算出的间距，`margin` 是要求预留的距离。比如 `gap=1.130 mm` 表示模型中仍有空隙，但小于 1.500 mm 的余量。参见[启动诊断与离线验证](docs/development-notes.md#dm-折叠启动与间距诊断)。
 
 ### 手动拖动与重力补偿
 

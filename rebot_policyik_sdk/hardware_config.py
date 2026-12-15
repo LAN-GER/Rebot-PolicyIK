@@ -131,9 +131,9 @@ def load_config(path=DEFAULT_CONFIG):
         raise ValueError(f"Unsupported {arm.upper()} arm_control_mode: {mode}")
     j2_zero = raw.get("j2_positive_zero_tolerance_deg", 0.)
     j3_zero = raw.get("j3_positive_zero_tolerance_deg", 0.)
-    for joint, tolerance in ((2, j2_zero), (3, j3_zero)):
-        if type(tolerance) not in (int, float) or not 0 <= tolerance <= 2 or (tolerance and arm != "dm"):
-            raise ValueError(f"j{joint}_positive_zero_tolerance_deg must be within 0–2° for DM")
+    for joint, tolerance, maximum in ((2, j2_zero, 2), (3, j3_zero, 3)):
+        if type(tolerance) not in (int, float) or not 0 <= tolerance <= maximum or (tolerance and arm != "dm"):
+            raise ValueError(f"j{joint}_positive_zero_tolerance_deg must be within 0–{maximum}° for DM")
     motors = tuple(MotorConfig(**values) for values in raw["joints"])
     if [m.name for m in motors] != JOINTS:
         raise ValueError("Expected the six arm joints in J1–J6 order")

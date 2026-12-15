@@ -6,3 +6,4 @@ __pycache__/
 runs/
 MUJOCO_LOG.TXT
 dist/
+config/**/*.bak
