@@ -1,0 +1,481 @@
+"""B601-RS / B601-DM 两阶段辨识参数 MIT 自动调参工具。
+
+阶段 1（纯离线物理初值，`--offline-only` 可独立运行）：
+  根据辨识 URDF（+ RS 关节动力学 YAML）与电机型号规格，自动计算等效惯量 I_eff、
+  末端雅可比力臂、库仑摩擦抗扰下界与临界阻尼比，生成零风险初始 kp / kd、friction_scale 与锁相频率。
+
+阶段 2（真机安全闭环寻优，默认连机执行）：
+  2A. 分轴双向多速摩擦校验：实测每轴真实库仑/Stribeck 摩擦与重力偏置，
+      自动计算安全且贴近上限的 friction_scale，并检测走线拉扯或负载偏差；
+  2B. 分轴解耦安全坐标寻优：在无碰撞安全姿态下逐轴运行短时 C2 样条激励，
+      按多频段末端抖动（1.5–6 / 6–15 / 15–40 Hz）+ 跟踪误差 + 高频力矩颤振综合打分，
+      带实时超速/高频颤振硬护栏，寻优完成后自动备份并写回对应配置文件。
+"""
+
+from math import radians
+from pathlib import Path
+from threading import Event, Thread
+from time import monotonic, sleep
+
+import numpy as np
+import pinocchio as pin
+
+from rebot_policyik_sdk.actuator import RebotArm
+from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli
+from rebot_policyik_sdk.console import print_device, run_console_session
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, JOINTS, config_path as resolve_config_path, load_config
+from rebot_policyik_sdk.mit_autotune import (
+    MOTOR_SPECS,
+    analyze_friction_sweep,
+    check_trial_safety_sample,
+    estimate_initial_mit,
+    evaluate_trial_telemetry,
+    plan_kd_candidates,
+    plan_kp_candidates,
+    scale_kd_for_kp,
+    update_profile_yaml,
+)
+from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
+
+
+ARM_TUNE_PRESETS = {
+    "rs": dict(
+        base_pose_deg=[0.0, 45.0, 60.0, 0.0, 0.0, 0.0],
+        friction_amp_deg=[24.0, 16.0, 16.0, 24.0, 24.0, 24.0],
+        gain_amp_deg=[18.0, 12.0, 12.0, 18.0, 18.0, 18.0],
+    ),
+    "dm": dict(
+        base_pose_deg=[0.0, -45.0, -60.0, 0.0, 0.0, 0.0],
+        friction_amp_deg=[24.0, 16.0, 16.0, 24.0, 24.0, 24.0],
+        gain_amp_deg=[18.0, 12.0, 12.0, 18.0, 18.0, 18.0],
+    ),
+}
+HOME_SPEED_DEG_S = 45.0
+
+
+def _resolve_target_yaml(cfg_arg):
+    """Resolve the underlying hardware YAML (following hardware_yaml selector if needed)."""
+    import yaml
+
+    path = resolve_config_path(cfg_arg)
+    visited = set()
+    while True:
+        if path in visited:
+            raise ValueError(f"Circular hardware_yaml reference at {path}")
+        visited.add(path)
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if "hardware_yaml" not in raw:
+            return path
+        path = (path.parent / raw["hardware_yaml"]).resolve()
+
+
+def _make_single_axis_sweep(q_base, j_idx, amp_rad, *, cycles=1, points_per_cycle=60):
+    """Build a dense C-infinity sinusoidal single-axis sweep strictly within ±amp_rad."""
+    s = np.linspace(0.0, float(cycles), int(cycles * points_per_cycle) + 1)
+    pts = np.tile(np.asarray(q_base, dtype=float), (len(s), 1))
+    pts[:, j_idx] += amp_rad * np.sin(2.0 * np.pi * s)
+    return pts
+
+
+def _verify_sweeps_offline(policy, q_base, preset, joints):
+    """Verify base pose and every single-axis friction/gain sweep are collision-free."""
+    planner = policy._geometry.planner
+    planner.sync()
+    if not planner.valid(q_base):
+        raise RuntimeError("自动调参基准姿态碰撞或超限 / Autotune base pose invalid or in collision")
+    for j_idx in joints:
+        for amp_deg in (preset["friction_amp_deg"][j_idx], preset["gain_amp_deg"][j_idx]):
+            amp = radians(amp_deg)
+            q_lo = q_base.copy(); q_lo[j_idx] -= amp
+            q_hi = q_base.copy(); q_hi[j_idx] += amp
+            if not (planner.valid(q_lo) and planner.valid(q_hi)
+                    and planner.edge_valid(q_base, q_lo)
+                    and planner.edge_valid(q_lo, q_hi)
+                    and planner.edge_valid(q_hi, q_base)):
+                raise RuntimeError(
+                    f"Offline collision/limit check failed on {JOINTS[j_idx]} (±{amp_deg:.0f}°)"
+                )
+
+
+def _move_to_joint_pose(policy, q_target, *, speed_deg_s=25.0):
+    """Move cleanly in joint space via collision-checked planner without PolicyIK fine region."""
+    q_start = policy._policy.reference.copy()
+    if float(np.max(np.abs(q_start - q_target))) < radians(1.0):
+        return True
+    with policy._geometry.plan_lock:
+        planner = policy._geometry.planner
+        planner.sync()
+        if planner.edge_valid(q_start, q_target):
+            waypoints = [q_start, q_target]
+        else:
+            waypoints = planner.path_to(q_start, [q_target])
+    if not waypoints:
+        raise RuntimeError("No collision-free joint path to autotune base posture")
+    segs = [np.linspace(a, b, 25, endpoint=False) for a, b in zip(waypoints, waypoints[1:])]
+    segs.append(np.asarray(waypoints[-1], dtype=float)[None, :])
+    return policy.follow_joint_trajectory(
+        np.vstack(segs), speed=radians(speed_deg_s), timeout=30.0,
+    )
+
+
+def _record_sweep(policy, waypoints, *, speed_rad_s, j_idx, effort_limit, monitor_safety=True):
+    """Execute one C2 spline sweep while recording telemetry at ~100 Hz with live safety guard."""
+    ts, q_refs, q_meass, dqs, taus = [], [], [], [], []
+    stop_evt = Event()
+    abort_reason = []
+
+    def _sampler():
+        t0 = monotonic()
+        prev_tau = None
+        while not stop_evt.is_set():
+            try:
+                q_m, dq_m, tau_m = policy.get_joint_state()
+                with policy._changed:
+                    q_r = policy._policy.reference.copy()
+                now = monotonic() - t0
+                ts.append(now)
+                q_refs.append(float(q_r[j_idx]))
+                q_meass.append(float(q_m[j_idx]))
+                dqs.append(float(dq_m[j_idx]))
+                taus.append(float(tau_m[j_idx]))
+                if monitor_safety and not abort_reason:
+                    ok, why = check_trial_safety_sample(
+                        float(dq_m[j_idx]), float(tau_m[j_idx]), prev_tau, speed_rad_s, effort_limit
+                    )
+                    if not ok:
+                        abort_reason.append(why)
+                prev_tau = float(tau_m[j_idx])
+            except Exception:
+                pass
+            sleep(0.01)
+
+    t_thread = Thread(target=_sampler, daemon=True)
+    t_thread.start()
+    try:
+        ok = policy.follow_joint_trajectory(
+            waypoints, speed=speed_rad_s, timeout=40.0,
+        )
+    finally:
+        stop_evt.set()
+        t_thread.join(timeout=1.0)
+    return (
+        ok,
+        np.asarray(ts, dtype=float),
+        np.asarray(q_refs, dtype=float),
+        np.asarray(q_meass, dtype=float),
+        np.asarray(dqs, dtype=float),
+        np.asarray(taus, dtype=float),
+        abort_reason[0] if abort_reason else "",
+    )
+
+
+def _print_offline_table(cfg, est):
+    print(f"\n=== 阶段 1：离线物理估算 / Stage 1 Offline Physics Estimate ({est.arm.upper()}) ===")
+    print(f"推荐控制频率 / Recommended rate: {est.recommended_rate} Hz (当前 / current: {int(round(cfg.rate))} Hz)")
+    print(f"初始摩擦比例 / Initial friction_scale: {est.friction_scale}")
+    print(f"  {'Joint':<7} {'Model':<6} {'I_eff':>7} {'Lever':>6} {'Fc':>6} | {'Cur kp':>6} {'Est kp':>6} | {'Cur kd':>6} {'Est kd':>6} | {'fn':>5} {'ζ':>4}")
+    for cur, j in zip(cfg.joints, est.joints):
+        print(
+            f"  {j.name:<7} {j.model:<6} {j.inertia_eff:7.4f} {j.lever_m:5.3f}m {j.fc_model:5.2f} | "
+            f"{cur.kp:6.1f} {j.kp:6.1f} | {cur.kd:6.1f} {j.kd:6.1f} | {j.fn_hz:4.1f}Hz {j.zeta:4.2f}"
+        )
+    for w in est.warnings:
+        print(f"  [注意/Warn] {w}")
+
+
+def _parse_args():
+    p = CommandParser(
+        description="B601-RS / B601-DM 两阶段辨识参数 MIT 自动调参工具 / Two-stage calibrated MIT auto-tuner"
+    )
+    p.add_argument("--config", default=DEFAULT_CONFIG, help="硬件配置 YAML（默认 config/rebotarm.yaml）")
+    p.add_argument("--joints", nargs="+", type=int, default=[1, 2, 3, 4, 5, 6],
+                   choices=[1, 2, 3, 4, 5, 6], help="要自动调参的关节编号 (1-6，默认全部)")
+    p.add_argument("--offline-only", action="store_true",
+                   help="仅执行阶段 1 离线物理估算（不连接真机）；配合 --apply 可直接写回配置")
+    p.add_argument("--check-only", action="store_true",
+                   help="离线估算并校验全部扫动轨迹无碰撞后退出（不连接真机）")
+    p.add_argument("--from-current", action="store_true",
+                   help="阶段 2B 以当前 YAML 增益为起点寻优（默认以阶段 1 物理初值为起点）")
+    p.add_argument("--skip-friction", action="store_true", help="跳过阶段 2A 真机摩擦校验")
+    p.add_argument("--skip-gains", action="store_true", help="跳过阶段 2B 真机 kp/kd 闭环寻优")
+    p.add_argument("--speed-deg-s", type=float, default=None,
+                   help="阶段 2B 激励扫动速度 °/s（默认 RS=15°/s, DM=22°/s，范围 10–45）")
+    p.add_argument("--dry-run", action="store_true", help="仅运行并打印结果，不写回 YAML 文件")
+    p.add_argument("--apply", action="store_true",
+                   help="配合 --offline-only 时将离线估算结果写回 YAML（真机模式默认写回，除非 --dry-run）")
+    p.add_argument("--no-backup", action="store_true", help="写回时不创建 .bak 备份")
+    add_zero_tolerance_arguments(p)
+    args = p.parse_args()
+    if args.speed_deg_s is not None and not 10.0 <= args.speed_deg_s <= 45.0:
+        p.error("--speed-deg-s must be within 10–45 deg/s")
+    return args
+
+
+def _main():
+    args = _parse_args()
+    cfg = load_config(args.config)
+    if args.speed_deg_s is None:
+        args.speed_deg_s = 15.0 if cfg.arm == "rs" else 22.0
+    target_yaml = _resolve_target_yaml(args.config)
+    est = estimate_initial_mit(cfg)
+    _print_offline_table(cfg, est)
+
+    if args.offline_only:
+        if args.apply and not args.dry_run:
+            update_profile_yaml(
+                target_yaml, kp=est.kp, kd=est.kd,
+                friction_scale=est.friction_scale, rate=est.recommended_rate,
+                backup=not args.no_backup,
+            )
+            print(f"\n已将离线估算 MIT 参数写入 / Written offline estimate to: {target_yaml}")
+        return
+
+    preset = ARM_TUNE_PRESETS[cfg.arm]
+    q_base = np.deg2rad(preset["base_pose_deg"])
+    selected = sorted(set(j - 1 for j in args.joints))
+
+    quiet_planner()
+    arm = RebotArm(
+        args.config,
+        max_joint_speed=radians(max(45.0, args.speed_deg_s)),
+        max_fine_speed=radians(15.0),
+        max_home_speed=radians(HOME_SPEED_DEG_S),
+        j2_zero_tolerance_deg=args.j2_zero_tolerance_deg,
+        j3_zero_tolerance_deg=args.j3_zero_tolerance_deg,
+    )
+    policy = arm.policy
+    _verify_sweeps_offline(policy, q_base, preset, selected)
+
+    print_device(policy)
+    print(f"目标配置文件 / Target YAML: {target_yaml}")
+    print(f"基准安全姿态 / Base pose: {preset['base_pose_deg']}° · 关节 / Joints: {[j + 1 for j in selected]}")
+    if args.check_only:
+        print("离线校验通过 / Offline autotune sweeps verified (collision-free)")
+        return
+
+    # Initialize working parameters
+    kp_cur = [float(j.kp) for j in cfg.joints]
+    kd_cur = [float(j.kd) for j in cfg.joints]
+    kp_work = [kp_cur[i] if (args.from_current or i not in selected) else est.kp[i] for i in range(6)]
+    kd_work = [kd_cur[i] if (args.from_current or i not in selected) else est.kd[i] for i in range(6)]
+    if cfg.arm == "dm":
+        if isinstance(cfg.friction_scale, tuple):
+            fscale_work = list(cfg.friction_scale)
+        else:
+            fscale_work = [float(cfg.friction_scale)] * 6
+    else:
+        fscale_work = float(cfg.friction_scale)
+
+    dyn_model = pin.buildModelFromUrdf(str(cfg.gravity_urdf))
+    dyn_data = dyn_model.createData()
+    all_warnings = list(est.warnings)
+    friction_results = {}
+    gain_results = {}
+
+    def _run():
+        with policy:
+            _run_body()
+
+    def _run_body():
+        print("\n移动到安全调参姿态 / Moving to safe autotune posture...")
+        if not _move_to_joint_pose(policy, q_base, speed_deg_s=25.0):
+            raise RuntimeError("未能到达安全调参姿态 / Failed to reach base pose")
+        sleep(0.25)
+        q_anchor = policy._policy.reference.copy()
+
+        # ---- Stage 2A: Live Friction Verification ----
+        nonlocal fscale_work
+        if not args.skip_friction:
+            print("\n=== 阶段 2A：真机分轴摩擦与阻力校验 / Stage 2A Live Friction Check ===")
+            dm_scales = list(fscale_work) if cfg.arm == "dm" else [float(fscale_work)] * 6
+            for j_idx in selected:
+                amp_rad = radians(preset["friction_amp_deg"][j_idx])
+                spec = MOTOR_SPECS[cfg.joints[j_idx].model]
+                pts = _make_single_axis_sweep(q_anchor, j_idx, amp_rad, cycles=1)
+                # Run slow (6 deg/s) and medium (20 deg/s) sweeps
+                t_all, q_all, dq_all, tau_all, g_all = [], [], [], [], []
+                for spd in (6.0, 20.0):
+                    ok, ts, _, qm, dq, tau, abort = _record_sweep(
+                        policy, pts, speed_rad_s=radians(spd), j_idx=j_idx,
+                        effort_limit=spec.effort_limit, monitor_safety=True,
+                    )
+                    if abort:
+                        all_warnings.append(f"{JOINTS[j_idx]} 摩擦扫动触发安全告警: {abort}")
+                    for qi in qm:
+                        q_vec = q_anchor.copy()
+                        q_vec[j_idx] = qi
+                        g_all.append(float(pin.computeGeneralizedGravity(dyn_model, dyn_data, q_vec)[j_idx]))
+                    t_all.extend(ts.tolist())
+                    q_all.extend(qm.tolist())
+                    dq_all.extend(dq.tolist())
+                    tau_all.extend(tau.tolist())
+
+                fit = analyze_friction_sweep(
+                    t_all, q_all, dq_all, tau_all, g_all,
+                    est.joints[j_idx].fc_model, j_idx, spec.effort_limit,
+                )
+                friction_results[j_idx] = fit
+                all_warnings.extend(fit.warnings)
+                if fit.valid:
+                    dm_scales[j_idx] = fit.recommended_scale
+                    print(
+                        f"  J{j_idx + 1}: Fc_meas={fit.fc_mean:.3f} Nm (slow={fit.fc_slow:.2f}, fast={fit.fc_fast:.2f}) "
+                        f"bias={fit.bias_nm:+.2f} Nm · URDF_Fc={est.joints[j_idx].fc_model:.3f} -> scale={fit.recommended_scale:.2f}"
+                    )
+                else:
+                    print(f"  J{j_idx + 1}: 摩擦回归无效，保持原比例")
+
+            if cfg.arm == "dm":
+                fscale_work = dm_scales
+                policy.set_friction_scale(fscale_work)
+            else:
+                valid_scales = [friction_results[j].recommended_scale for j in selected if friction_results[j].valid and friction_results[j].recommended_scale > 0]
+                if valid_scales:
+                    fscale_work = round(min(0.45, float(np.median(valid_scales))), 2)
+                    policy.set_friction_scale(fscale_work)
+            print(f"已应用新摩擦前馈比例 / Active friction_scale: {fscale_work}")
+
+        # ---- Stage 2B: Per-Axis Closed-Loop Safe Gain Search ----
+        if not args.skip_gains:
+            print(f"\n=== 阶段 2B：真机闭环 MIT 增益自动寻优 / Stage 2B Closed-Loop MIT Search ({args.speed_deg_s:.0f}°/s) ===")
+            policy.set_mit_gains(kp_work, kd_work)
+            sleep(0.15)
+            for j_idx in selected:
+                joint = cfg.joints[j_idx]
+                spec = MOTOR_SPECS[joint.model]
+                jest = est.joints[j_idx]
+                amp_rad = radians(preset["gain_amp_deg"][j_idx])
+                pts = _make_single_axis_sweep(q_anchor, j_idx, amp_rad, cycles=1)
+                spd_rad = radians(args.speed_deg_s)
+
+                def _eval_pair(kp_try, kd_try, baseline=None):
+                    kp_trial = list(kp_work)
+                    kd_trial = list(kd_work)
+                    kp_trial[j_idx] = float(kp_try)
+                    kd_trial[j_idx] = float(kd_try)
+                    policy.set_mit_gains(kp_trial, kd_trial)
+                    sleep(0.10)
+                    ok, ts, qr, qm, dq, tau, abort = _record_sweep(
+                        policy, pts, speed_rad_s=spd_rad, j_idx=j_idx,
+                        effort_limit=spec.effort_limit, monitor_safety=True,
+                    )
+                    if abort or not ok:
+                        # Immediately restore safe working gains
+                        policy.set_mit_gains(kp_work, kd_work)
+                        reason = abort or "轨迹未完成"
+                        return evaluate_trial_telemetry(
+                            [], [], [], [], [], jest.lever_m, j_idx, joint.model,
+                            kp=kp_try, kd=kd_try, baseline=baseline,
+                        ), False, reason
+                    m = evaluate_trial_telemetry(
+                        ts, qr, qm, dq, tau, jest.lever_m, j_idx, joint.model,
+                        kp=kp_try, kd=kd_try, baseline=baseline,
+                    )
+                    return m, m.safe, m.safety_reason
+
+                print(f"\n[J{j_idx + 1}/6 · {joint.model}] 评估当前参数 kp={kp_cur[j_idx]:.1f}, kd={kd_cur[j_idx]:.1f} 与起点 kp={kp_work[j_idx]:.1f}, kd={kd_work[j_idx]:.1f}...")
+                cur_m, cur_ok, cur_why = _eval_pair(kp_cur[j_idx], kd_cur[j_idx], baseline=None)
+                if cur_ok:
+                    print(f"  cur   kp={cur_m.kp:5.1f} kd={cur_m.kd:4.1f} | tcp={cur_m.tcp_total_mm:.3f}mm (lo={cur_m.tcp_lo_mm:.3f} mid={cur_m.tcp_mid_mm:.3f} hi={cur_m.tcp_hi_mm:.3f}) err={cur_m.track_rms_deg:.2f}° cost={cur_m.cost:.3f}")
+                if abs(kp_work[j_idx] - kp_cur[j_idx]) < 1e-3 and abs(kd_work[j_idx] - kd_cur[j_idx]) < 1e-3:
+                    base_m, base_ok, base_why = cur_m, cur_ok, cur_why
+                else:
+                    base_m, base_ok, base_why = _eval_pair(kp_work[j_idx], kd_work[j_idx], baseline=cur_m if cur_ok else None)
+                    if base_ok:
+                        print(f"  est   kp={base_m.kp:5.1f} kd={base_m.kd:4.1f} | tcp={base_m.tcp_total_mm:.3f}mm (lo={base_m.tcp_lo_mm:.3f} mid={base_m.tcp_mid_mm:.3f} hi={base_m.tcp_hi_mm:.3f}) err={base_m.track_rms_deg:.2f}° cost={base_m.cost:.3f}")
+                if not base_ok and not cur_ok:
+                    print(f"  [跳过/Skip] 基线试探失败: {base_why}")
+                    all_warnings.append(f"{joint.name}: 基线试探失败 ({base_why})，保留原增益")
+                    kp_work[j_idx], kd_work[j_idx] = kp_cur[j_idx], kd_cur[j_idx]
+                    policy.set_mit_gains(kp_work, kd_work)
+                    continue
+
+                ref_m = cur_m if (cur_ok and (not base_ok or cur_m.cost <= base_m.cost)) else base_m
+                best_m = ref_m
+
+                # Phase 1: coupled (kp, kd) search keeping damping ratio ζ invariant while probing kp
+                kp_lows, kp_highs = plan_kp_candidates(best_m.kp, joint.model)
+                for kp_try in kp_lows:
+                    kd_try = scale_kd_for_kp(best_m.kd, best_m.kp, kp_try, joint.model)
+                    m, ok, why = _eval_pair(kp_try, kd_try, baseline=ref_m)
+                    tag = "✓" if (ok and m.cost < best_m.cost) else ("!" if not ok else "·")
+                    print(f"  kp-   kp={kp_try:5.1f} kd={kd_try:4.1f} | tcp={m.tcp_total_mm:.3f}mm (lo={m.tcp_lo_mm:.3f} mid={m.tcp_mid_mm:.3f} hi={m.tcp_hi_mm:.3f}) err={m.track_rms_deg:.2f}° cost={m.cost:.3f} {tag} {why}")
+                    if ok and m.cost < best_m.cost:
+                        best_m = m
+                for kp_try in kp_highs:
+                    kd_try = scale_kd_for_kp(best_m.kd, best_m.kp, kp_try, joint.model)
+                    m, ok, why = _eval_pair(kp_try, kd_try, baseline=ref_m)
+                    tag = "✓" if (ok and m.cost < best_m.cost) else ("!" if not ok else "·")
+                    print(f"  kp+   kp={kp_try:5.1f} kd={kd_try:4.1f} | tcp={m.tcp_total_mm:.3f}mm (lo={m.tcp_lo_mm:.3f} mid={m.tcp_mid_mm:.3f} hi={m.tcp_hi_mm:.3f}) err={m.track_rms_deg:.2f}° cost={m.cost:.3f} {tag} {why}")
+                    if not ok:
+                        break  # Hit stability ceiling — do not probe higher kp
+                    if m.cost < best_m.cost:
+                        best_m = m
+                    else:
+                        break
+
+                kp_work[j_idx] = best_m.kp
+                # Phase 2: pure kd coordinate search around best kp (without tau_chatter bias)
+                kd_lows, kd_highs = plan_kd_candidates(best_m.kd, best_m.kp, jest.inertia_eff, joint.model)
+                for kd_try in kd_lows:
+                    m, ok, why = _eval_pair(best_m.kp, kd_try, baseline=ref_m)
+                    tag = "✓" if (ok and m.cost < best_m.cost) else ("!" if not ok else "·")
+                    print(f"  kd-   kp={best_m.kp:5.1f} kd={kd_try:4.1f} | tcp={m.tcp_total_mm:.3f}mm (lo={m.tcp_lo_mm:.3f} mid={m.tcp_mid_mm:.3f} hi={m.tcp_hi_mm:.3f}) err={m.track_rms_deg:.2f}° cost={m.cost:.3f} {tag} {why}")
+                    if ok and m.cost < best_m.cost:
+                        best_m = m
+                for kd_try in kd_highs:
+                    m, ok, why = _eval_pair(best_m.kp, kd_try, baseline=ref_m)
+                    tag = "✓" if (ok and m.cost < best_m.cost) else ("!" if not ok else "·")
+                    print(f"  kd+   kp={best_m.kp:5.1f} kd={kd_try:4.1f} | tcp={m.tcp_total_mm:.3f}mm (lo={m.tcp_lo_mm:.3f} mid={m.tcp_mid_mm:.3f} hi={m.tcp_hi_mm:.3f}) err={m.track_rms_deg:.2f}° cost={m.cost:.3f} {tag} {why}")
+                    if not ok:
+                        break  # Hit high-freq chatter ceiling — stop probing higher kd
+                    if m.cost < best_m.cost:
+                        best_m = m
+                    else:
+                        break
+
+                # Regression gate: keep current YAML unless new gains improve cost by >= 5%.
+                if cur_ok and best_m.cost >= 0.95 * cur_m.cost:
+                    best_m = cur_m
+                    kp_work[j_idx], kd_work[j_idx] = kp_cur[j_idx], kd_cur[j_idx]
+                    policy.set_mit_gains(kp_work, kd_work)
+                    gain_results[j_idx] = (cur_m, best_m)
+                    print(f"  ==> J{j_idx + 1} 保留原参数 / Kept current: kp={best_m.kp:.1f}, kd={best_m.kd:.1f} (已接近最优)")
+                else:
+                    kp_work[j_idx], kd_work[j_idx] = best_m.kp, best_m.kd
+                    policy.set_mit_gains(kp_work, kd_work)
+                    gain_results[j_idx] = (ref_m, best_m)
+                    base_cost = cur_m.cost if cur_ok else ref_m.cost
+                    delta_pct = (1.0 - best_m.cost / max(base_cost, 1e-6)) * 100.0
+                    print(f"  ==> J{j_idx + 1} 最优: kp={best_m.kp:.1f}, kd={best_m.kd:.1f} (抖动代价降 {delta_pct:+.1f}%, tcp {ref_m.tcp_total_mm:.3f}→{best_m.tcp_total_mm:.3f} mm)")
+
+        # ---- Final Summary & Write-Back ----
+        print("\n=== 自动调参结果汇总 / MIT Auto-Tune Summary ===")
+        print(f"  kp: {[round(v, 1) for v in kp_cur]}  ->  {[round(v, 1) for v in kp_work]}")
+        print(f"  kd: {[round(v, 1) for v in kd_cur]}  ->  {[round(v, 1) for v in kd_work]}")
+        print(f"  friction_scale: {cfg.friction_scale}  ->  {fscale_work}")
+        if all_warnings:
+            print("  诊断提示 / Diagnostics:")
+            for w in all_warnings:
+                print(f"    - {w}")
+
+        if args.dry_run:
+            print("\n[--dry-run] 未修改配置文件 / Config file left unchanged.")
+        else:
+            update_profile_yaml(
+                target_yaml,
+                kp=kp_work,
+                kd=kd_work,
+                friction_scale=fscale_work,
+                backup=not args.no_backup,
+            )
+            print(f"\n已写入最优 MIT 参数 / Saved tuned MIT config to: {target_yaml}")
+            if not args.no_backup:
+                print(f"已保留备份 / Backup preserved at: {target_yaml.with_suffix(target_yaml.suffix + '.bak')}")
+        print("\n调参完成，正在安全回零 / Auto-tune finished, homing...")
+
+    run_console_session(policy, _run)
+
+
+if __name__ == "__main__":
+    run_cli(_main)

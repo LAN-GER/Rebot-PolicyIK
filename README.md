@@ -88,6 +88,13 @@ RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scal
 # 示例 12：围绕固定 TCP 定点的连续姿态摆动与圆锥轨道测试（RS / DM 均支持）
 .venv-hardware/bin/python examples/12_tcp_point_orbit.py
 .venv-hardware/bin/python examples/12_tcp_point_orbit.py --config rebotarm_dm.yaml --max-joint-speed-deg-s 45
+
+# 示例 14：基于辨识参数的两阶段 MIT 自动调参（支持 RS / DM）
+# 仅离线物理估算初值（不连真机；加 --apply 可直接写回配置）
+.venv-hardware/bin/python examples/14_mit_autotune.py --offline-only
+.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --check-only
+# 真机两阶段全自动寻优（分轴摩擦校验 + 安全闭环 kp/kd 寻优，自动备份并写回 YAML；可加 --dry-run 预览）
+.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --dry-run
 ```
 
 完整的 RS/DM MIT 控制与低速平顺性优化技术路线见 [开发文档与技术路线](docs/development-notes.md#技术路线与真机优化记录)。

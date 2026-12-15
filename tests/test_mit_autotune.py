@@ -1,0 +1,206 @@
+"""Unit tests for the two-stage automatic MIT gain & friction tuner."""
+
+from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
+import unittest
+
+import numpy as np
+
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, load_config
+from rebot_policyik_sdk.mit_autotune import (
+    MOTOR_SPECS,
+    analyze_friction_sweep,
+    check_trial_safety_sample,
+    estimate_initial_mit,
+    evaluate_trial_telemetry,
+    plan_kd_candidates,
+    plan_kp_candidates,
+    update_profile_yaml,
+)
+
+
+class MITAutoTuneTests(unittest.TestCase):
+    def test_offline_estimate_rs_and_dm_within_bounds(self):
+        for cfg_name, expected_rate in (("rebotarm_rs.yaml", 250), ("rebotarm_dm.yaml", 200)):
+            cfg = load_config(cfg_name)
+            est = estimate_initial_mit(cfg)
+            self.assertEqual(est.recommended_rate, expected_rate)
+            self.assertEqual(len(est.joints), 6)
+            for j in est.joints:
+                spec = MOTOR_SPECS[j.model]
+                self.assertGreater(j.inertia_eff, 0.0)
+                self.assertGreaterEqual(j.kp, spec.kp_min)
+                self.assertLessEqual(j.kp, spec.kp_max)
+                self.assertGreaterEqual(j.kd, spec.kd_min)
+                self.assertLessEqual(j.kd, min(spec.kd_max, spec.wire_kd_max + spec.host_kd_extra_max))
+                self.assertGreater(j.fn_hz, 1.0)
+                self.assertGreater(j.zeta, 0.3)
+
+    def test_analyze_friction_sweep_stribeck_and_overcomp_guard(self):
+        t = np.linspace(0.0, 8.0, 800)
+        # Slow (6 deg/s) and medium (20 deg/s) bidirectional velocity profile
+        dq = np.concatenate([
+            np.full(200, np.deg2rad(5.0)),
+            np.full(200, np.deg2rad(-5.0)),
+            np.full(200, np.deg2rad(20.0)),
+            np.full(200, np.deg2rad(-20.0)),
+        ])
+        q = np.cumsum(dq) * 0.01
+        grav = np.full_like(q, -5.0)
+
+        # Case 1: J2 where URDF overestimates friction (0.81 Nm) vs real (0.56 Nm) -> must NOT overcompensate.
+        tau_j2 = grav + 0.56 * np.sign(dq)
+        fit_j2 = analyze_friction_sweep(t, q, dq, tau_j2, grav, fc_model=0.81, joint_index=1, effort_limit=27.0)
+        self.assertTrue(fit_j2.valid)
+        self.assertAlmostEqual(fit_j2.fc_mean, 0.56, delta=0.05)
+        self.assertLessEqual(fit_j2.recommended_scale * 0.81, 0.56 * 0.85)
+
+        # Case 2: J3 with Stribeck negative slope (1.59 Nm slow -> 1.41 Nm fast) and URDF 1.39 Nm.
+        fc_inst = np.where(np.abs(dq) < np.deg2rad(10.0), 1.59, 1.41)
+        tau_j3 = grav + 0.12 + fc_inst * np.sign(dq)
+        fit_j3 = analyze_friction_sweep(t, q, dq, tau_j3, grav, fc_model=1.39, joint_index=2, effort_limit=27.0)
+        self.assertTrue(fit_j3.valid)
+        self.assertGreater(fit_j3.stribeck_drop_nm, 0.12)
+        self.assertTrue(any("Stribeck" in w for w in fit_j3.warnings))
+        self.assertGreaterEqual(fit_j3.recommended_scale, 0.75)
+        self.assertLessEqual(fit_j3.recommended_scale, 0.90)
+
+    def test_evaluate_trial_telemetry_prefers_smooth_and_rejects_buzz(self):
+        t = np.linspace(0.0, 4.0, 400)
+        q_ref = np.deg2rad(15.0) * np.sin(2.0 * np.pi * 0.25 * t)
+        dq_ref = np.gradient(q_ref, t[1] - t[0])
+
+        # Clean baseline vs 3 Hz position wobble vs 25 Hz position buzz (even with noisy dq!)
+        q_clean = q_ref - np.deg2rad(0.20) + np.deg2rad(0.015) * np.sin(2.0 * np.pi * 3.0 * t)
+        tau_clean = -5.0 + 0.02 * np.sin(2.0 * np.pi * 3.0 * t)
+        # Inject massive RS-like velocity sensor noise — position-based scorer must stay immune!
+        dq_noisy = dq_ref + np.deg2rad(6.0) * np.sin(2.0 * np.pi * 29.0 * t)
+        m_clean = evaluate_trial_telemetry(
+            t, q_ref, q_clean, dq_noisy, tau_clean, 0.45, 2, "4340P", kp=280, kd=11.0
+        )
+
+        # Higher kp with smaller DC lag (0.10 deg) but 3 Hz ringing (0.08 deg) must score WORSE than clean!
+        q_ring = q_ref - np.deg2rad(0.10) + np.deg2rad(0.08) * np.sin(2.0 * np.pi * 3.0 * t)
+        m_ring = evaluate_trial_telemetry(
+            t, q_ref, q_ring, dq_ref, tau_clean, 0.45, 2, "4340P",
+            kp=350, kd=8.0, baseline=m_clean,
+        )
+        self.assertLess(m_clean.cost, m_ring.cost)
+
+        # Severe 25 Hz buzz must fail the safety ceiling
+        q_buzz = q_ref - np.deg2rad(0.20) + np.deg2rad(0.03) * np.sin(2.0 * np.pi * 25.0 * t)
+        tau_buzz = -5.0 + 0.45 * np.sin(2.0 * np.pi * 25.0 * t)
+        m_buzz = evaluate_trial_telemetry(
+            t, q_ref, q_buzz, dq_ref, tau_buzz, 0.45, 2, "4340P",
+            kp=350, kd=13.0, baseline=m_clean,
+        )
+        self.assertFalse(m_buzz.safe)
+        self.assertTrue(len(m_buzz.safety_reason) > 0)
+
+    def test_check_trial_safety_sample_and_candidate_planners(self):
+        ok, _ = check_trial_safety_sample(0.3, 4.0, 3.8, 0.4, 27.0)
+        self.assertTrue(ok)
+        ok, why = check_trial_safety_sample(2.0, 4.0, 3.8, 0.4, 27.0)
+        self.assertFalse(ok)
+        self.assertIn("速度", why)
+        ok, why = check_trial_safety_sample(0.3, 18.0, 4.0, 0.4, 27.0)
+        self.assertFalse(ok)
+        self.assertIn("突变", why)
+
+        for model in MOTOR_SPECS:
+            spec = MOTOR_SPECS[model]
+            lows, highs = plan_kp_candidates(0.5 * (spec.kp_min + spec.kp_max), model)
+            for v in lows + highs:
+                self.assertGreaterEqual(v, spec.kp_min)
+                self.assertLessEqual(v, spec.kp_max)
+            d_lows, d_highs = plan_kd_candidates(0.5 * (spec.kd_min + spec.kd_max), 100.0, 0.1, model)
+            kd_cap = min(spec.kd_max, spec.wire_kd_max + spec.host_kd_extra_max)
+            for v in d_lows + d_highs:
+                self.assertGreaterEqual(v, spec.kd_min)
+                self.assertLessEqual(v, kd_cap)
+
+    def test_update_profile_yaml_preserves_comments_and_reloads(self):
+        cfg_dir = DEFAULT_CONFIG.parent
+        with TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # Symlink models and calibration directories so relative URDF/calibration paths resolve
+            (tmp_dir / "models").symlink_to(cfg_dir.parent / "models")
+            sub = tmp_dir / "config"
+            sub.mkdir()
+            (sub / "rs_calibration").symlink_to(cfg_dir / "rs_calibration")
+            (sub / "dm_calibration").symlink_to(cfg_dir / "dm_calibration")
+
+            # DM profile with 6-element friction_scale
+            dm_copy = sub / "rebotarm_dm.yaml"
+            copyfile(cfg_dir / "rebotarm_dm.yaml", dm_copy)
+            update_profile_yaml(
+                dm_copy,
+                kp=[230, 290, 340, 62, 46, 36],
+                kd=[10.0, 10.5, 11.0, 4.3, 2.7, 2.4],
+                friction_scale=[0.65, 0.45, 0.80, 0.50, 0.55, 0.55],
+                rate=200,
+                backup=True,
+            )
+            self.assertTrue(dm_copy.with_suffix(".yaml.bak").is_file())
+            self.assertIn("#", dm_copy.read_text(encoding="utf-8"))
+            reloaded = load_config(dm_copy)
+            self.assertEqual([j.kp for j in reloaded.joints], [230, 290, 340, 62, 46, 36])
+            self.assertEqual([j.kd for j in reloaded.joints], [10.0, 10.5, 11.0, 4.3, 2.7, 2.4])
+            self.assertEqual(reloaded.friction_scale, (0.65, 0.45, 0.80, 0.50, 0.55, 0.55))
+
+            # RS profile with scalar friction_scale
+            rs_copy = sub / "rebotarm_rs.yaml"
+            copyfile(cfg_dir / "rebotarm_rs.yaml", rs_copy)
+            update_profile_yaml(
+                rs_copy,
+                kp=[125, 175, 185, 95, 85, 70],
+                kd=[8.0, 15.5, 16.5, 6.5, 4.8, 2.6],
+                friction_scale=0.30,
+                backup=True,
+            )
+            reloaded_rs = load_config(rs_copy)
+            self.assertEqual([j.kp for j in reloaded_rs.joints], [125, 175, 185, 95, 85, 70])
+            self.assertAlmostEqual(reloaded_rs.friction_scale, 0.30, places=6)
+
+    def test_live_set_mit_gains_and_friction_scale_on_controller(self):
+        from time import sleep
+        from unittest.mock import patch
+        from uuid import uuid4
+        from rebot_policyik.sdk_shadow_plant import Plant
+        from rebot_policyik_sdk.controller import PolicyIK
+
+        dm_cfg = load_config("rebotarm_dm.yaml")
+        q0 = np.deg2rad(dm_cfg.home_deg)
+        plant = Plant(q0, np.zeros(6), dm_cfg.rate, dm_cfg)
+        j3 = plant.handles[2]
+        with patch("rebot_policyik_sdk.rs_bus.Controller") as driver, patch.object(
+            j3, "send_mit", wraps=j3.send_mit
+        ) as send_j3:
+            driver.from_dm_serial.return_value.add_damiao_motor.side_effect = lambda i, *_: plant.handles[i - 1]
+            arm = PolicyIK(config_path="rebotarm_dm.yaml")
+            arm._bus.channel = "dm-autotune-" + uuid4().hex
+            try:
+                arm.start()
+                new_kp = [200.0, 260.0, 310.0, 60.0, 44.0, 34.0]
+                new_kd = [9.5, 10.0, 10.5, 4.0, 2.6, 2.2]
+                arm.set_mit_gains(new_kp, new_kd)
+                arm.set_friction_scale([0.6, 0.4, 0.8, 0.5, 0.5, 0.5])
+                sleep(0.05)
+                self.assertEqual([j.kp for j in arm.hardware_config.joints], new_kp)
+                self.assertEqual([j.kd for j in arm._bus.joints], new_kd)
+                self.assertEqual(arm.hardware_config.friction_scale, (0.6, 0.4, 0.8, 0.5, 0.5, 0.5))
+                # Confirm the latest wire MIT packet on J3 actually carries the updated kp/kd.
+                last_args = send_j3.call_args_list[-1].args
+                self.assertEqual(last_args[2], 310.0)
+                self.assertEqual(last_args[3], 10.5)
+                with self.assertRaises(ValueError):
+                    arm.set_mit_gains([-1.0] * 6, new_kd)
+                with self.assertRaises(ValueError):
+                    arm.set_friction_scale(1.5)
+            finally:
+                arm.end(home=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -88,6 +88,13 @@ RS MIT gains (`joints[].kp/kd`) and low-speed smoothness parameters (`friction_s
 # Example 12: Continuous TCP-pivot orientation & cone-orbit demo (RS / DM)
 .venv-hardware/bin/python examples/12_tcp_point_orbit.py
 .venv-hardware/bin/python examples/12_tcp_point_orbit.py --config rebotarm_dm.yaml --max-joint-speed-deg-s 45
+
+# Example 14: Two-stage automatic MIT gain & friction tuner (RS / DM)
+# Offline physics-based initial estimate only (add --apply to write directly)
+.venv-hardware/bin/python examples/14_mit_autotune.py --offline-only
+.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --check-only
+# Live two-stage hardware auto-tune (per-axis friction check + guarded kp/kd search; add --dry-run to preview)
+.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --dry-run
 ```
 
 See the full engineering roadmap and hardware measurements in [Development notes & technical roadmap](docs/development-notes.en.md#technical-roadmap-and-hardware-optimization).

@@ -11,7 +11,7 @@ from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 
 
 MAX_JOINT_SPEED_DEG_S = 90.
-DEFAULT_SPEED_DEG_S = 60.
+DEFAULT_SPEED_DEG_S = 40.
 FINE_SPEED_DEG_S = 15.
 HOME_SPEED_DEG_S = 45.
 

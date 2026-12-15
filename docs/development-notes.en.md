@@ -298,6 +298,13 @@ At `15°/s`, `0.11–0.14 mm RMS` sits near the physical floor of planetary gear
 | `v8` | Identified URDF + 200 Hz lock + host extra damping + `DM_KI` | `0.294` / `0.346 mm` | `0.358` / `0.369 mm` | `0.270` / `0.339 mm` | `0.019 mm` |
 | **`v9` (final)** | **+ Per-axis Stribeck friction FF + J2/J3/J4 stiffness boost** | **`0.244` / `0.301 mm`** | **`0.261` / `0.273 mm`** | **`0.243` / `0.303 mm`** | **`0.015 mm`** |
 
+### 4. Two-Stage Automatic MIT Gain & Friction Tuner (Example 14)
+To help users automatically tune optimal MIT parameters right after dropping in their own arm's calibrated URDF/YAML, [mit_autotune.py](../rebot_policyik_sdk/mit_autotune.py) and [14_mit_autotune.py](../examples/14_mit_autotune.py) implement a two-stage pipeline:
+- **Stage 1 (offline physics initializer, `--offline-only`):** Samples Pinocchio `crba` across the working envelope to compute effective inertia `I_eff = M_ii(q) + I_armature`, TCP Jacobian lever arms, and identified Coulomb friction `Fc`, deriving critically damped `kp / kd` within per-motor protocol bounds, phase-locked rate (RS `250 Hz` / DM `200 Hz`), and conservative initial `friction_scale`.
+- **Stage 2A (live per-axis friction & drag check):** Runs collision-checked `6°/s` and `20°/s` dense sinusoidal sweeps, regresses real `tau - g(q)`, computes safe per-axis `friction_scale` capped below overcompensation, and flags Stribeck drop or cable/gravity bias anomalies.
+- **Stage 2B (guarded closed-loop coupled search):** Updates gains live while stationary via `PolicyIK.set_mit_gains()` / `set_friction_scale()`, runs low-speed excitation sweeps (default `15°/s` RS, `22°/s` DM), and scores multi-band TCP wobble (`1.5–6 / 6–15 / 15–40 Hz`) directly from **16-bit encoder position residuals (`q_meas - q_ref`)** so drive velocity noise cannot distort tuning and healthy damping `kd` is never penalized (`tau_chatter` is enforced strictly as a hard safety ceiling). Probing `kp` scales `kd` by $\sqrt{k_{p,\text{new}}/k_{p,\text{old}}}$ to preserve damping ratio $\zeta$, and a **≥5% non-regression gate** keeps existing gains unless the tuned pair clearly improves wobble.
+- **Hardware validation:** Live auto-tuning has been validated on both arms — RS tuned to `kp=[150, 215, 215, 125, 90, 105]`, `kd=[14, 20, 22, 5.5, 5, 4.6]`, `friction_scale=0.45`; DM tuned to `kp=[165, 360, 325, 75, 70, 32]`, `kd=[12, 12, 12, 4.8, 2.4, 2.0]`, `friction_scale=[0.75, 0.55, 0.85, 0.50, 0.65, 0.70]`.
+
 ## Train PPO
 
 The simulation environment uses Python 3.12, MuJoCo 3.8.1, Stable-Baselines3 2.9.2 and CPU PyTorch 2.9.1. The lockfile targets Linux x86-64.

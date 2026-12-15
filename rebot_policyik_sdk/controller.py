@@ -1,6 +1,7 @@
 """Blocking position and pose control for the B601 family."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
@@ -308,6 +309,53 @@ class PolicyIK:
         with self._changed:
             self._require_feedback()
             return self._gravity.copy()
+
+    def set_mit_gains(self, kp, kd):
+        """Safely update J1–J6 MIT kp/kd while holding stationary (for online auto-tuning)."""
+        kp_arr = six(kp)
+        kd_arr = six(kd)
+        if np.any(kp_arr < 0.) or np.any(kd_arr < 0.):
+            raise ValueError("MIT kp and kd must be finite and nonnegative")
+        with self._changed:
+            self._check_can_move()
+            if self._goal is not None or self._home is not None:
+                raise MotionRejected("Cannot update MIT gains while a motion is active")
+            new_joints = tuple(
+                replace(j, kp=float(p), kd=float(d))
+                for j, p, d in zip(self.hardware_config.joints, kp_arr, kd_arr)
+            )
+            self.hardware_config = replace(self.hardware_config, joints=new_joints)
+            self._bus.joints = new_joints
+            self._bus.config = self.hardware_config
+            self._policy.config = self.hardware_config
+            if self._policy.tracking is not None:
+                self._policy.tracking.integral.fill(0.)
+            self._dm_integral.fill(0.)
+
+    def set_friction_scale(self, friction_scale):
+        """Safely update feedforward friction_scale while holding stationary."""
+        arm = self.hardware_config.arm
+        if isinstance(friction_scale, (int, float)):
+            val = float(friction_scale)
+            if not np.isfinite(val) or not 0. <= val <= 1.:
+                raise ValueError("friction_scale must lie in [0, 1]")
+            parsed = val
+        elif arm == "dm":
+            arr = six(friction_scale)
+            if np.any(arr < 0.) or np.any(arr > 1.):
+                raise ValueError("Per-axis DM friction_scale entries must lie in [0, 1]")
+            parsed = tuple(float(v) for v in arr)
+        else:
+            raise ValueError("RS friction_scale must be a scalar in [0, 1]")
+        with self._changed:
+            self._check_can_move()
+            if self._goal is not None or self._home is not None:
+                raise MotionRejected("Cannot update friction_scale while a motion is active")
+            self.hardware_config = replace(self.hardware_config, friction_scale=parsed)
+            self._bus.config = self.hardware_config
+            self._policy.config = self.hardware_config
+            if self._policy.feedforward is not None and isinstance(parsed, float):
+                self._policy.feedforward.friction_scale = parsed
 
     def _follow_measured(self, stamp, q):
         duration = self.hardware_config.gravity_compensation.transition_s

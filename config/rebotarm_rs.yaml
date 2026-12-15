@@ -8,7 +8,7 @@ end_effector_frame: gripper_end
 calibration_dir: rs_calibration
 rs_tracking: auto
 # 摩擦前馈比例 (0.0~1.0)；配合对称摩擦模型建议 0.2~0.4，0.0 为纯重力+惯量 / Friction FF scale (0.0–1.0).
-friction_scale: 0.35
+friction_scale: 0.45
 # 外环积分比例 (0.0~2.0)；0.0 可关闭外环积分，低速建议 0.0~0.3 / Outer integral scale (0.0–2.0).
 ki_scale: 0.2
 # 谐波齿槽前馈比例 (0.0~1.0)；标定 torque_ripple 后生效，0.0 可快速关闭对比 / Harmonic ripple FF scale.
@@ -16,9 +16,9 @@ ripple_scale: 1.0
 # 手动拖动 / Hand guiding (example 9)
 gravity_compensation: {kp: 15.0, kd: 0.1, transition_s: 0.5, tau_scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]}
 joints:
-  - {name: joint1, motor_id: 0x01, feedback_id: 0xFD, model: rs-06, kp: 120.0, kd: 7.5}
-  - {name: joint2, motor_id: 0x02, feedback_id: 0xFD, model: rs-06, kp: 170.0, kd: 15.0}
-  - {name: joint3, motor_id: 0x03, feedback_id: 0xFD, model: rs-06, kp: 180.0, kd: 17.0}
-  - {name: joint4, motor_id: 0x04, feedback_id: 0xFD, model: rs-00, kp: 100.0, kd: 6.8}
-  - {name: joint5, motor_id: 0x05, feedback_id: 0xFD, model: rs-00, kp: 90.0,  kd: 5.0}
-  - {name: joint6, motor_id: 0x06, feedback_id: 0xFD, model: rs-00, kp: 75.0,  kd: 2.8}
+  - {name: joint1, motor_id: 0x01, feedback_id: 0xFD, model: rs-06, kp: 150, kd: 14}
+  - {name: joint2, motor_id: 0x02, feedback_id: 0xFD, model: rs-06, kp: 215, kd: 20}
+  - {name: joint3, motor_id: 0x03, feedback_id: 0xFD, model: rs-06, kp: 215, kd: 22}
+  - {name: joint4, motor_id: 0x04, feedback_id: 0xFD, model: rs-00, kp: 125, kd: 5.5}
+  - {name: joint5, motor_id: 0x05, feedback_id: 0xFD, model: rs-00, kp: 90,  kd: 5}
+  - {name: joint6, motor_id: 0x06, feedback_id: 0xFD, model: rs-00, kp: 105,  kd: 4.6}
