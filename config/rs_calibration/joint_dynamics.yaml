@@ -28,12 +28,12 @@ joints:
   torque_offset_nm: 0.0
   torque_ripple:
     harmonic_order: 126.0
-    cos_nm: 0.601327
-    sin_nm: -0.124164
+    cos_nm: 0.443782
+    sin_nm: 0.442472
     extra:
     - harmonic_order: 252.0
-      cos_nm: 0.013788
-      sin_nm: -0.088485
+      cos_nm: 0.040044
+      sin_nm: -0.061291
 - name: joint2
   armature_kg_m2: 0.006434883516031203
   f_c_static_nm: 0.3034869996695898
@@ -47,8 +47,8 @@ joints:
   torque_offset_nm: 0.0
   torque_ripple:
     harmonic_order: 126.0
-    cos_nm: -0.115187
-    sin_nm: 0.264243
+    cos_nm: -0.11316
+    sin_nm: 0.432279
 - name: joint3
   armature_kg_m2: 0.0
   f_c_static_nm: 0.32938466121467946
@@ -62,8 +62,8 @@ joints:
   torque_offset_nm: 0.0
   torque_ripple:
     harmonic_order: 126.0
-    cos_nm: 0.087608
-    sin_nm: 0.627271
+    cos_nm: 0.160336
+    sin_nm: 0.834623
 - name: joint4
   armature_kg_m2: 0.0
   f_c_static_nm: 0.16259410046436323
@@ -76,13 +76,13 @@ joints:
     load_coulomb: 0.0
   torque_offset_nm: 0.0
   torque_ripple:
-    harmonic_order: 240.0
-    cos_nm: -0.019
-    sin_nm: 0.115
+    harmonic_order: 140.0
+    cos_nm: 0.076566
+    sin_nm: -0.05181
     extra:
-    - harmonic_order: 140.0
-      cos_nm: -0.015282
-      sin_nm: 0.021409
+    - harmonic_order: 240.0
+      cos_nm: -0.038639
+      sin_nm: 0.068518
 - name: joint5
   armature_kg_m2: 0.0
   f_c_static_nm: 0.13611117723856958
@@ -96,12 +96,12 @@ joints:
   torque_offset_nm: 0.0
   torque_ripple:
     harmonic_order: 240.0
-    cos_nm: -0.041873
-    sin_nm: 0.1174
+    cos_nm: -0.096552
+    sin_nm: -0.080516
     extra:
     - harmonic_order: 140.0
-      cos_nm: 0.016102
-      sin_nm: 0.041702
+      cos_nm: -0.044849
+      sin_nm: -0.001064
 - name: joint6
   armature_kg_m2: 0.0004845775886410844
   f_c_static_nm: 0.1451283024914626
@@ -115,12 +115,12 @@ joints:
   torque_offset_nm: 0.0
   torque_ripple:
     harmonic_order: 140.0
-    cos_nm: -0.195147
-    sin_nm: -0.036923
+    cos_nm: 0.22663
+    sin_nm: -0.094367
     extra:
     - harmonic_order: 240.0
-      cos_nm: -0.006613
-      sin_nm: 0.065234
+      cos_nm: -0.006074
+      sin_nm: 0.064727
 links:
 - name: link1
   mass_kg: 0.4429999997358064
