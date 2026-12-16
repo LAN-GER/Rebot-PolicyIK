@@ -2,9 +2,11 @@
 
 [简体中文](README.md) · English
 
-Rebot-PolicyIK provides six-axis inverse kinematics for the reBot B601-RS and B601-DM. Give it a target position or pose in the base frame. RRT-Connect plans a collision-checked path for the whole arm, then PolicyIK uses joint feedback to refine the endpoint. The repository includes a pretrained PPO policy for each arm, ready to run in MuJoCo.
+Rebot-PolicyIK provides six-axis inverse kinematics for the reBot B601-RS and B601-DM. Give it a target position or pose in the base frame. RRT-Connect plans a collision-checked path for the whole arm, then PolicyIK uses joint feedback to refine the endpoint. Each arm comes with separate PPO policies for free-orientation XYZ and full pose control.
 
 **Versions**　Training and simulation 0.1.0 · Hardware SDK 0.6.0
+
+**Pose control update**　RS and DM can now apply 6D PPO corrections during final deceleration to reduce stop-and-restart motion. [Changes since the previous revision and 24 simulation runs](docs/development-notes.en.md#pose-control-comparison)
 
 ## Quick start in simulation
 
@@ -48,7 +50,28 @@ The read-only preflight samples all six encoders and rehearses a 5 mm lift on si
 - **Inspect the arm.** `state` shows the six joint angles. `end_state` shows the tool pose. After a recoverable rejection the terminal reports the reason and the arm holds while waiting for another goal.
 - **Exit.** Enter `q` to plan the return to park. The drives disable after settling. If parking is blocked and a hold can be maintained, clear the path and enter `q` to retry. Support the arm before entering `disable` to disable manually.
 
-Example 10 gives each target 60 s by default. The per-joint reference speed caps are 40°/s for the path, 15°/s for refinement and 45°/s for parking. `--max-joint-speed-deg-s` sets the path cap (`0 < v ≤ 90°/s`) and also caps refinement at the lower of that value and 15°/s. Use `--timeout` to change the target timeout.
+Example 10 gives each target 60 s by default. The per-joint reference speed caps are 40°/s for the path, 5°/s for refinement and 45°/s for parking. `--max-joint-speed-deg-s` sets the path cap (`0 < v ≤ 90°/s`) and also caps refinement at the lower of that value and 5°/s. Use `--timeout` to change the target timeout.
+
+Example 10 can blend **6D PolicyIK PPO** corrections during final deceleration. Within the 6 mm local region, the controller checks speed and persistent tracking error before starting a correction. It skips refinement if the path reaches tolerance directly. Examples 11 and 12 use this behavior for their center move and keep their existing splines afterward.
+
+| Example 10 option | Behavior |
+| --- | --- |
+| Default | Print a hold confirmation on arrival. Enter `end_state` for the measured pose. |
+| `--details` | Show elapsed time, pose errors, PPO evaluations and blended corrections on one line. |
+| `--verbose` | Show configuration, per-axis tracking errors and velocity and torque changes at handoff. |
+| `--no-pose-blend` | Wait for the path to finish before applying 6D PPO corrections if needed. |
+
+Sample `--details` output
+
+```text
+已到位，保持位置 / Holding · 6.81 s · 误差 0.30 mm / 0.02° · PPO 48（融合 11）
+```
+
+[Compare staged and blended control offline](docs/development-notes.en.md#identified-mujoco-simulation) with the identified URDF and a simulated 100 g payload on RS.
+
+```bash
+.venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_rs.yaml --payload-kg 0.1
+```
 
 ### Dynamics profiles and calibration files
 
@@ -56,7 +79,7 @@ Both hardware profiles load their calibration through `calibration_dir`. The SDK
 
 **PolicyIK pose control (example 10)**
 
-After identification, stop the controller and place one URDF + one joint dynamics YAML from the same RS run into [config/rs_calibration/](config/rs_calibration/), or a **single calibrated URDF** (with identified inertial parameters embedded) into [config/dm_calibration/](config/dm_calibration/) for DM, replacing the previous files. Keep the original export names. The example loads them at startup and prints the resolved paths and control mode.
+After identification, stop the controller and place one URDF + one joint dynamics YAML from the same RS run into [config/rs_calibration/](config/rs_calibration/), or a **single calibrated URDF** (with identified inertial parameters embedded) into [config/dm_calibration/](config/dm_calibration/) for DM, replacing the previous files. Keep the original export names. The example loads them at startup. Use `--check-only` or `--verbose` to see the resolved paths and control mode.
 
 ```bash
 # RS (default via config/rebotarm.yaml -> rebotarm_rs.yaml)
@@ -149,7 +172,14 @@ from rebot_policyik_sdk.controllers import RebotArmEndPose
 
 ## Train and evaluate
 
-Resume the RS policy with four parallel environments in one window, then evaluate the checkpoint produced by that run. Choose a fresh training output directory.
+**6D pose**　Example 10 uses `*_pose.pt` for inference. Resume the RS checkpoint for 20 updates in a fresh directory. For DM, use `--arm dm` and `models/dm/b601_dm_pose_ppo.pth`. [Training and evaluation](docs/development-notes.en.md#6d-pose-refinement)
+
+```bash
+.venv/bin/python -m rebot_policyik.train_pose --arm rs \
+  --resume models/rs/b601_rs_pose_ppo.pth --updates 20 --out runs/pose-rs-next
+```
+
+**Position only**　Resume the RS XYZ policy with four parallel environments in one window, then evaluate the checkpoint produced by that run.
 
 ```bash
 .venv/bin/python -m rebot_policyik.train --config rebotarm_rs.yaml \

@@ -4,14 +4,55 @@
 
 **Versions**　Training and simulation 0.1.0 · Hardware SDK 0.6.0
 
-Operator commands display Chinese and English together. Use `--details` in example 10 or the position-only example for joint diagnostics or in evaluation for per-episode metrics. Preflight prints a verdict and report path. Add `--json` for a machine-readable summary on stdout. The CLI summarizes unhandled exceptions in one line. For development, set `POLICYIK_DEBUG=1` to see the traceback for such an exception. These commands only print the version.
+Operator commands display Chinese and English together. Use `--verbose` in example 10 for joint diagnostics. The position-only example and evaluation use `--details`. Preflight prints a verdict and report path. Add `--json` for a machine-readable summary on stdout. The CLI summarizes unhandled exceptions in one line. For development, set `POLICYIK_DEBUG=1` to see the traceback for such an exception. These commands only print the version.
 
 ```bash
 .venv/bin/python -m rebot_policyik.train --version
 .venv-hardware/bin/python examples/10_policyIK_pose.py --version
 ```
 
-Train a separate PPO policy for each reBot B601 arm in MuJoCo. On hardware, RRT-Connect plans a six-joint path and PolicyIK refines the endpoint using encoder feedback. Training targets are absolute XYZ in the base frame. The SDK also accepts roll, pitch and yaw. RS controls `gripper_end` and DM controls `end_link`.
+Train a separate PPO policy for each reBot B601 arm in MuJoCo. On hardware, RRT-Connect plans a six-joint path and PolicyIK refines the endpoint using encoder feedback. Position training uses absolute XYZ in the base frame. Pose refinement tracks position and orientation together. RS controls `gripper_end` and DM controls `end_link`.
+
+## Pose control comparison
+
+The baseline is [`aa62f78`](https://github.com/LAN-GER/Rebot-PolicyIK/commit/aa62f7800246a9d018f163f44fd20c6b80adb687). In example 10 the previous controller finished the path before deciding whether to refine the pose. Even small corrections could restart a zero velocity command. The current controller can correct persistent tracking error during deceleration.
+
+| Component | Previous revision | Current default |
+| --- | --- | --- |
+| Pose correction | Six-dimensional damped least squares (DLS) determined the joint increment | An arm-specific 6D PPO actor determines the increment |
+| Handoff | Checked after path completion | Eligible during the last 400 ms. Pending corrections continue across the boundary. |
+| Command interpolation | Linear over each 30 Hz interval | Overlapping 100 ms quintics with continuous position, velocity and acceleration |
+| Feedback and decisions | Feedback dropped to 30 Hz during refinement | 100 Hz feedback throughout pose motion, 30 Hz decisions |
+| Example 10 fine speed cap | 15°/s | 5°/s. Path and homing caps remain 40°/s and 45°/s. |
+| Simulation | Original plant inertia with identified feedforward in the controller | Plant also uses identified masses, centers of mass, inertias and joint dynamics |
+| Example 10 arrival | Status and pose, joint diagnostics with `--details` | Hold confirmation by default, one line with `--details`, full diagnostics with `--verbose` |
+
+Planning still uses numerical IK and RRT-Connect. Joint limits, collision checks and settling checks remain active. Examples 11 and 12 use pose control for the center move. Their subsequent splines and homing do not use blending. Free-orientation XYZ uses a separate position policy.
+
+### Matched simulation on identified dynamics
+
+Each arm started at home and kept its initial orientation while moving to `0.3 0.3 0.3` m in the base frame. The path cap was 40°/s, with 1 mm and 1° tolerances and a 200 ms settling window. The simulated tool carried an extra 0, 50, 100 or 150 g unknown to the controller. Each combination ran once. [All 24 runs](pose-comparison.csv)
+
+The previous SDK ran against the current plant with its original refinement settings. The two current modes, `staged_ppo` and `blended_ppo`, differ only in `pose_blend`. Compare these two rows to isolate the effect of blending. Example 10 with `--no-pose-blend` still uses 6D PPO and quintic interpolation.
+
+| Arm / load | Controller | Arrival (s) | Position / rotation error (mm / °) | Restarts | Peak velocity command step (°/s) | Peak feedforward step (N·m) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| RS / 100 g | Previous DLS | 4.448 | 0.857 / 0.156 | 2 | 0.635 | 0.067 |
+| RS / 100 g | Staged PPO | 4.660 | 0.452 / 0.086 | 1 | 0.044 | 0.025 |
+| RS / 100 g | Blended PPO | 4.532 | 0.602 / 0.114 | 0 | 0.019 | 0.017 |
+| DM / 150 g | Previous DLS | 4.550 | 0.969 / 0.192 | 2 | 0.586 | 0.369 |
+| DM / 150 g | Staged PPO | 5.240 | 0.628 / 0.147 | 1 | 0.018 | 0.011 |
+| DM / 150 g | Blended PPO | 5.240 | 0.628 / 0.147 | 1 | 0.018 | 0.011 |
+
+From nominal path completion through settling, a restart counts a transition from all six commanded velocities at zero to any nonzero velocity command. Peak steps are the largest absolute changes between consecutive sends across all axes in that same window. These command metrics cannot establish a physical stop or measure vibration amplitude.
+
+- **RS** blended 10 corrections at both 100 and 150 g, with zero restarts. At 100 g blending saved 128 ms over staged PPO and increased position error by 0.15 mm within tolerance. Arrival took 84 ms longer than the previous revision.
+- **DM** applied no early corrections at 150 g. Both current modes gave the same result. Command steps decreased, arrival took 690 ms longer than the previous revision and one restart remained.
+- **Other loads** gave matching arrival results across all three controllers with zero restarts. Simulation used fixed cycles and ideal feedback. [Reproduce both current modes and review limitations](#identified-mujoco-simulation)
+
+### RS hardware observation
+
+Example 10 moved to `0.3 0.4 0.4` m while keeping the initial orientation. The run took 6.81 s with errors of 0.30 mm and 0.02° from encoder forward kinematics. The log recorded 48 PPO evaluations and 11 corrections applied during the path. The first correction began with 339 ms of nominal motion remaining. This confirms early blending on hardware. The target differed from the simulation, and no matched baseline hardware run was available to quantify a change in vibration.
 
 ## Select RS or DM
 
@@ -34,6 +75,22 @@ Start the interactive simulator from the repository root.
 ```
 
 The DM viewer shows convex pieces derived from the original collision meshes. Finger geometry covers the full gripper stroke.
+
+## 6D pose refinement
+
+`move_to_pose` uses `b601_<arm>_pose.pt` as needed during final deceleration or after the path ends. Example 10 keeps the measured orientation for XYZ input. The base-frame residual combines translation with the shortest rotation vector scaled by 0.1 m/rad. Singular value decomposition of the Jacobian provides orthogonal motion axes. The 60 inputs are six singular values, six error components, 36 joint basis coefficients, six velocities and the six previously accepted increments. The actor learns a response along each direction and outputs six joint increments. Planning retains numerical IK. During refinement, the controller checks the policy proposal against speed, joint, local workspace and collision limits before sending it. Arrival checks remain active.
+
+```bash
+.venv/bin/python -m rebot_policyik.train_pose --arm dm --out runs/pose-dm
+.venv/bin/python -m rebot_policyik.train_pose --arm rs --out runs/pose-rs
+.venv/bin/python -m rebot_policyik.train_pose --arm dm --resume models/dm/b601_dm_pose_ppo.pth --updates 20 --out runs/pose-dm-next
+```
+
+Training starts from collision-free forward kinematics pairs sampled in MuJoCo. PPO uses a local linear approximation with randomized tracking delay, response and low-speed friction. Each update collects 32 steps across 128 environments. The reward balances pose error, lateral deviation, speed and first and second action differences. Outputs include `pose_ppo.pth`, a TorchScript actor and `metrics.json`. The score counts 1024 sampled tasks that meet both 1 mm and 1° at step 48. This local evaluation omits full contact dynamics and does not measure hardware success.
+
+Load a custom actor with `PolicyIK(config_path="rebotarm_dm.yaml", pose_actor_path="runs/pose-dm/b601_dm_pose.pt")`. The SDK checks the arm and model format before connecting. Use `--verbose` in example 10 for the count and policy type. `diagnostics["refinement_policy"]` is `pose_ppo` or `xyz_ppo` when used and absent on direct arrival.
+
+## Position training
 
 To **resume training** with four arms in one window, choose the command for your arm and a fresh output directory. The trainer checks the checkpoint against the selected arm before training.
 
@@ -132,7 +189,7 @@ Compatibility covers example 7’s six-axis pose interface with MIT mode on both
 
 ## Hardware SDK
 
-The SDK ships a PPO actor for each arm. The public position target is absolute XYZ in metres. The controller plans from measured joints, then updates local refinement at about 30 Hz. The device profile sets the command rate, gains and transport. Pinocchio supplies forward kinematics and gravity feedforward for MIT.
+The SDK ships separate position and pose PPO actors for each arm. The public position target is absolute XYZ in metres. The controller plans from measured joints, then updates local refinement at about 30 Hz. The device profile sets the command rate, gains and transport. Pinocchio supplies forward kinematics and gravity feedforward for MIT.
 
 Motion and homing check the full joint path, measured pose, previous and proposed references, and a one-cycle velocity projection. The collision model includes the base, links, floor and empty gripper swept over its stroke. Keep workspace fixtures, payloads and added tools clear of the planned motion. Endpoint accuracy is estimated from encoders.
 
@@ -143,7 +200,7 @@ python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
 ```
 
-In the base hardware profiles, `channel` selects the SocketCAN interface or DM serial device, `rate` sets the MIT command rate (250 Hz on RS, 200 Hz on DM), and `joints` lists motor IDs, models and MIT gains in J1–J6 order. Path feedback runs at 100 Hz, and local PolicyIK refinement updates at 30 Hz with linear interpolation at the send rate. Examples 9–14, the position-only example, and hardware preflight accept `--config`. In Python, use `PolicyIK(config_path=...)`. Relative paths resolve from the YAML file that declares them. [RS profile](../config/rebotarm_rs.yaml) · [DM profile](../config/rebotarm_dm.yaml)
+In the base hardware profiles, `channel` selects the SocketCAN interface or DM serial device, `rate` sets the MIT command rate (250 Hz on RS, 200 Hz on DM), and `joints` lists motor IDs, models and MIT gains in J1–J6 order. Path and refinement feedback run at 100 Hz. The controller blends 30 Hz corrections using overlapping quintic ramps at the send rate. Examples 9–14, the position-only example, and hardware preflight accept `--config`. In Python, use `PolicyIK(config_path=...)`. Relative paths resolve from the YAML file that declares them. [RS profile](../config/rebotarm_rs.yaml) · [DM profile](../config/rebotarm_dm.yaml)
 
 ```python
 from rebot_policyik_sdk import MotionRejected, PolicyIK
@@ -221,21 +278,51 @@ Run the PolicyIK pose example from the repository root. The selector defaults to
 
 A single 0.04 rad tracking discrepancy during motion limits reference advance. Sequential enable still checks the take-over posture.
 
-The last waypoint is normally one quarter of the requested position tolerance from the goal, capped at 0.3 mm. Handoff requires all joint deviations to be within 2° and the low-speed condition to be satisfied.
+The last waypoint is normally one quarter of the requested position tolerance from the goal, capped at 0.3 mm. Staged refinement waits for the path to finish with joint deviations within 2° and the low-speed condition satisfied. RS and DM pose moves can start corrections during deceleration.
 
 Handoff uses position-difference encoder velocity, limited to 4°/s. Once the final reference has been sent or refinement has started, default arrival requires position within 1 mm, orientation within 1° for pose commands and tracking deviations within 2°. Feedback must remain fresh with no more than 0.10° encoder spread on each joint for 0.20 s.
 
-A failed pose shows the reason, stage, elapsed time and encoder-estimated error. Add `--details` for PPO update counts, joint errors and velocities.
+A failed pose shows the reason, stage, elapsed time and encoder-estimated error. Example 10 confirms arrival in one line. Use `end_state` to see the current pose. Add `--details` for elapsed time, pose errors and PPO counts on the same line, or `--verbose` for full diagnostics.
 
-During planned motion and parking, each MIT send recomputes the quintic reference and checks limits and collisions using the latest valid feedback. RS and DM send at 250 Hz and 200 Hz respectively by default. Path and parking feedback run at 100 Hz. Refinement feedback and PPO updates run at 30 Hz. A delayed send or encoder lag slows reference progress.
+During planned motion and parking, each MIT send recomputes the quintic reference and checks limits and collisions using the latest valid feedback. RS and DM send at 250 Hz and 200 Hz respectively by default. Feedback runs at 100 Hz during path tracking, refinement and parking. Local corrections run at 30 Hz. A delayed send or encoder lag slows reference progress.
+
+Example 10 runs a full Python garbage collection after loading the models and before connecting to the motors to reduce pauses on the first move. Automatic collection stays enabled during operation.
+
+#### Identified MuJoCo simulation
+
+Run these commands from the checkout in a separate process without connecting any motors. Each run compares staged and blended control from configured home at the initial orientation. The default XYZ target is `0.3 0.3 0.3` metres.
+
+```bash
+.venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_rs.yaml --xyz 0.3 0.3 0.3
+.venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_rs.yaml --payload-kg 0.1
+.venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_dm.yaml
+```
+
+`sim_pose` and `sdk_shadow_plant.Plant` with a hardware profile share a MuJoCo plant. It retains the MJCF collision shapes and actuator torque limits and imports masses, centres of mass and inertia tensors from the identified URDF in `calibration_dir`. The fixed RS gripper contributes its mass once. RS rotor inertia, passive friction and cogging harmonics come from `joint_dynamics.yaml`. DM friction, damping and cogging come from the URDF. Loads use simulated joint angles and velocities independently of controller feedforward scales. Physics steps are at most 1 ms. Training and the SDK path collision model are unchanged.
+
+`--payload-kg` adds the inertia of a 20 mm radius sphere at the TCP without controller compensation or extra collision geometry. Each JSON line reports arrival time from motion start, pose errors, peak simulated speed, and peak per-send changes in velocity and torque feedforward after the path ends. `reference_restarts` counts transitions from all-zero commanded velocities to a moving reference after the path. This fixed-rate test uses ideal feedback and does not reproduce bus jitter, encoder quantization, backlash or thermal drift.
+
+#### Blending RS and DM pose corrections
+
+Example 10 holds the measured orientation even for XYZ input. On RS and DM, `move_to_pose` enables blending by default during the last 400 ms of final deceleration. Measured and nominal poses must be within 6 mm of the goal, with rotation weighted at 0.1 m/rad. The path must be unpaced, measured and planned speeds at most 4°/s per axis, and joint deviations within 2° of both the current command and final waypoint. Position or rotation tracking error must exceed 1.5 times its tolerance for at least one 30 Hz interval. No blend starts inside goal tolerance.
+
+The moving target is the uncorrected path pose adjusted for the small gap between its endpoint and the requested pose. The 6D policy corrects the measured residual to that moving target. A quintic weight increases from 6 mm to 1 mm with a rate limit and a 250 ms ramp. Blended moves use a 0.6 s response time on RS and 1.2 s on DM to account for motion still in progress. The controller adds position, velocity and acceleration, reserving the remaining path speed and acceleration before accepting increments. Each combined send passes lead, local region, limit, collision and coast checks. Pending ramps, policy history and the inference clock continue across the path endpoint without a fixed wait.
+
+Without a blend, DM retains the 250 ms settling window with immediate arrival checks, followed if necessary by a 250 ms ramp and a 600 ms response time. RS and free-orientation XYZ retain a 150 ms ramp and 300 ms response time. Parking and continuous splines are unchanged. Disable early blending with `--no-pose-blend` in example 10 or `PolicyIK(..., pose_blend=False)`.
+
+In example 10 use `--verbose` to see accepted in-path increments (`blend_updates`) and nominal travel remaining at the first increment (`blend_lead_ms`). Total `policy_evaluations` includes in-path inference. Trace phase `blend` marks simultaneous tracking and refinement.
+
+Each correction adds a 100 ms quintic displacement with zero velocity and acceleration at both ends. The controller bounds their combined per-joint acceleration at 30°/s². It checks the combined target and each outgoing step. Once refinement is active, corrections stop when both measured errors fall within 70% of their respective tolerances or stay within the original tolerances for 200 ms. Pending ramps finish before the usual 200 ms stationary check begins. Fluctuations between 70% and 100% of tolerance do not restart corrections. A path that reaches the goal directly skips refinement.
+
+When refinement runs, `diagnostics["fine_handoff"]` contains up to 0.5 s of sends on each side of the first refinement send, within the move. Each row includes relative time, joint references and measurements, reference velocity, commanded torque and separate friction and extra damping terms when available on DM. For point-to-point motions that skip refinement, `diagnostics["path_tail"]` retains the last 0.5 s relative to the final send. In example 10, `--verbose` reports peak changes in velocity and torque commands, the joint and phase of the largest torque step, and the maximum send gap in this window.
 
 Since SDK 0.4.12 path advancement responds to encoder lag each feedback cycle. Refinement bounds estimated translation and rotation to limit reference accumulation. Detailed output includes limited-cycle counts and the maximum send gap.
 
-Example 10 defaults to per-joint caps of **40°/s** on the path, **15°/s** in refinement and **45°/s** on return to park. `--max-joint-speed-deg-s 5` caps path and refinement at 5°/s. Parking uses its independent 45°/s cap. The equivalent SDK settings are `PolicyIK(max_joint_speed=math.radians(40), max_fine_speed=math.radians(15), max_home_speed=math.radians(45))`.
+Example 10 defaults to per-joint caps of **40°/s** on the path, **5°/s** in refinement and **45°/s** on return to park. `--max-joint-speed-deg-s 5` caps path and refinement at 5°/s. Parking uses its independent 45°/s cap. The equivalent SDK settings are `PolicyIK(max_joint_speed=math.radians(40), max_fine_speed=math.radians(5), max_home_speed=math.radians(45))`.
 
 Type `x y z [roll pitch yaw]` in metres and radians. XYZ alone keeps the current RPY. Use `state` for joint angles and `end_state` for the selected tool pose. Copying the current pose provides an initial target. Each completed goal transitions to hold.
 
-`arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)` uses pose IK for candidate endpoints, RRT-Connect for the path and PPO plus rotational Jacobian feedback for refinement. The interactive pose example gives each goal 60 s by default. Set `--timeout` to override. On blocked homing, enter `q` to retry or support the arm before entering `disable`.
+`arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)` uses pose IK for candidate endpoints, RRT-Connect for the path and the full 6D PPO model for refinement. Position-only refinement uses the PPO proposal. The interactive pose example gives each goal 60 s by default. Set `--timeout` to override. On blocked homing, enter `q` to retry or support the arm before entering `disable`.
 
 Run the offline SDK tests with memory-backed motors.
 
@@ -256,7 +343,7 @@ This section documents the end-to-end engineering roadmap, root-cause telemetry 
 | Transport | SocketCAN (`can0`, 1 Mbps) | Serial bridge (`/dev/ttyACM0`, 921600 bps) |
 | Standard IK / Pose Control | **MIT mode** (250 Hz fixed-phase, send-first) | **MIT mode** (200 Hz fixed-phase, send-first, 2:1 locked to 100 Hz feedback) |
 | Path & Continuous Streaming | RRT-Connect + `ContinuousTrajectoryMotion` (C2 spline) | Same |
-| Endpoint Refinement (PolicyIK) | 30 Hz PPO / 6D straight-line DLS + **250 Hz `stream_fine` interpolation & vel FF** | Same (200 Hz `stream_fine`) |
+| Endpoint Refinement (PolicyIK) | 30 Hz XYZ PPO / 6D PPO + **250 Hz quintic blending and feedforward** | Same (200 Hz `stream_fine`) |
 | Dynamics & Feedforward | Identified URDF/YAML dynamics + friction/integral shaping + **rotor-phase-locked multi-harmonic cogging FF** | Calibrated URDF gravity + **per-axis Stribeck friction FF** + `<torque_ripple>` + host extra damping + `DM_KI` |
 | Hand Guiding (Example 9) | MIT session, gravity FF + low-damping follow (aligned with Seeed) | Same (unified MIT session loading `config/dm_calibration/`) |
 | Example 10 parking | 45°/s cap, six zeros, ±2° per joint | 45°/s cap, `[0, -1, -1, 0, 0, 0]°`, ±5° per joint |
@@ -273,7 +360,7 @@ Using telemetry FFT and spatial-order analysis at `15–25°/s`, five successive
 
 #### Stage 2: Continuous C2 Spline Streaming & Smooth PolicyIK Refinement
 - **Root cause:** Point-to-point stops introduced hard transitions; 30 Hz staircase PolicyIK updates and coupled 6D kicks caused visible terminal hitching.
-- **Solution:** Added `JointTrajectorySegment` (uniform-phase C2 cubic spline), `ContinuousTrajectoryMotion`, and `PolicyIK.follow_joint_trajectory()`. Upgraded [11_tcp_6axis_sweep.py](../examples/11_tcp_6axis_sweep.py) and [12_tcp_point_orbit.py](../examples/12_tcp_point_orbit.py) to continuous C2 splines anchored at `policy._policy.reference`. Added 250 Hz linear interpolation + velocity feedforward (`stream_fine`) and straight-line 6D DLS for `move_to_pose`.
+- **Solution:** Added `JointTrajectorySegment` (uniform-phase C2 cubic spline), `ContinuousTrajectoryMotion`, and `PolicyIK.follow_joint_trajectory()`. Upgraded [11_tcp_6axis_sweep.py](../examples/11_tcp_6axis_sweep.py) and [12_tcp_point_orbit.py](../examples/12_tcp_point_orbit.py) to continuous C2 splines anchored at `policy._policy.reference`. At that stage, `move_to_pose` used 250 Hz linear interpolation with velocity feedforward (`stream_fine`) and 6D DLS. See the [current implementation](#pose-control-comparison).
 
 #### Stage 3: Dynamics Identification, Friction/Integral Shaping & MIT Gain Tuning
 - **Root cause:** Full Coulomb friction feedforward amplified `tanh` stick-slip near zero-speed reversals (`±3°/s`); aggressive outer integral pulled across reversals; J5 exhibited wrist cable drag.

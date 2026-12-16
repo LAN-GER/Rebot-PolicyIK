@@ -6,6 +6,8 @@ Rebot-PolicyIK 为 reBot B601-RS 和 B601-DM 提供六轴逆运动学控制。�
 
 **版本**　训练与仿真 0.1.0 · 真机 SDK 0.6.0
 
+**位姿控制更新**　RS 和 DM 现在分别使用独立的六维 PPO 权重。末端接近目标时，控制器可在路径减速期间开始修正，减少停下后再次起动的情况。[与上一版的对比及 24 组仿真结果](docs/development-notes.md#位姿控制改动对比)
+
 ## 在仿真中输入第一个目标
 
 在 Linux x86-64 图形桌面安装 uv 后，从仓库根目录运行以下命令。
@@ -48,7 +50,28 @@ python3.10 -m venv .venv-hardware
 - **查看状态**　`state` 显示六个关节角，`end_state` 显示末端位姿。可恢复的目标错误会显示原因，机械臂保持位置，等待下一次输入。
 - **退出**　`q` 规划回零，确认稳定后失能。若回零受阻且仍能保持，清空路径后输入 `q` 重试。支撑好机械臂后可输入 `disable` 手动失能。
 
-示例 10 每个目标默认限时 60 秒。路径、精调和回零的每轴参考速度上限分别为 40°/s、15°/s 和 45°/s。`--max-joint-speed-deg-s` 调整路径上限（`0 < v ≤ 90°/s`），精调上限取路径上限与 15°/s 中的较小值。用 `--timeout` 调整目标时限。
+示例 10 每个目标默认限时 60 秒。路径、精调和回零的每轴参考速度上限分别为 40°/s、5°/s 和 45°/s。`--max-joint-speed-deg-s` 调整路径上限（`0 < v ≤ 90°/s`），精调上限取路径上限与 5°/s 中的较小值。用 `--timeout` 调整目标时限。
+
+示例 10 默认在最后一段减速时尝试融合 **6D PolicyIK PPO** 修正。末端进入 6 mm 局部范围后，控制器根据速度和持续跟踪误差决定是否提前修正。直接到位时跳过精调。示例 11 和 12 仅在移到中心点时使用这套控制，之后沿原有样条运动。
+
+| 示例 10 选项 | 用途 |
+| --- | --- |
+| 默认 | 到位后只提示保持位置，输入 `end_state` 查看实测位姿 |
+| `--details` | 单行显示耗时、位置与姿态误差、PPO 推理次数及融合次数 |
+| `--verbose` | 查看配置、逐轴跟踪误差、交接时的速度和力矩变化 |
+| `--no-pose-blend` | 等路径结束再按需运行六维 PPO，便于对照 |
+
+`--details` 输出示例
+
+```text
+已到位，保持位置 / Holding · 6.81 s · 误差 0.30 mm / 0.02° · PPO 48（融合 11）
+```
+
+无需连接机械臂即可用辨识 URDF [对比分阶段精调和连续融合](docs/development-notes.md#使用辨识参数的-mujoco-仿真)。以下命令给 RS 末端附加 100 g 仿真负载。
+
+```bash
+.venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_rs.yaml --payload-kg 0.1
+```
 
 ### 动力学配置与辨识文件
 
@@ -56,7 +79,7 @@ python3.10 -m venv .venv-hardware
 
 **PolicyIK 位姿控制（示例 10）**
 
-每次辨识完成后，停止当前控制程序，将 **RS** 同一次导出的 **一个 URDF 和一个关节动力学 YAML** 放入 [config/rs_calibration/](config/rs_calibration/)，或将 **DM** 辨识后的 **单个 URDF 文件**（辨识参数内嵌于 URDF 中）放入 [config/dm_calibration/](config/dm_calibration/)，替换上一组。可直接保留导出文件名。程序每次启动时自动加载并打印实际路径和模式。模型网格、MJCF 和辨识报告无需复制。
+每次辨识完成后，停止当前控制程序，将 **RS** 同一次导出的 **一个 URDF 和一个关节动力学 YAML** 放入 [config/rs_calibration/](config/rs_calibration/)，或将 **DM** 辨识后的 **单个 URDF 文件**（辨识参数内嵌于 URDF 中）放入 [config/dm_calibration/](config/dm_calibration/)，替换上一组。可直接保留导出文件名。程序启动时自动加载标定文件。用 `--check-only` 或 `--verbose` 查看实际路径和控制模式。模型网格、MJCF 和辨识报告无需复制。
 
 ```bash
 # RS（默认，通过 config/rebotarm.yaml 指向 rebotarm_rs.yaml）
@@ -149,7 +172,14 @@ from rebot_policyik_sdk.controllers import RebotArmEndPose
 
 ## 训练与评估
 
-以下命令用 RS 权重续训，在一个窗口查看四个并行环境，再评估本次生成的策略。训练输出目录须为新目录。
+**六维位姿**　示例 10 使用 `*_pose.pt` 推理。下面用对应的 RS 检查点续训 20 次更新。DM 将 `--arm` 改为 `dm`，检查点改为 `models/dm/b601_dm_pose_ppo.pth`。请选用新的输出目录。[训练方法与评估指标](docs/development-notes.md#六维位姿精调)
+
+```bash
+.venv/bin/python -m rebot_policyik.train_pose --arm rs \
+  --resume models/rs/b601_rs_pose_ppo.pth --updates 20 --out runs/pose-rs-next
+```
+
+**纯位置 XYZ**　以下命令用 RS 权重续训，在一个窗口查看四个并行环境，再评估本次生成的策略。
 
 ```bash
 .venv/bin/python -m rebot_policyik.train --config rebotarm_rs.yaml \
