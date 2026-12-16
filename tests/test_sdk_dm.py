@@ -14,6 +14,33 @@ from rebot_policyik_sdk.kinematics import joint_to_pose
 
 
 class DMHardware(unittest.TestCase):
+    def test_pose_waits_for_residual_motion_but_accepts_direct_arrival(self):
+        from rebot_policyik_sdk.motion import PlannedMotion
+        arm = PolicyIK(config_path="rebotarm_dm.yaml")
+        p = arm._policy
+        q = np.deg2rad([68.71, -89.28, -52.49, -36.95, 68.71, -.15])
+        xyz, rot, _ = p.fk(q)
+        goal = xyz + [0., 0., .0015]
+        for arrives in (True, False):
+            p.reset(q)
+            motion = PlannedMotion(arm._geometry, p, [q, q], .2, goal, rot)
+            motion.segment.elapsed = motion.segment.duration
+            with patch.object(p, "advance", side_effect=AssertionError("pose must use the 6D actor")):
+                for tick in range(38):
+                    pos = goal if arrives and tick >= 12 else xyz
+                    motion.advance(.01, tick * .01, q, np.zeros(6), pos, rot, .001, interpolate_fine=True)
+                    if tick < 25 or arrives:
+                        self.assertFalse(motion.fine)
+                        np.testing.assert_array_equal(p.reference, q)
+                    for _ in range(2):
+                        motion.stream_fine(.005, q, np.zeros(6))
+                    if tick == 33 and arrives:
+                        self.assertTrue(motion.done)
+            self.assertEqual(motion.done, arrives)
+            self.assertEqual(motion.policy_evaluations > 0, not arrives)
+            if not arrives:
+                self.assertGreater(p.fk(p.reference)[0][2], xyz[2])
+
     def test_cross_arm_actor_rejected_before_connect(self):
         with patch("rebot_policyik_sdk.rs_bus.Controller") as bus:
             for source, target in (("rs", "dm"), ("dm", "rs")):

@@ -4,6 +4,7 @@ import numpy as np
 
 
 CONTROL_DT = 1 / 30
+FINE_SPEED_DEG_S = 5.
 APPROACH_TOLERANCE = 0.01
 FIRST_TRIAL_SPEED = 0.05  # rad/s per joint
 # Lower-stop feedback tolerances, independent of commanded joint limits.

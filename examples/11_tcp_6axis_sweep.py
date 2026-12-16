@@ -16,14 +16,13 @@ from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli, short_reason
 from rebot_policyik_sdk.console import print_device, print_motion_report, run_console_session
 from rebot_policyik_sdk.motion import ContinuousTrajectoryMotion
-from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
+from rebot_policyik_sdk.servo_io import FINE_SPEED_DEG_S, add_zero_tolerance_arguments
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/rebotarm_rs.yaml"
 AXES = ("x", "y", "z", "roll", "pitch", "yaw")
 MAX_JOINT_SPEED_DEG_S = 90.
 DEFAULT_SPEED_DEG_S = 25.
-FINE_SPEED_DEG_S = 15.
 HOME_SPEED_DEG_S = 45.
 
 

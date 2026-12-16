@@ -21,13 +21,12 @@ from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli, short_reason
 from rebot_policyik_sdk.console import print_device, print_motion_report, run_console_session
 from rebot_policyik_sdk.motion import ContinuousTrajectoryMotion
-from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
+from rebot_policyik_sdk.servo_io import FINE_SPEED_DEG_S, add_zero_tolerance_arguments
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/rebotarm_rs.yaml"
 MAX_JOINT_SPEED_DEG_S = 90.
 DEFAULT_SPEED_DEG_S = 90.
-FINE_SPEED_DEG_S = 15.
 HOME_SPEED_DEG_S = 45.
 
 
@@ -310,6 +309,9 @@ def main(argv=None):
                 print(f"  CENTER         ok · {report.get('elapsed_s', 0.):.2f} s · "
                       f"pos_err {report.get('position_error_mm', 0.):.2f} mm · "
                       f"rot_err {report.get('rotation_error_deg', 0.):.2f}°", flush=True)
+
+                if args.details:
+                    print_motion_report(report, details=True)
 
                 # Build continuous trajectories from the exact settled center reference
                 q_center = policy._policy.reference.copy()

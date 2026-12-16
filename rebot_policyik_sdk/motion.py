@@ -7,12 +7,22 @@ import mujoco
 import numpy as np
 
 from .motion_planner import JointPlanner, ROTATION_WEIGHT, rotation_error
+from .pose_io import DM_POSE_RESPONSE_TIME, FINE_RESPONSE_TIME, POSE_STEP
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, reference_step_limit
 from .workspace import workspace_excludes
 
 
+FINE_BLEND_TIME = .15  # ramp in corrections on entry
+FINE_STEP_TIME = .10   # each incremental correction settles within 100 ms
+FINE_MAX_ACCEL = np.deg2rad(30.)
+FINE_HOLD_RATIO = .70  # stop correcting inside this fraction of tolerance
+FINE_HOLD_GRACE = .20  # cap the extra time spent seeking the inner band
 FINE_REGION = .006  # metres, also applied to the weighted rotation error
-FINE_RESPONSE_TIME = .30  # seconds over which to apply a measured task-space residual
+DM_POSE_SETTLE_TIME = .25  # allow the drives to finish following the final path reference
+POSE_BLEND_TIME = .25
+POSE_BLEND_ENTRY_RATIO = 1.5  # ignore small temporary tracking lag while the path is moving
+POSE_BLEND_RESPONSE_FACTOR = 2.  # the drives are still closing part of the error
+POSE_BLEND_WINDOW = .40  # seconds of nominal travel at the end of the last edge
 ORIENTATION_TOLERANCE = np.deg2rad(1.)
 ARRIVAL_SPEED = .025  # rad/s per joint for measured arrival
 WAYPOINT_TOLERANCE = .002  # rad per joint
@@ -213,6 +223,14 @@ class JointSegment:
         return (delta * (30 * u**2 * (1 - u)**2 * rate),
                 delta * (60 * u * (1 - u) * (1 - 2*u) * rate**2))
 
+    def tail_limits(self):
+        """Worst full-pace speed and acceleration remaining after peak speed."""
+        u = self.elapsed / self.duration
+        travel = np.max(np.abs(self.target - self.start))
+        peak = max(u, .5 + np.sqrt(3.) / 6.)
+        return (travel * 30 * u**2 * (1 - u)**2 / self.duration,
+                travel * 60 * peak * (1 - peak) * (2 * peak - 1) / self.duration**2)
+
     def advance(self, interval, stamp, q, velocity):
         self.advance_reference(interval, q)
         at_target = np.all((self.target - self.position_tolerance <= q) &
@@ -230,10 +248,76 @@ class JointSegment:
         return self.reference
 
 
-class PlannedMotion:
-    """Consume verified waypoints using feedback; only then enable local policy actions."""
+def _quintic(u):
+    return u**3 * (10. - 15. * u + 6. * u**2)
 
-    def __init__(self, geometry, policy, path, speed, goal, rotation=None, *, fine_speed=FIRST_TRIAL_SPEED):
+
+def _fine_derivatives(u):
+    return (30. * u**2 * (1. - u)**2 / FINE_STEP_TIME,
+            60. * u * (1. - u) * (1. - 2. * u) / FINE_STEP_TIME**2)
+
+
+class _FineRamp:
+    """Superpose minimum-jerk increments so replanning never resets speed or acceleration."""
+
+    def __init__(self):
+        self.active = []
+        self.velocity = np.zeros(6)
+        self.acceleration = np.zeros(6)
+        self.target = None
+
+    def _scale(self, step, speed, accel):
+        # Bound the sum over the whole remaining horizon. Include every extremum
+        # of each active quintic's velocity and acceleration in the partition.
+        peaks = np.array([.5 - np.sqrt(3.) / 6., .5, .5 + np.sqrt(3.) / 6., 1.])
+        ages = np.array([age for age, _ in self.active] + [0.])
+        grid = np.sort(np.clip(np.r_[np.linspace(0., 1., 21),
+                                     (peaks - ages[:, None]).ravel()], 0., 1.))
+        v, a = _fine_derivatives(np.minimum(1., ages[:, None] + grid))
+        increments = np.array([delta for _, delta in self.active] + [step])
+        scale = 1.
+        for profile, limit in ((v, speed), (a, accel)):
+            # Within each interval each term is monotone. Bound both signs
+            # independently, preserving the direction of the six-axis step.
+            terms = profile[:, :, None] * increments[:, None, :]
+            for sign in (-1., 1.):
+                upper = np.maximum(sign * terms[:, :-1], sign * terms[:, 1:])
+                remaining = limit - upper[:-1].sum(axis=0)
+                ratios = np.divide(remaining, upper[-1], out=np.ones_like(remaining), where=upper[-1] > 0.)
+                scale = min(scale, float(ratios.min()))
+        return max(0., scale)
+
+    def stage(self, reference, step, speed, accel=FINE_MAX_ACCEL):
+        delta = self._scale(step, speed, accel) * step
+        if np.any(delta):
+            self.active.append((0., delta))
+            self.target = (reference if self.target is None else self.target) + delta
+        return delta
+
+    def sample(self, dt):
+        remaining = []
+        q = self.target.copy()
+        self.velocity.fill(0.)
+        self.acceleration.fill(0.)
+        for age, delta in self.active:
+            u = age + dt / FINE_STEP_TIME
+            if u < 1. - 1e-12:
+                remaining.append((u, delta))
+                q -= (1. - _quintic(u)) * delta
+                v, a = _fine_derivatives(u)
+                self.velocity += v * delta
+                self.acceleration += a * delta
+        self.active = remaining
+        if not remaining:
+            self.target = None
+        return q
+
+
+class PlannedMotion:
+    """Track verified edges and optionally blend local pose corrections into the last one."""
+
+    def __init__(self, geometry, policy, path, speed, goal, rotation=None, *,
+                 fine_speed=FIRST_TRIAL_SPEED, pose_blend=True):
         self.geometry, self.policy, self.speed = geometry, policy, speed
         self.fine_speed = min(speed, fine_speed)
         self.goal = goal
@@ -244,11 +328,17 @@ class PlannedMotion:
         self.goal_hold_since = None
         self.goal_hold_interruptions = Counter()
         self.fine = self.done = False
-        self._fine_start = None
-        self._fine_target = None
-        self._fine_elapsed = 0.
-        self._fine_duration = CONTROL_DT
-        self.fine_velocity = np.zeros(6)
+        self.ramp = _FineRamp()
+        self._fine_since = self._next_policy = None
+        self._dm_pose = rotation is not None and policy.config.arm == "dm"
+        self._blend_enabled = rotation is not None and pose_blend and goal is not None
+        self._blend_ready_since = None
+        self._blend_weight = 0.
+        self.blend_updates = 0
+        self.blend_lead = None
+        self._final_ref_since = None
+        self._in_tolerance_since = None
+        self._settling = False
         self.waypoints = list(path)
         self.has_start_bridge = not np.array_equal(path[0], policy.reference)
         if not self.has_start_bridge:
@@ -274,30 +364,48 @@ class PlannedMotion:
 
     @property
     def fine_streaming(self):
-        return self.fine and self._fine_target is not None and self._fine_elapsed < self._fine_duration
+        return bool(self.ramp.active)
 
     def stream_fine(self, interval, q, velocity):
-        """Smoothly interpolate a 30 Hz fine-refinement step across 250/500 Hz send ticks."""
+        """Check each send, including the deceleration after entering tolerance."""
         if not self.fine_streaming:
-            self.fine_velocity.fill(0.)
             return
-        dt = min(interval, self._fine_duration - self._fine_elapsed)
-        self._fine_elapsed += dt
-        u = min(1., self._fine_elapsed / self._fine_duration)
-        candidate = self._fine_start + u * (self._fine_target - self._fine_start)
+        self._send_correction(self.ramp.sample(interval), q, velocity)
+
+    def _send_correction(self, candidate, q, velocity):
+        self._check_fine_reference(candidate)
+        if reference_fraction(q, self.policy.reference, candidate - self.policy.reference) < 1.:
+            raise RefinementStalled("Fine reference exceeds tracking lead")
         self.geometry.check_step(q, self.policy.reference, candidate, velocity)
         self.policy.reference = candidate
-        if self._fine_elapsed >= self._fine_duration:
-            self.fine_velocity.fill(0.)
 
-    def _clear_fine_ramp(self):
-        self._fine_start = self._fine_target = None
-        self._fine_elapsed = 0.
-        self.fine_velocity.fill(0.)
+    def _path_feedback(self, q):
+        # The path clock compares against its nominal reference. Include the
+        # correction already sent when budgeting lead, on both clocks.
+        if self.blend_updates:
+            return q - (self.policy.reference - self.segment.reference)
+        return q
+
+    def pace_from_feedback(self, q, period):
+        self.segment.pace_from_feedback(self._path_feedback(q), period)
 
     def stream_path(self, interval, q, velocity):
         """Send-side sampling of the planned edge. Only fresh feedback can finish a waypoint."""
-        candidate = self.segment.advance_reference(interval, q)
+        previous_path = self.segment.reference
+        candidate = self.segment.advance_reference(interval, self._path_feedback(q))
+        if self.blend_updates:
+            # Translate the ramp's absolute endpoint with the nominal path.
+            # Keep accumulated corrections even between overlapping ramps.
+            shift = candidate - previous_path
+            if self.ramp.active:
+                self.ramp.target += shift
+                candidate = self.ramp.sample(interval)
+            else:
+                candidate = self.policy.reference + shift
+            self._send_correction(candidate, q, velocity)
+            if self.segment.elapsed >= self.segment.duration:
+                self.fine = True  # preserve the ramp, PPO clock and action history
+            return
         self.geometry.check_step(q, self.policy.reference, candidate, velocity)
         self.policy.reference = candidate
 
@@ -315,20 +423,40 @@ class PlannedMotion:
 
     def _hold_goal(self, interval, stamp, q, velocity, position, rotation, tolerance):
         reference = self.policy.reference
+        distance = np.linalg.norm(position - self.goal)
+        angle = np.linalg.norm(rotation_error(self.rotation, rotation)) if self.rotation is not None else 0.
         reason = None
         if interval > 2 * CONTROL_DT:
             reason = "反馈间断"
-        elif np.linalg.norm(position - self.goal) > tolerance:
+        elif distance > tolerance:
             reason = "实测位置超差"
-        elif self.rotation is not None and np.linalg.norm(
-                rotation_error(self.rotation, rotation)) > ORIENTATION_TOLERANCE:
+        elif angle > ORIENTATION_TOLERANCE:
             reason = "实测姿态超差"
         elif np.max(np.abs(reference - q)) > HANDOFF_JOINT_TOLERANCE:
             reason = "关节参考偏差超过 2°"
         if reason is not None:
             self.goal_hold_interruptions[reason] += 1
             self.goal_hold_since = None
+            self._in_tolerance_since = None
+            self._settling = False
             return False
+
+        # Only seek the inner band if streaming corrections have already begun.
+        # A path that arrived on its own should go straight into confirmation.
+        if self._fine_since is not None and not self._settling:
+            if self._in_tolerance_since is None:
+                self._in_tolerance_since = stamp
+            inside = (distance <= FINE_HOLD_RATIO * tolerance and
+                      angle <= FINE_HOLD_RATIO * ORIENTATION_TOLERANCE)
+            if not inside and stamp - self._in_tolerance_since < FINE_HOLD_GRACE:
+                return False
+            self._settling = True
+
+        # Stop accepting corrections, then drain the verified ramp before
+        # counting any time toward the stationary position window.
+        if self.fine_streaming:
+            self.goal_hold_since = None
+            return True
 
         # Maintain the exact same verified reference through confirmation and after return.
         self.geometry.check_step(q, reference, reference, velocity)
@@ -347,6 +475,148 @@ class PlannedMotion:
         self.done = stamp - self.goal_hold_since >= GOAL_DWELL
         return True
 
+    def blend_path(self, interval, stamp, q, velocity, position, rotation, tolerance):
+        """Feedback only. Correct a persistent miss, excluding the remaining planned motion."""
+        seg = self.segment
+        if (not self._blend_enabled or not self.traversing or self.index != len(self.waypoints) - 1
+                or seg.elapsed < .5 * seg.duration or seg.duration - seg.elapsed > POSE_BLEND_WINDOW
+                or np.array_equal(seg.target, seg.start)):
+            return
+        distance = np.linalg.norm(self.goal - position)
+        angle = np.linalg.norm(rotation_error(self.rotation, rotation))
+        goal_error = max(distance, ROTATION_WEIGHT * angle)
+        if self.blend_updates and goal_error > FINE_REGION:
+            raise RefinementStalled("Measured TCP left the PolicyIK fine-control region")
+        speed, accel = seg.tail_limits()
+        if (interval > 2 * CONTROL_DT or seg.pace < 1. or speed > HANDOFF_SPEED
+                or np.max(np.abs(velocity)) > HANDOFF_SPEED
+                or np.max(np.abs(q - seg.target)) > HANDOFF_JOINT_TOLERANCE
+                or np.max(np.abs(q - self.policy.reference)) > HANDOFF_JOINT_TOLERANCE
+                or goal_error >= FINE_REGION or (distance <= tolerance and angle <= ORIENTATION_TOLERANCE)
+                or speed >= self.speed or accel >= MAX_JOINT_ACCEL):
+            self._blend_ready_since = None
+            return
+
+        probe = self.geometry.guard
+        nominal = probe.tcp_at(seg.reference)
+        nominal_rot = probe.tcp.xmat.reshape(3, 3).copy()
+        if max(np.linalg.norm(self.goal - nominal),
+               ROTATION_WEIGHT * np.linalg.norm(rotation_error(self.rotation, nominal_rot))) > FINE_REGION:
+            self._blend_ready_since = None
+            return
+        # The planner may trim the last edge slightly short of the actual goal.
+        # Move that endpoint bias with the uncorrected nominal reference.
+        endpoint = probe.tcp_at(seg.target)
+        end_rot = probe.tcp.xmat.reshape(3, 3)
+        translation = nominal + (self.goal - endpoint) - position
+        angular = rotation_error(self.rotation @ end_rot.T @ nominal_rot, rotation)
+        miss, turn = np.linalg.norm(translation), np.linalg.norm(angular)
+        # Leave a margin for encoder quantization and lag that settles on its own.
+        threshold = 1. if self.blend_updates else POSE_BLEND_ENTRY_RATIO
+        if (max(miss, ROTATION_WEIGHT * turn) > FINE_REGION
+                or (miss <= threshold * tolerance and turn <= threshold * ORIENTATION_TOLERANCE)):
+            self._blend_ready_since = None
+            return
+        if self._blend_ready_since is None:
+            self._blend_ready_since = stamp
+        if stamp - self._blend_ready_since < CONTROL_DT:
+            return
+        if self._fine_since is None:
+            self.policy.reset_history()
+        self._correct(interval, stamp, q, velocity, position, rotation, tolerance, True,
+                      translation, angular, goal_error, self.speed - speed, MAX_JOINT_ACCEL - accel)
+
+    def _blend_gain(self, stamp, goal_error):
+        blend_time = POSE_BLEND_TIME if self._dm_pose or self.blend_updates or self.traversing else FINE_BLEND_TIME
+        blend = _quintic(min(1., (stamp - self._fine_since) / blend_time))
+        if self.blend_updates or self.traversing:
+            # Rate-limit the spatial weight even when encoder quantization changes it abruptly.
+            spatial = _quintic(np.clip((FINE_REGION - goal_error) / (FINE_REGION - .001), 0., 1.))
+            change = CONTROL_DT / POSE_BLEND_TIME
+            self._blend_weight += np.clip(spatial - self._blend_weight, -change, change)
+            blend = min(blend, self._blend_weight)
+        return blend
+
+    def _correct(self, interval, stamp, q, velocity, position, rotation, tolerance, interpolate_fine,
+                 translation, angular, goal_error, speed_budget=np.inf, accel_budget=FINE_MAX_ACCEL):
+        policy, guard = self.policy, self.geometry
+        previous = policy.reference.copy()
+        if interpolate_fine:
+            # Feedback and safety remain at 100 Hz. Only the correction
+            # runs at the training rate. Skip missed slots without bursts.
+            if self._next_policy is None:
+                self._next_policy = stamp
+                self._fine_since = stamp - CONTROL_DT
+            if stamp + 1e-9 < self._next_policy:
+                return
+            self._next_policy += CONTROL_DT
+            if self._next_policy <= stamp:
+                self._next_policy = stamp + CONTROL_DT
+            interval = CONTROL_DT
+        # Let small in-tolerance corrections settle at the measured arrival speed.
+        distance = np.linalg.norm(translation)
+        angle = np.linalg.norm(angular) if angular is not None else 0.
+        ramp_speed = min(self.fine_speed, speed_budget)
+        inside = distance <= tolerance and angle <= ORIENTATION_TOLERANCE
+        fine_speed = min(ramp_speed, ARRIVAL_SPEED) if inside else ramp_speed
+        self.policy_evaluations += 1
+        dt = min(CONTROL_DT, interval)
+        bound = fine_speed * dt
+        guard.guard.tcp_at(q)
+        jac = guard.guard.task_jacobian(angular is not None)
+        response = DM_POSE_RESPONSE_TIME if self._dm_pose else FINE_RESPONSE_TIME
+        if self.blend_updates or self.traversing:
+            response *= POSE_BLEND_RESPONSE_FACTOR
+        share = dt / response
+        if angular is None:
+            policy.advance(self.goal, q, velocity, position, rotation, interval, fine_speed)
+            step = policy.reference - previous
+            policy.reference = previous  # Stage the proposal until the guard accepts it.
+            if not np.isfinite(step).all() or np.max(np.abs(step)) > bound + 1e-12:
+                raise RefinementStalled("PolicyIK proposal exceeds the fine-control step limit")
+        else:
+            residual = np.r_[translation, ROTATION_WEIGHT * angular]
+            step = policy.pose_step(jac, residual, velocity)
+            if not np.isfinite(step).all():
+                raise RefinementStalled("Non-finite pose correction")
+        # The encoder residual includes motion the drives have yet to follow.
+        # Bound the predicted translation and rotation of each new correction.
+        action_unit = POSE_STEP if angular is not None else reference_step_limit(distance)
+        task_step = jac @ step
+        scale = max(1., np.max(np.abs(step)) / bound,
+                    np.linalg.norm(task_step[:3]) / (share * max(distance, tolerance)))
+        if angular is not None:
+            scale = max(scale, np.linalg.norm(task_step[3:]) /
+                        (share * ROTATION_WEIGHT * max(angle, ORIENTATION_TOLERANCE)))
+        candidate = np.clip(previous + step / scale, guard.command_low, guard.command_high)
+        self._check_fine_reference(candidate)
+        step = candidate - previous
+        fraction = reference_fraction(q, previous, step)
+        if fraction < 1.:
+            candidate = previous + fraction * step
+            self._check_fine_reference(candidate)
+        guard.check_step(q, previous, candidate, velocity)
+        if interpolate_fine:
+            # Account for corrections still in flight before reserving a
+            # new endpoint. Only the checked send samples reach the bus.
+            base = previous if self.ramp.target is None else self.ramp.target
+            blend = self._blend_gain(stamp, goal_error)
+            delta = np.clip(base + blend * (candidate - previous),
+                            guard.command_low, guard.command_high) - base
+            delta *= reference_fraction(q, base, delta)
+            applied = self.ramp.stage(previous, delta, ramp_speed, min(FINE_MAX_ACCEL, accel_budget))
+            if self.ramp.target is not None:
+                self._check_fine_reference(self.ramp.target)
+                guard.check_step(q, previous, self.ramp.target, velocity)
+            if self.traversing and np.any(applied):
+                if not self.blend_updates:
+                    self.blend_lead = self.segment.duration - self.segment.elapsed
+                self.blend_updates += 1
+            policy.last_action = applied / action_unit
+            return
+        policy.last_action = (candidate - previous) / action_unit
+        policy.reference = candidate
+
     def advance(self, interval, stamp, q, velocity, position, rotation, tolerance=0., *,
                 motor_velocity=None, interpolate_fine=False):
         if self.done:
@@ -355,9 +625,10 @@ class PlannedMotion:
         previous = policy.reference.copy()
         last_reference_sent = (self.goal is not None and self.index == len(self.waypoints) - 1
                                and self.segment.elapsed >= self.segment.duration)
+        if last_reference_sent and (self._final_ref_since is None or interval > 2 * CONTROL_DT):
+            self._final_ref_since = stamp
         if (self.fine or last_reference_sent) and self._hold_goal(
                 interval, stamp, q, velocity, position, rotation, tolerance):
-            self._clear_fine_ramp()
             return
         if self.fine:
             distance = np.linalg.norm(position - self.goal)
@@ -370,52 +641,15 @@ class PlannedMotion:
                 self.progress_error, self.last_progress = error, stamp
             elif error > tolerance and stamp - self.last_progress >= 1.:
                 raise RefinementStalled("PolicyIK fine control stopped making progress")
-            # Let small in-tolerance corrections settle at the measured arrival speed.
-            fine_speed = min(self.fine_speed, ARRIVAL_SPEED) if error <= tolerance else self.fine_speed
-            policy.advance(self.goal, q, velocity, position, rotation, interval, fine_speed)
-            self.policy_evaluations += 1
-            candidate = policy.reference
-            policy.reference = previous  # Stage the policy output until the guard accepts it.
-            dt = min(CONTROL_DT, interval)
-            bound = fine_speed * dt
-            step = candidate - previous
-            if not np.isfinite(step).all() or np.max(np.abs(step)) > bound + 1e-12:
-                raise RefinementStalled("PolicyIK proposal exceeds the fine-control step limit")
-            guard.guard.tcp_at(q)
-            jac = guard.guard.task_jacobian(angular is not None)
-            share = dt / FINE_RESPONSE_TIME
-            if angular is not None:
-                # For 6D pose refinement, move straight along the measured position/orientation residual
-                # rather than letting the free-orientation PPO proposal kick the wrist sideways.
-                desired_task = share * np.r_[self.goal - position, ROTATION_WEIGHT * angular]
-                step = jac.T @ np.linalg.solve(jac @ jac.T + .01**2 * np.eye(6), desired_task)
-            # The encoder residual includes motion the drives have yet to follow.
-            # Bound the predicted translation and rotation of each new correction.
-            task_step = jac @ step
-            scale = max(1., np.max(np.abs(step)) / bound,
-                        np.linalg.norm(task_step[:3]) / (share * max(distance, tolerance)))
-            if angular is not None:
-                scale = max(scale, np.linalg.norm(task_step[3:]) /
-                            (share * ROTATION_WEIGHT * max(angle, ORIENTATION_TOLERANCE)))
-            candidate = np.clip(previous + step / scale, guard.command_low, guard.command_high)
-            self._check_fine_reference(candidate)
-            step = candidate - previous
-            fraction = reference_fraction(q, previous, step)
-            if fraction < 1.:
-                candidate = previous + fraction * step
-                self._check_fine_reference(candidate)
-            policy.last_action = (candidate - previous) / reference_step_limit(distance)
-            guard.check_step(q, previous, candidate, velocity)
-            if interpolate_fine:
-                self._fine_start = previous
-                self._fine_target = candidate
-                self._fine_elapsed = 0.
-                self._fine_duration = CONTROL_DT
-                self.fine_velocity = (candidate - previous) / CONTROL_DT
-                return
-        else:
-            candidate = self.segment.advance(interval, stamp, q, velocity)
-            guard.check_step(q, previous, candidate, velocity)
+            self._correct(interval, stamp, q, velocity, position, rotation, tolerance, interpolate_fine,
+                          self.goal - position, angular, max(distance, angle * ROTATION_WEIGHT))
+            return
+        candidate = self.segment.advance(interval, stamp, q, velocity)
+        guard.check_step(q, previous, candidate, velocity)
+        # The unblended route retains its original settling interval.
+        if (self._dm_pose and last_reference_sent and
+                stamp - self._final_ref_since < DM_POSE_SETTLE_TIME):
+            self.segment.done = False
         policy.reference = candidate
         # The first optional bridge slews the previous command to the
         # measured planning origin. It isn't a physical waypoint to reacquire.
@@ -429,6 +663,7 @@ class PlannedMotion:
                 self.done = True
             else:
                 self.fine = True
+                self._fine_since = self._next_policy = None
                 policy.reset_history()
 
 
@@ -568,6 +803,9 @@ class ContinuousTrajectoryMotion:
     @property
     def holding_zero(self):
         return False
+
+    def pace_from_feedback(self, q, period):
+        self.segment.pace_from_feedback(q, period)
 
     def stream_path(self, interval, q, velocity):
         candidate = self.segment.advance_reference(interval, q)

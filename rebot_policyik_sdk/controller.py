@@ -1,5 +1,6 @@
 """Blocking position and pose control for the B601 family."""
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Condition, Event, Lock, Thread
@@ -17,7 +18,7 @@ from .rs_bus import DMBus, DriveFeedbackFault, RSBus
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
 
 
-PATH_FEEDBACK_DT = .01  # 100 Hz feedback, pacing, and outer-loop integral during path/homing
+PATH_FEEDBACK_DT = .01  # 100 Hz feedback during paths, refinement and homing
 GUIDE_DT = .01  # 100 Hz feedback and gravity update during hand guiding
 GUIDE_HOME_SETTLE = .5  # seconds to hold home after guided minimum-jerk return
 DM_KI = np.array([25., 25., 25., 12., 8., 6.])  # gentle static-friction clearing integral for DM MIT
@@ -55,6 +56,8 @@ class _MoveTrace:
         self.motion = None
         self.path_samples = self.paced_samples = 0
         self.paced_by_axis = [0] * 6
+        self.handoff_time = None
+        self.handoff_samples = deque()
         self.last_path_send = None
         self.max_path_send_gap = 0.
         self.started = monotonic()
@@ -81,6 +84,22 @@ class _MoveTrace:
                 self.paced_samples += 1
                 self.paced_by_axis[axis] += 1
 
+    def record_send(self, stamp, reference, measured, velocity, torque, friction, damping=None):
+        """Keep only the half second on either side of the first fine send."""
+        if self.handoff_time is None:
+            while self.handoff_samples and stamp - self.handoff_samples[0][0] > .5:
+                self.handoff_samples.popleft()
+            if self.motion.fine or getattr(self.motion, "blend_updates", 0):
+                self.handoff_time = stamp
+        elif stamp - self.handoff_time > .5:
+            return
+        phase = "fine" if self.motion.fine else ("path" if self.motion.traversing else "settling")
+        if self.motion.traversing and getattr(self.motion, "blend_updates", 0):
+            phase = "blend"
+        self.handoff_samples.append((stamp, reference.copy(), measured.copy(), velocity.copy(), self.velocity.copy(),
+                                     torque.copy(), None if friction is None else friction.copy(),
+                                     None if damping is None else damping.copy(), phase))
+
     def report(self, goal, target_rotation):
         result = dict(stage="planning", reference_peak_deg=np.rad2deg(self.peak_ref).tolist(),
                       encoder_peak_deg=np.rad2deg(self.peak_q).tolist(), tcp_peak_mm=self.peak_tcp * 1000,
@@ -94,9 +113,25 @@ class _MoveTrace:
                       max_path_send_gap_ms=1000 * self.max_path_send_gap)
         if target_rotation is not None:
             result["rotation_error_deg"] = float(np.rad2deg(np.linalg.norm(rotation_error(target_rotation, self.rotation))))
+        if self.handoff_samples:
+            # Direct arrivals also need a trace of the last deceleration.
+            fine = self.handoff_time is not None
+            origin = self.handoff_time if fine else self.handoff_samples[-1][0]
+            result["fine_handoff" if fine else "path_tail"] = [
+                dict(t_s=t - origin, phase=phase, reference_rad=ref.tolist(), measured_rad=q.tolist(),
+                     velocity_rad_s=v.tolist(), encoder_velocity_rad_s=dq.tolist(), torque_nm=tau.tolist(),
+                     extra_damping_nm=None if damping is None else damping.tolist(),
+                     friction_nm=None if friction is None else friction.tolist())
+                for t, ref, q, v, dq, tau, friction, damping, phase in self.handoff_samples]
         motion = self.motion
         result["policy_evaluations"] = motion.policy_evaluations if motion else 0
+        if result["policy_evaluations"]:
+            result["refinement_policy"] = "pose_ppo" if target_rotation is not None else "xyz_ppo"
         if motion is not None:
+            if isinstance(motion, PlannedMotion) and motion.rotation is not None:
+                result["blend_updates"] = motion.blend_updates
+                if motion.blend_updates:
+                    result["blend_lead_ms"] = 1000 * motion.blend_lead
             result["goal_hold_interruptions"] = dict(motion.goal_hold_interruptions)
             if motion.fine:
                 result["stage"] = "refinement"
@@ -122,16 +157,19 @@ class PolicyIK:
 
     controller_name = "RRT-Connect + PolicyIK"
 
-    def __init__(self, *, actor_path=None, config_path=DEFAULT_CONFIG, max_joint_speed=FIRST_TRIAL_SPEED,
+    def __init__(self, *, actor_path=None, pose_actor_path=None, config_path=DEFAULT_CONFIG, max_joint_speed=FIRST_TRIAL_SPEED,
                  max_fine_speed=FIRST_TRIAL_SPEED, max_home_speed=FIRST_TRIAL_SPEED,
                  j2_zero_tolerance_deg=DEFAULT_J2_ZERO_DEG,
-                 j3_zero_tolerance_deg=DEFAULT_J3_ZERO_DEG, hand_guiding=False):
+                 j3_zero_tolerance_deg=DEFAULT_J3_ZERO_DEG, hand_guiding=False, pose_blend=True):
         for name, value in (("max_joint_speed", max_joint_speed), ("max_fine_speed", max_fine_speed),
                             ("max_home_speed", max_home_speed)):
             if not np.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive (rad/s)")
         if not isinstance(hand_guiding, (bool, np.bool_)):
             raise TypeError("hand_guiding must be a boolean")
+        if not isinstance(pose_blend, (bool, np.bool_)):
+            raise TypeError("pose_blend must be a boolean")
+        self._pose_blend = pose_blend
         self._start_for_guiding = hand_guiding
         self._speed = max_joint_speed
         self._fine_speed = min(max_joint_speed, max_fine_speed)
@@ -141,7 +179,8 @@ class PolicyIK:
         self.arm_control_mode = config.arm_control_mode
         self.frame = config.frame
         weights = config.actor if actor_path is None else actor_path
-        self._policy = JointPolicy(weights, config=config, j2_zero_tolerance_deg=j2_zero_tolerance_deg,
+        self._policy = JointPolicy(weights, config=config, pose_actor_path=pose_actor_path,
+                                   j2_zero_tolerance_deg=j2_zero_tolerance_deg,
                                    j3_zero_tolerance_deg=j3_zero_tolerance_deg,
                                    use_gravity_feedforward=True)
         self._geometry = HardwareGeometry(self._policy)
@@ -704,7 +743,8 @@ class PolicyIK:
                 with self._changed:
                     if self._move_trace is trace:
                         self._move_trace = None
-                    diagnostics.update(trace.report(goal, rotation))
+                # The detached trace can be formatted without holding the servo lock.
+                diagnostics.update(trace.report(goal, rotation))
 
     def _install_path(self, path, speed, goal, *, join_reference=None, rotation=None):
         # Called under _changed with the newest encoder frame. Bridge the small
@@ -719,7 +759,8 @@ class PolicyIK:
             # The arm already occupies the planning origin. Interpolate from the
             # last sent reference along the independently verified first edge.
             path = [join_reference, *path[1:]]
-        return PlannedMotion(self._geometry, self._policy, path, speed, goal, rotation, fine_speed=self._fine_speed)
+        return PlannedMotion(self._geometry, self._policy, path, speed, goal, rotation,
+                             fine_speed=self._fine_speed, pose_blend=self._pose_blend)
 
     def _read_joints(self, after=None):
         sample = self._bus.feedback(after=after)
@@ -850,7 +891,7 @@ class PolicyIK:
         # Walk the checked joint-space edge at the MIT send rate. Arrival,
         # transfer to the next waypoint and policy inference require new feedback.
         if motion.traversing and not sending and motion.goal is not None:
-            motion.segment.pace_from_feedback(self._previous_q, self._feedback_dt())
+            motion.pace_from_feedback(self._previous_q, self._feedback_dt())
         if motion.done:
             return
         if sending:
@@ -860,6 +901,9 @@ class PolicyIK:
                 motion.stream_fine(interval, self._previous_q, self._velocity)
             return
         if motion.traversing:
+            if isinstance(motion, PlannedMotion) and motion.goal is not None:
+                motion.blend_path(interval, stamp, self._previous_q, self._velocity, self._xyz, self._rotation,
+                                  self._tolerance)
             return
         if isinstance(motion, PlannedMotion):
             motion.advance(interval, stamp, self._previous_q, self._velocity, self._xyz, self._rotation,
@@ -879,21 +923,27 @@ class PolicyIK:
             motion = self._motion
         if motion is not None and not motion.done:
             if motion.traversing:
-                return motion.segment.derivatives()
+                velocity, acceleration = motion.segment.derivatives()
+                if isinstance(motion, PlannedMotion) and motion.fine_streaming:
+                    return velocity + motion.ramp.velocity, acceleration + motion.ramp.acceleration
+                return velocity, acceleration
             if getattr(motion, "fine_streaming", False):
-                return motion.fine_velocity, np.zeros(6)
+                return motion.ramp.velocity, motion.ramp.acceleration
         return np.zeros(6), np.zeros(6)
 
     def _send_tick(self, last_send, send_period, read_due, epoch):
         now = monotonic()
         self._try_advance(min(now - last_send, send_period), now, sending=True)
         if self._hold_epoch == epoch:  # Entering hold already sent its verified reference.
-            if (self._policy.tracking is not None and not self._geometry.hand_guiding
-                    and self._hold_reason is None):
+            friction = damping = None
+            tracking = not self._geometry.hand_guiding and self._hold_reason is None
+            if tracking:
                 velocity, acceleration = self._tracking_derivatives()
                 motion = self._home if self._home is not None else (self._motion if self._goal is not None else None)
                 smooth_ff = (motion is not None and not motion.done
                              and (motion.traversing or getattr(motion, "fine_streaming", False)))
+                vel_ff = np.clip(velocity, -1.5, 1.5)
+            if self._policy.tracking is not None and tracking:
                 q_ff = self._policy.reference if smooth_ff else self._previous_q
                 # Evaluate high-order magnetic cogging at the extrapolated physical rotor angle
                 # (measured angle + smooth reference velocity * sample age) so tracking lag never
@@ -902,19 +952,13 @@ class PolicyIK:
                 q_rotor = self._previous_q + velocity * age
                 tau = self._policy.tracking_torque(q_ff, self._policy.reference, velocity, acceleration,
                                                    ripple_q=q_rotor)
-                self._bus.send(self._policy.reference, tau, self._stamp,
-                               velocity=np.clip(velocity, -1.5, 1.5))
+                self._bus.send(self._policy.reference, tau, self._stamp, velocity=vel_ff)
             elif self._guide_origin is None:
                 tau = self._gravity
-                vel_ff = None
-                if not self._geometry.hand_guiding and self._hold_reason is None:
-                    velocity, _ = self._tracking_derivatives()
-                    motion = self._home if self._home is not None else (self._motion if self._goal is not None else None)
-                    smooth_ff = (motion is not None and not motion.done
-                                 and (motion.traversing or getattr(motion, "fine_streaming", False)))
+                if tracking:
                     if smooth_ff:
-                        vel_ff = np.clip(velocity, -1.5, 1.5)
-                        tau = tau + self._policy.urdf_friction_torque(velocity)
+                        friction = self._policy.urdf_friction_torque(velocity)
+                        tau = tau + friction
                     limits = self._policy.model.effortLimit[:6]
                     if self._policy.urdf_ripple is not None:
                         age = np.clip(now - self._axis_stamps, 0., .02) if smooth_ff else 0.
@@ -928,12 +972,18 @@ class PolicyIK:
                             kd_extra = np.maximum(0., np.array([j.kd for j in self.hardware_config.joints]) - 5.0)
                             if np.any(kd_extra > 0.):
                                 v_ref = velocity if smooth_ff else np.zeros(6)
-                                tau = tau + np.clip(kd_extra * (v_ref - self._motor_velocity), -4.0, 4.0)
+                                damping = np.clip(kd_extra * (v_ref - self._motor_velocity), -4.0, 4.0)
+                                tau = tau + damping
                     tau = np.clip(tau, -limits, limits)
-                self._bus.send(self._policy.reference, tau, self._stamp, velocity=vel_ff)
+                self._bus.send(self._policy.reference, tau, self._stamp,
+                               velocity=vel_ff if tracking and smooth_ff else None)
             else:
                 self._bus.send(self._policy.reference, self._gravity, self._stamp,
                                guide_blend=self._guide_blend)
+            if (tracking and self._move_trace is not None and self._goal is not None
+                    and isinstance(motion, PlannedMotion)):
+                self._move_trace.record_send(monotonic(), self._policy.reference, self._previous_q,
+                                             vel_ff, tau, friction, damping)
         if self._move_trace is not None and not self._closing:
             self._move_trace.path_send(monotonic(), self._motion, read_due)
         return now
@@ -947,7 +997,7 @@ class PolicyIK:
         if self._guide_origin is not None:
             return GUIDE_DT
         motion = self._home if self._home is not None else (self._motion if self._goal is not None else None)
-        if motion is not None and not motion.fine:
+        if motion is not None:
             return PATH_FEEDBACK_DT
         return CONTROL_DT
 

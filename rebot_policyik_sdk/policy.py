@@ -6,6 +6,8 @@ import torch
 
 from .weights import load_actor
 from .hardware_config import JOINTS, load_config
+from .motion_planner import ROTATION_WEIGHT
+from .pose_io import POSE_FORMAT, POSE_INPUTS, POSE_SCALE, POSE_STEP, pose_observation
 from .servo_io import (APPROACH_TOLERANCE, CONTROL_DT, J2_ZERO_TOLERANCES_DEG, J3_ZERO_TOLERANCES_DEG,
                        DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG, observation, reference_step_limit)
 
@@ -18,7 +20,7 @@ def six(values):
 
 
 class JointPolicy:
-    def __init__(self, actor_path, *, config=None, j2_zero_tolerance_deg=DEFAULT_J2_ZERO_DEG,
+    def __init__(self, actor_path, *, config=None, pose_actor_path=None, j2_zero_tolerance_deg=DEFAULT_J2_ZERO_DEG,
                  j3_zero_tolerance_deg=DEFAULT_J3_ZERO_DEG, use_gravity_feedforward=True):
         if j2_zero_tolerance_deg not in J2_ZERO_TOLERANCES_DEG:
             raise ValueError(f"j2_zero_tolerance_deg must be one of {J2_ZERO_TOLERANCES_DEG}")
@@ -27,6 +29,12 @@ class JointPolicy:
         config = load_config() if config is None else config
         self.config = config
         self.actor, setup = load_actor(actor_path, config.arm)
+        pose_path = config.pose_actor if pose_actor_path is None else pose_actor_path
+        self.pose_actor, pose_setup = load_actor(pose_path, config.arm)
+        expected = dict(format=POSE_FORMAT, arm=config.arm, inputs=POSE_INPUTS, outputs=6,
+                        rotation_weight=ROTATION_WEIGHT, pose_step=POSE_STEP, pose_scale=POSE_SCALE)
+        if any(pose_setup.get(k) != v for k, v in expected.items()):
+            raise ValueError("Incompatible 6D PolicyIK pose actor metadata")
         self.train_low, self.train_high = six(setup["low"]), six(setup["high"])
         self.model = pin.buildModelFromUrdf(str(config.urdf))
         self.frame = config.frame
@@ -96,6 +104,9 @@ class JointPolicy:
         with torch.inference_mode():
             for _ in range(3):
                 self.actor(torch.zeros(1, 44))
+                probe = self.pose_actor(torch.zeros(1, POSE_INPUTS))
+                if probe.shape != (1, 6) or not torch.isfinite(probe).all():
+                    raise ValueError("Invalid 6D PolicyIK pose actor output")
 
     def fk(self, q):
         data = self.model.createData()
@@ -131,6 +142,15 @@ class JointPolicy:
         self.previous_velocity = np.zeros(6)
         self.last_action = np.zeros(6)
         self.best = np.inf
+
+    def pose_step(self, jacobian, error, velocity):
+        """Return a six-axis PPO proposal. Only the guarded motion loop may commit it."""
+        obs = pose_observation(jacobian, error, velocity, self.last_action)
+        if not np.isfinite(obs).all():
+            raise ValueError("Invalid 6D PolicyIK observation")
+        with torch.inference_mode():
+            action = six(self.pose_actor(torch.from_numpy(obs[None])).numpy()[0])
+        return POSE_STEP * action / max(1., np.max(np.abs(action)))
 
     def advance(self, goal, q, velocity, position, rotation, interval, speed):
         error = np.linalg.norm(goal - position)

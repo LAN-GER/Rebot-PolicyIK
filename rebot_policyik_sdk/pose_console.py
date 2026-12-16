@@ -14,11 +14,16 @@ def show_pose(arm):
     print(" ".join(f"{v:.6f}" for v in arm.get_pose()), flush=True)
 
 
-def interact(ctrl, rebotarm, *, details=False):
+def interact(ctrl, rebotarm, *, details=False, verbose=False):
     arm = rebotarm.policy
-    show_pose(arm)
-    print("输入/Enter x y z [roll pitch yaw] · 仅 XYZ 保持当前姿态 / XYZ alone keeps orientation")
-    print("state 关节/Joints · end_state 位姿/Pose · q 回零退出/Home and exit")
+    if verbose:
+        show_pose(arm)
+    else:
+        pose = arm.get_pose()
+        print("XYZ (m)", " ".join(f"{v:.4f}" for v in pose[:3]),
+              "· RPY (rad)", " ".join(f"{v:.4f}" for v in pose[3:]))
+    print("x y z [roll pitch yaw] · 仅 XYZ 保持姿态 / XYZ keeps orientation")
+    print("state 关节/Joints · end_state 位姿/Pose · q 回零退出/Home")
     while True:
         print_hold_notice(arm)
         print("> ", end="", flush=True)
@@ -57,18 +62,31 @@ def interact(ctrl, rebotarm, *, details=False):
                 print("目标超时，保持位置 / Timed out, holding. 请输入下一目标 / Enter next target.", flush=True)
             else:
                 print(f"保持位置 / Holding · {short_reason(ctrl.last_error)}", flush=True)
-            print_motion_report(report, details=details)
+            print_motion_report(report, details=verbose)
             continue
-        print("已到位，保持位置 / Reached, holding.", flush=True)
-        show_pose(arm)
+        if verbose:
+            print_motion_report(report, details=True)
+            print("已到位，保持位置 / Reached, holding.", flush=True)
+            show_pose(arm)
+            continue
+        line = "已到位，保持位置 / Holding"
+        if details and report:
+            line += (f" · {report['elapsed_s']:.2f} s · 误差 {report['position_error_mm']:.2f} mm"
+                     f" / {report['rotation_error_deg']:.2f}°")
+            updates = report["policy_evaluations"]
+            if updates:
+                line += f" · PPO {updates}（融合 {report.get('blend_updates', 0)}）"
+            else:
+                line += " · PPO 0"
+        print(line, flush=True)
 
 
-def run_pose_console(arm, *, timeout=60., details=False):
+def run_pose_console(arm, *, timeout=60., details=False, verbose=False):
     ctrl = RebotArmEndPose(arm, timeout=timeout)
 
     def session():
         with ctrl:
             ctrl.start()
-            interact(ctrl, arm, details=details)
+            interact(ctrl, arm, details=details, verbose=verbose)
 
     return run_console_session(arm.policy, session)

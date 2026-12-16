@@ -15,12 +15,60 @@ from uuid import uuid4
 import numpy as np
 
 from rebot_policyik_sdk import PolicyIK, __version__
-from rebot_policyik_sdk.console import run_console
+from rebot_policyik_sdk.console import print_motion_report, run_console
 from rebot_policyik_sdk.motion import MotionRejected
 from test_policyik_sdk import Motor
 
 
 class PoseConsoleSpeed(unittest.TestCase):
+    def test_handoff_details_use_peak_absolute_step_in_degrees_and_nm(self):
+        samples = [dict(velocity_rad_s=np.deg2rad([v, 0, 0, 0, 0, 0]), torque_nm=[0, tau, 0, 0, 0, 0],
+                        t_s=i * .005, phase="fine", extra_damping_nm=None, friction_nm=None)
+                   for i, (v, tau) in enumerate([(1., 4.), (.875, 3.75), (.9, 3.8)])]
+        report = dict(stage="refinement", elapsed_s=.5, position_error_mm=.8,
+                      measured_xyz_m=[.3, 0., .3], policy_evaluations=3, tcp_peak_mm=2.,
+                      tracking_error_deg=None, encoder_speed_deg_s=None, motor_speed_deg_s=None,
+                      reference_peak_deg=[0.] * 6, encoder_peak_deg=[0.] * 6, fine_handoff=samples)
+        output = StringIO()
+        with redirect_stdout(output):
+            print_motion_report(report, details=True)
+        self.assertIn("0.125°/s · 0.250 Nm", output.getvalue())
+        self.assertIn("J2, fine", output.getvalue())
+        self.assertIn("5.00 ms", output.getvalue())
+
+    def test_pose_output_levels_and_explicit_end_state(self):
+        from unittest.mock import Mock
+        from rebot_policyik_sdk.pose_console import interact
+
+        arm, ctrl = Mock(), Mock()
+        arm.policy.frame = "gripper_end"
+        arm.policy.get_pose.return_value = [.3, .4, .4, 0., 0., 0.]
+        arm.policy.pop_hold_notice.return_value = None
+
+        def arrive(*args, diagnostics):
+            diagnostics.update(elapsed_s=6.81, position_error_mm=.3, rotation_error_deg=.02,
+                               policy_evaluations=48, blend_updates=11)
+            return True
+
+        ctrl.move_to_ik.side_effect = arrive
+        for options in ({}, {"details": True}, {"verbose": True}):
+            with self.subTest(options=options), patch.object(sys, "stdin", StringIO(".3 .4 .4\nend_state\nq\n")), \
+                    patch("rebot_policyik_sdk.pose_console.print_motion_report") as full, \
+                    redirect_stdout(StringIO()) as output:
+                interact(ctrl, arm, **options)
+                text = output.getvalue()
+                self.assertEqual(text.count("已到位"), 1)
+                if options.get("verbose"):
+                    full.assert_called_once()
+                    self.assertEqual(text.count("末端位姿"), 3)
+                else:
+                    full.assert_not_called()
+                    self.assertEqual(text.count("末端位姿"), 1)
+                if options.get("details"):
+                    self.assertIn("6.81 s · 误差 0.30 mm / 0.02° · PPO 48（融合 11）", text)
+                else:
+                    self.assertNotIn("PPO 48", text)
+
     def test_version_skips_hardware_initialization(self):
         example = Path(__file__).resolve().parents[1] / "examples/10_policyIK_pose.py"
         output = StringIO()
@@ -36,14 +84,19 @@ class PoseConsoleSpeed(unittest.TestCase):
         example = Path(__file__).resolve().parents[1] / "examples/10_policyIK_pose.py"
         with patch("rebot_policyik_sdk.actuator.PolicyIK") as make_arm:
             main = run_path(str(example))["main"]
+            make_arm.return_value.hardware_config.rate = 250.
             for args, degrees in (([], 40.), (["--max-joint-speed-deg-s", "4"], 4.)):
                 with self.subTest(degrees=degrees), patch.object(sys, "stdin", StringIO("q\n")), redirect_stdout(StringIO()):
                     main(args)
                     self.assertEqual(make_arm.call_args.kwargs["j2_zero_tolerance_deg"], .2)
                     self.assertEqual(make_arm.call_args.kwargs["j3_zero_tolerance_deg"], 2.)
                     self.assertAlmostEqual(make_arm.call_args.kwargs["max_joint_speed"], np.deg2rad(degrees))
-                    self.assertAlmostEqual(make_arm.call_args.kwargs["max_fine_speed"], np.deg2rad(min(15., degrees)))
+                    self.assertAlmostEqual(make_arm.call_args.kwargs["max_fine_speed"], np.deg2rad(min(5., degrees)))
                     self.assertAlmostEqual(make_arm.call_args.kwargs["max_home_speed"], np.deg2rad(45.))
+                    self.assertTrue(make_arm.call_args.kwargs["pose_blend"])
+            with redirect_stdout(StringIO()):
+                main(["--check-only", "--no-pose-blend"])
+            self.assertFalse(make_arm.call_args.kwargs["pose_blend"])
             make_arm.reset_mock()
             with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
                 main(["--max-joint-speed-deg-s", "91"])
@@ -90,7 +143,7 @@ class PositionConsole(unittest.TestCase):
             return result
         with patch.object(self.arm, "move_to_pose", capture), redirect_stdout(self.output):
             with patch.object(sys, "stdin", StringIO("0.3 0.3 0.3\nstate\nq\n")):
-                self.assertEqual(main(["--timeout", ".5", "--details"]), 0)
+                self.assertEqual(main(["--timeout", ".5", "--verbose"]), 0)
         self.assertTrue(self.arm.homed_and_disabled)
         report, = reports
         error = np.linalg.norm(np.asarray(report["measured_xyz_m"]) - [.3, .3, .3]) * 1000

@@ -19,3 +19,7 @@ The MuJoCo scene uses the official link dynamics and joint frames. The project-s
 DM 的 MuJoCo 场景按 URDF 加载彩色外观网格。规划使用连杆碰撞网格的凸分片，两个被动手指各自覆盖完整行程，保留底座与相邻第一连杆的装配排除。运行 `python tools/build_dm_model.py` 可从本项目的 DM 配置、URDF 和网格重建场景。两个构建工具需要 NumPy 和 SciPy，DM 工具还需要 PyYAML。[DM 场景](dm/dm_arm.xml)
 
 DM uses the official link inertias and end_link frame. Visual meshes carry the URDF materials. Collision checks use convex partitions of the link meshes and full-travel envelopes for the passive fingers. The bundled PPO checkpoints and inference actors are project-trained artifacts.
+
+## Six-dimensional PolicyIK
+
+`b601_dm_pose.pt` and `b601_rs_pose.pt` are locally trained TorchScript actors for pose refinement. Their matching `*_pose_ppo.pth` checkpoints contain the policy, value function, optimizer and model metadata. Both used seed 1612, 4096 MuJoCo forward-kinematics pairs and 200 clipped PPO updates of 4096 transitions each. Training simulates tracking delay and friction with a local approximation. The full robot and contacts are checked separately in the SDK. See the [training code](../rebot_policyik/train_pose.py) and [evaluation protocol](../docs/development-notes.en.md#6d-pose-refinement).

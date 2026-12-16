@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from .controller import PolicyIK
 from .hardware_config import DEFAULT_CONFIG
+from .servo_io import FINE_SPEED_DEG_S
 
 
 class RebotArm:
@@ -16,7 +17,7 @@ class RebotArm:
     def __init__(self, hw_yaml=None, **policy_options):
         config = DEFAULT_CONFIG if hw_yaml is None else Path(hw_yaml)
         policy_options.setdefault("max_joint_speed", radians(20))
-        policy_options.setdefault("max_fine_speed", radians(15))
+        policy_options.setdefault("max_fine_speed", radians(FINE_SPEED_DEG_S))
         policy_options.setdefault("max_home_speed", radians(45))
         self.policy = PolicyIK(config_path=config, **policy_options)
         self.arm = SimpleNamespace(num_joints=6)

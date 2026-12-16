@@ -58,6 +58,10 @@ class HardwareConfig:
         return SDK / "models" / self.arm / f"b601_{self.arm}.pt"
 
     @property
+    def pose_actor(self):
+        return SDK / "models" / self.arm / f"b601_{self.arm}_pose.pt"
+
+    @property
     def collision_model(self):
         return SDK / "models" / self.arm / ("dm_arm.xml" if self.arm == "dm" else "rs_collision.xml")
 

@@ -94,14 +94,20 @@ class RSTracking:
         tau = self.compensator.compute(q, reference, velocity, acceleration)
         if self.unit_terms is not None and self.ripple_scale > 0.:
             q_rip = reference if ripple_q is None else ripple_q
-            offset, order, cosine, sine = self.unit_terms
-            phase = order * q_rip
-            ripple = offset + cosine * np.cos(phase) + sine * np.sin(phase)
-            for e_order, e_cos, e_sin in self.extra_harmonics:
-                e_phase = e_order * q_rip
-                ripple = ripple + e_cos * np.cos(e_phase) + e_sin * np.sin(e_phase)
-            tau += self.ripple_scale * ripple
+            tau += self.ripple_scale * self.ripple_torque(q_rip)
         return tau + self.integral
+
+    def ripple_torque(self, q_rip):
+        """Unscaled torque needed to balance the identified motor harmonics."""
+        if self.unit_terms is None:
+            return np.zeros(6)
+        offset, order, cosine, sine = self.unit_terms
+        phase = order * q_rip
+        ripple = offset + cosine * np.cos(phase) + sine * np.sin(phase)
+        for e_order, e_cos, e_sin in self.extra_harmonics:
+            e_phase = e_order * q_rip
+            ripple = ripple + e_cos * np.cos(e_phase) + e_sin * np.sin(e_phase)
+        return ripple
 
 
 class UrdfRipple:

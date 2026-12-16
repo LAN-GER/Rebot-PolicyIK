@@ -580,12 +580,13 @@ class HardwarePaths(unittest.TestCase):
         pos, rot, _ = p.fk(q_start)
         motion.advance(CONTROL_DT, 1.0, q_start, np.zeros(6), pos, rot, tolerance=.0005, interpolate_fine=True)
         self.assertTrue(motion.fine_streaming)
-        self.assertGreater(np.max(np.abs(motion.fine_velocity)), 0.)
+        np.testing.assert_array_equal(motion.ramp.velocity, np.zeros(6))
+        np.testing.assert_array_equal(motion.ramp.acceleration, np.zeros(6))
         # Reference stays at q_start until streamed across fine ticks (no instant 30 Hz jump).
         np.testing.assert_allclose(p.reference, q_start, atol=1e-12)
         prev = p.reference.copy()
         max_tick_step = 0.
-        for _ in range(9):
+        for _ in range(25):
             motion.stream_fine(.004, q_start, np.zeros(6))
             max_tick_step = max(max_tick_step, float(np.max(np.abs(p.reference - prev))))
             prev = p.reference.copy()
@@ -598,3 +599,125 @@ class HardwarePaths(unittest.TestCase):
         delta_xyz = new_pos - pos
         self.assertGreater(delta_xyz[2], 0.)
         self.assertLess(np.hypot(delta_xyz[0], delta_xyz[1]), 0.1 * delta_xyz[2])
+
+    def test_fine_updates_at_30_hz_with_100_hz_feedback_and_settles_before_dwell(self):
+        arm = self.arm
+        p, g = arm._policy, arm._geometry
+        p.reset(self.q)
+        xyz, rot, _ = p.fk(self.q)
+        goal = xyz + [0., 0., .002]
+        m = PlannedMotion(g, p, [self.q, self.q], .2, goal, rot, fine_speed=np.deg2rad(5.))
+        m.fine = True
+        arm._motion, arm._goal = m, goal
+        self.assertEqual(arm._feedback_dt(), .01)
+        v = np.zeros(6)
+        for tick in range(30):
+            m.advance(.01, tick * .01, self.q, v, xyz, rot, .001, interpolate_fine=True)
+            for _ in range(2):
+                m.stream_fine(.005, self.q, v)
+        self.assertEqual(m.policy_evaluations, 9)
+        self.assertTrue(m.fine_streaming)
+        for tick in range(30, 42):
+            m.advance(.01, tick * .01, self.q, v, goal, rot, .001, interpolate_fine=True)
+            if m.fine_streaming:
+                self.assertIsNone(m.goal_hold_since)
+            for _ in range(2):
+                m.stream_fine(.005, self.q, v)
+        self.assertFalse(m.fine_streaming)
+        self.assertIsNotNone(m.goal_hold_since)
+        self.assertFalse(m.done)
+        self.assertEqual(m.policy_evaluations, 9)
+        np.testing.assert_array_equal(m.ramp.velocity, v)
+        np.testing.assert_array_equal(m.ramp.acceleration, v)
+
+    def test_fine_hysteresis_only_after_corrections_and_with_bounded_grace(self):
+        p, g = self.arm._policy, self.arm._geometry
+        p.reset(self.q)
+        xyz, rot, _ = p.fk(self.q)
+        m = PlannedMotion(g, p, [self.q, self.q], .2, xyz, rot)
+        m.fine = True
+        v = np.zeros(6)
+
+        def update(t, error_mm):
+            m.advance(.01, t, self.q, v, xyz + [0., 0., error_mm / 1000.], rot,
+                      tolerance=.001, interpolate_fine=True)
+            for _ in range(2):
+                m.stream_fine(.005, self.q, v)
+
+        update(0., .9)
+        self.assertEqual(m.policy_evaluations, 0)
+        self.assertEqual(m.goal_hold_since, 0.)
+        update(.01, 1.1)
+        for tick in range(2, 6):
+            update(.01 * tick, .9)
+        self.assertEqual(m.policy_evaluations, 2)
+        update(.06, .6)
+        for tick in range(7, 20):
+            update(.01 * tick, .9)
+        self.assertEqual(m.policy_evaluations, 2)
+        self.assertIsNotNone(m.goal_hold_since)
+        update(.20, 1.1)
+        self.assertIsNone(m.goal_hold_since)
+        self.assertEqual(m.policy_evaluations, 3)
+        for tick in range(21, 42):
+            update(.01 * tick, .9)
+        count = m.policy_evaluations
+        self.assertGreater(count, 3)
+        for tick in range(42, 55):
+            update(.01 * tick, .9)
+        self.assertEqual(m.policy_evaluations, count)
+        self.assertIsNotNone(m.goal_hold_since)
+        self.assertFalse(m.done)
+
+    def test_overlapping_fine_corrections_bound_speed_and_acceleration_on_reversal(self):
+        from rebot_policyik_sdk.motion import _FineRamp, FINE_MAX_ACCEL
+        for rate in (200, 250):
+            ramp = _FineRamp()
+            speed = np.deg2rad(.8)
+            ref = np.zeros(6)
+            delta = np.deg2rad([.1, -.2, .03, 0., .08, -.02])
+            for direction in (1, 1, 1, -1, -1, 1):
+                v, a = ramp.velocity.copy(), ramp.acceleration.copy()
+                ramp.stage(ref, direction * delta, speed)
+                np.testing.assert_array_equal(ramp.velocity, v)
+                np.testing.assert_array_equal(ramp.acceleration, a)
+                for _ in range(round(rate / 30)):
+                    prev = ref
+                    ref = ramp.sample(1 / rate)
+                    self.assertLessEqual(np.max(np.abs(ref - prev)), speed / rate + 1e-12)
+                    self.assertLessEqual(np.max(np.abs(ramp.velocity)), speed + 1e-12)
+                    self.assertLessEqual(np.max(np.abs(ramp.acceleration)), FINE_MAX_ACCEL + 1e-12)
+                    self.assertLessEqual(np.max(np.abs(ramp.velocity - v)), FINE_MAX_ACCEL / rate + 1e-12)
+                    v = ramp.velocity.copy()
+
+    def test_fine_stream_rejects_blocked_send_before_changing_reference(self):
+        p, g = self.arm._policy, self.arm._geometry
+        p.reset(self.q)
+        xyz, rot, _ = p.fk(self.q)
+        m = PlannedMotion(g, p, [self.q, self.q], .2, xyz + [0., 0., .002], rot)
+        m.fine = True
+        m.advance(.01, 0., self.q, np.zeros(6), xyz, rot, .001, interpolate_fine=True)
+        with patch.object(g, "check_step", side_effect=MotionRejected("blocked")):
+            with self.assertRaisesRegex(MotionRejected, "blocked"):
+                m.stream_fine(.005, self.q, np.zeros(6))
+        np.testing.assert_array_equal(p.reference, self.q)
+
+    def test_handoff_diagnostics_keep_half_a_second_per_side(self):
+        p = self.arm._policy
+        p.reset(self.q)
+        xyz, rot, _ = p.fk(self.q)
+        trace = _MoveTrace(self.q, self.q, xyz, rot, np.zeros(6), None)
+        trace.motion = PlannedMotion(self.arm._geometry, p, [self.q, self.q], .2, xyz, rot)
+        for tick in range(401):
+            trace.motion.fine = tick >= 200
+            trace.record_send(tick / 200, self.q, self.q, np.zeros(6), np.full(6, tick), None)
+            if tick == 199:
+                tail = trace.report(xyz, rot)["path_tail"]
+                self.assertEqual(tail[-1]["t_s"], 0.)
+                self.assertEqual(tail[-1]["phase"], "path")
+                self.assertAlmostEqual(tail[0]["t_s"], -.5)
+        samples = trace.report(xyz, rot)["fine_handoff"]
+        self.assertEqual(len(samples), 201)
+        self.assertEqual(samples[0]["t_s"], -.5)
+        self.assertEqual(samples[-1]["t_s"], .5)
+        self.assertEqual(samples[100]["torque_nm"][0], 200)

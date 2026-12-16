@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from rebot_policyik_sdk import PolicyIK, __version__
 from rebot_policyik_sdk.cli import quiet_planner, run_cli
-from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, load_config
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
 from rebot_policyik_sdk.policy import JOINTS
 from rebot_policyik_sdk.servo_io import DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
 import mujoco
@@ -18,25 +18,114 @@ import numpy as np
 from motorbridge import Mode
 
 
+def _calibrated_model(xml, config, payload_kg):
+    """Use MJCF contact geometry and the six rigid-body inertias of the identified URDF."""
+    from rebot_dynamics_id import FeedforwardCompensator
+
+    rs = config.arm == "rs"
+    dynamics = FeedforwardCompensator(mode="full_dynamic" if rs else "urdf_gravity",
+                                      urdf_path=config.gravity_urdf, dyn_config_path=config.dynamics_yaml)
+    rigid = dynamics.model
+    spec = mujoco.MjSpec.from_file(str(xml))
+    if rs:
+        # The identified end link already includes the gripper. Weld the
+        # collision shapes at the shadow plant's usual 20 mm opening.
+        for equality in list(spec.equalities):
+            if equality.name1 == "joint7":
+                spec.delete(equality)
+        spec.delete(spec.actuator("joint7_servo"))
+        for name in ("joint7", "joint_left", "joint_right"):
+            joint = spec.joint(name)
+            rotation = np.empty(9)
+            mujoco.mju_quat2Mat(rotation, joint.parent.quat)
+            joint.parent.pos += .02 * (rotation.reshape(3, 3) @ joint.axis)
+            spec.delete(joint)
+    model = spec.compile()
+    if list(rigid.names)[1:] != JOINTS or [model.joint(i).name for i in range(model.njnt)] != JOINTS:
+        raise ValueError("Expected six calibrated joints in J1–J6 order")
+    for i, name in enumerate(JOINTS):
+        joint = model.joint(name)
+        body = model.body(joint.bodyid[0])
+        rotation = np.empty(9)
+        mujoco.mju_quat2Mat(rotation, body.quat)
+        place = rigid.jointPlacements[i + 1]
+        if (not np.allclose(place.translation, body.pos, atol=1e-6)
+                or not np.allclose(place.rotation, rotation.reshape(3, 3), atol=1e-6)
+                or not np.allclose(joint.pos, 0.)
+                or not np.allclose(rigid.joints[i + 1].createData().S[3:], joint.axis)):
+            raise ValueError(f"Calibration frame mismatch at {name}")
+        inertia = rigid.inertias[i + 1]
+        values, axes = np.linalg.eigh(inertia.inertia)
+        if inertia.mass <= 0 or values.min() <= 0 or values[2] > values[:2].sum() + 1e-10:
+            raise ValueError(f"Invalid calibrated inertia at {name}")
+        if np.linalg.det(axes) < 0:
+            axes[:, 0] *= -1
+        # MJCF may have cached an aligned inertia frame (notably DM J6).
+        model.body_sameframe[body.id] = mujoco.mjtSameFrame.mjSAMEFRAME_NONE
+        body.mass[0] = inertia.mass
+        body.ipos[:] = inertia.lever
+        body.inertia[:] = values
+        mujoco.mju_mat2Quat(body.iquat, np.ascontiguousarray(axes).ravel())
+    # Pinocchio folds fixed descendants into their parent joint.
+    tool = model.body("link6").id
+    welded = (model.body_weldid == tool) & (np.arange(model.nbody) != tool)
+    model.body_mass[welded] = 0.
+    model.body_inertia[welded] = 0.
+    if payload_kg:
+        # Optional unmodelled load, approximated as a 20 mm radius sphere at the TCP.
+        tcp = model.site("tcp")
+        payload = model.body(tcp.bodyid[0])
+        if not welded[payload.id]:
+            raise ValueError("Expected the TCP on the fixed tool")
+        payload.mass[0] = payload_kg
+        payload.ipos[:] = tcp.pos
+        payload.inertia[:] = .4 * payload_kg * .02**2
+    model.dof_armature[:] = dynamics.armature
+    model.dof_damping[:] = 0. if rs else rigid.damping
+    model.dof_frictionloss[:] = 0. if rs else rigid.friction
+    mujoco.mj_setConst(model, mujoco.MjData(model))
+    return model, dynamics
+
+
 class Plant:
-    def __init__(self, start, offset, rate, config=None):
+    def __init__(self, start, offset, rate, config=None, *, payload_kg=0.):
+        if not np.isfinite(payload_kg) or payload_kg < 0. or (payload_kg and config is None):
+            raise ValueError("A payload needs an arm profile and a finite nonnegative mass")
         xml = Path(__file__).resolve().parents[1] / "models/rs/reach.xml"
         if config is not None and config.arm == "dm":
             xml = config.collision_model
-        self.model = m = mujoco.MjModel.from_xml_path(str(xml))
+        self.dm = config is not None and config.arm == "dm"
+        self.dynamics = self.ripple = None
+        if config is None:
+            m = mujoco.MjModel.from_xml_path(str(xml))
+        else:
+            from rebot_policyik_sdk.rs_tracking import RSTracking, load_urdf_ripple, resolve_tracking_mode
+            m, self.dynamics = _calibrated_model(xml, config, payload_kg)
+            if self.dm:
+                ripple = load_urdf_ripple(config.gravity_urdf)
+                if ripple is not None:
+                    self.ripple = ripple.torque
+            else:
+                path = config.dynamics_yaml
+                self.ripple = RSTracking(self.dynamics, path, resolve_tracking_mode(path, "auto")).ripple_torque
+        self.model = m
         self.data = d = mujoco.MjData(m)
         self.ids = [m.actuator(name + "_servo").id for name in JOINTS]
         self.idx = [m.joint(name).qposadr[0] for name in JOINTS]
-        m.opt.timestep = 1 / rate
+        self.substeps = 1 if config is None else max(1, int(np.ceil(1000 / rate)))
+        self.period = 1 / rate
+        m.opt.timestep = self.period / self.substeps
         m.actuator_ctrllimited[self.ids] = False
         d.qpos[self.idx] = start
-        if config is None or config.arm == "rs":
+        if config is None:
             for name in ("joint7", "joint_left", "joint_right"):
                 d.joint(name).qpos[0] = .02
             d.actuator("joint7_servo").ctrl[0] = .02
         mujoco.mj_forward(m, d)
         self.offset = offset
         self.references = np.asarray(start).copy()
+        self.velocities = np.zeros(6)
+        self.feedforward = np.zeros(6)
         self.origin = None
         self.trace = []
         self.handles = [MemoryMotor(self, i) for i in range(6)]
@@ -45,19 +134,44 @@ class Plant:
         m, d = self.model, self.data
         aid = self.ids[i]
         self.references[i] = pos
-        m.actuator_gainprm[aid, 0] = kp
+        self.velocities[i] = vel
+        self.feedforward[i] = tau
+        if self.dm:
+            kd = min(kd, 5.)
+        m.actuator_gainprm[aid, 0] = 1.
         m.actuator_biasprm[aid, 1:3] = [-kp, -kd]
-        d.ctrl[aid] = pos - self.offset[i] + (tau + kd * vel) / kp
+        d.ctrl[aid] = kp * (pos - self.offset[i]) + tau + kd * vel
         self._step_after_send(i)
+
+    def _motor_load(self):
+        from rebot_dynamics_id.physical_consistency import compute_joint_load_proxy, evaluate_passive_friction
+
+        d, dyn = self.data, self.dynamics
+        if self.ripple is not None:
+            d.qfrc_applied[:] = -self.ripple(d.qpos)
+        if not self.dm:
+            # Evaluate friction at actual speed, independent of the controller's FF scale.
+            # Treat it as implicit damping to avoid exciting the low-inertia wrist.
+            v = np.where(np.abs(d.qvel) < 1e-9, 1e-9, d.qvel)
+            load = None
+            if np.any(dyn.friction_params[:, 5]):
+                load = compute_joint_load_proxy(dyn.compute(d.qpos), load_ref_torque=dyn.load_ref_torque_nm)
+            friction = evaluate_passive_friction(v, dyn.friction_params, dyn.v_c, dyn.v_s, load)
+            self.model.dof_damping[:] = friction / v
 
     def _step_after_send(self, i):
         if i == 5:
             m, d = self.model, self.data
-            mujoco.mj_step(m, d)
+            for _ in range(self.substeps):
+                if self.dynamics is not None:
+                    self._motor_load()
+                mujoco.mj_step(m, d)
+                if d.ncon:
+                    raise RuntimeError("Contact in MuJoCo control plant")
             mujoco.mj_forward(m, d)
             if self.origin is not None:
                 delta = (d.site("tcp").xpos - self.origin) * 1000
-                self.trace.append(dict(t=(len(self.trace) + 1) * m.opt.timestep,
+                self.trace.append(dict(t=(len(self.trace) + 1) * self.period,
                                        xyz_displacement_mm=delta.tolist(),
                                        error_mm=float(np.linalg.norm(delta - [0, 0, 5])),
                                        collision=bool(d.ncon), reference_rad=self.references.tolist()))
@@ -80,7 +194,8 @@ class MemoryMotor:
         return self.plant.data.qpos[self.plant.idx[self.i]] + self.plant.offset[self.i]
 
     def get_state(self):
-        return SimpleNamespace(pos=self.robstride_get_param_f32(0x7019, 100), status_code=int(self.enabled), fault_code=0)
+        return SimpleNamespace(pos=self.robstride_get_param_f32(0x7019, 100),
+                               vel=float(self.plant.data.qvel[self.i]), status_code=int(self.enabled), fault_code=0)
 
     def get_state_snapshot(self):
         return SimpleNamespace(state=self.get_state(), feedback_age_s=0., feedback_sequence=self.sequence)
@@ -135,7 +250,9 @@ def replay(samples, actor, *, config_path=DEFAULT_CONFIG, j2_zero_tolerance_deg=
                                   feedback_max_deg=float(np.rad2deg(policy.feedback_high[i])),
                                   reference_max_deg=float(np.rad2deg(policy.high[i]))))
     rate = arm._bus.rate
-    setup = dict(controller=arm.controller_name, sdk_version=__version__, rate=rate,
+    setup = dict(calibrated_urdf=str(arm.hardware_config.gravity_urdf),
+                 dynamics_yaml=str(arm.hardware_config.dynamics_yaml) if arm.hardware_config.dynamics_yaml else None,
+                 controller=arm.controller_name, sdk_version=__version__, rate=rate,
                  j2_zero_tolerance_deg=float(np.rad2deg((policy.low[1] - policy.feedback_low[1])
                                                        + (policy.feedback_high[1] - policy.high[1]))),
                  j3_zero_tolerance_deg=float(np.rad2deg((policy.low[2] - policy.feedback_low[2])
@@ -144,7 +261,7 @@ def replay(samples, actor, *, config_path=DEFAULT_CONFIG, j2_zero_tolerance_deg=
     if details:
         return setup, [], "measured_joints_outside_limits"
     start = np.clip(readings[-1], policy.low, policy.high)
-    config = load_config(config_path)
+    config = arm.hardware_config
     plant = Plant(start, readings[-1] - start, rate, config)
     fault = None
     arm._bus.channel = "shadow-" + uuid4().hex
