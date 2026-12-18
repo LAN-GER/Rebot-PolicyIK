@@ -325,7 +325,7 @@ class DMHardware(unittest.TestCase):
 
         from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
 
-        script = run_path(str(Path(__file__).resolve().parents[1] / "examples/13_rs_ripple_calibrate.py"))
+        script = run_path(str(Path(__file__).resolve().parents[1] / "examples/13_ripple_calibrate.py"))
         write_urdf = script["_write_ripple_urdf"]
         dm_cfg = load_config("rebotarm_dm.yaml")
 

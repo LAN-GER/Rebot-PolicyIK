@@ -100,12 +100,12 @@ RS MIT gains (`joints[].kp/kd`) and low-speed smoothness parameters (`friction_s
 ```bash
 # Example 13: Single-unit multi-harmonic cogging ripple calibration
 # RS (writes <torque_ripple> tags directly into config/rs_calibration/*.urdf)
-.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --check-only
-.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --joints 1 2 3 4 5 6
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --check-only
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --joints 1 2 3 4 5 6
 
 # DM (writes <torque_ripple> tags directly into config/dm_calibration/*.urdf)
-.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --config rebotarm_dm.yaml --check-only
-.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --config rebotarm_dm.yaml --joints 1 2 3 4 5 6
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --check-only
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --joints 1 2 3 4 5 6
 
 # Example 11: Six-axis continuous C2 spline TCP sweep (supports --max-joint-speed-deg-s, --axes, --log-csv)
 .venv-hardware/bin/python examples/11_tcp_6axis_sweep.py --max-joint-speed-deg-s 15 --axes x z --repeats-per-axis 1

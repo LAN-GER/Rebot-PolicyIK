@@ -1,10 +1,10 @@
-"""B601-RS / B601-DM 单机磁齿槽谐波力矩标定脚本。
+"""B601-RS / B601-DM 通用单机磁齿槽谐波力矩标定脚本 / Single-unit cogging ripple calibrator for RS and DM.
 
 在无碰撞安全姿态下，逐轴慢速正反双向扫动 J1–J6（默认 6°/s），消除摩擦与动态相位滞后，
-拟合每轴锁定在转角上的周期性磁齿槽谐波 `cos_nm * cos(k*q) + sin_nm * sin(k*q)`：
-- **B601-RS / B601-DM**：自动备份并将 `<torque_ripple>` 直接写入 `calibration_dir` 下对应的单一辨识 URDF
-  （`config/rs_calibration/*.urdf` 或 `config/dm_calibration/*.urdf`）的 `<joint>` 标签下，
-  运行时由 SDK 自动读取并在 MIT 控制中做转子角锁相前馈补偿。
+拟合每轴锁定在转角上的周期性磁齿槽谐波 `cos_nm * cos(k*q) + sin_nm * sin(k*q)`，
+并自动备份后将 `<torque_ripple>` 直接写入 `calibration_dir` 下对应的单一辨识 URDF
+（RS: `config/rs_calibration/*.urdf`，DM: `config/dm_calibration/*.urdf`）的 `<joint>` 标签下，
+运行时由 SDK 自动读取并在 MIT 控制中做转子角锁相前馈补偿。
 """
 
 from math import isfinite, radians
@@ -14,7 +14,6 @@ from threading import Event, Thread
 import xml.etree.ElementTree as ET
 
 import numpy as np
-import pinocchio as pin
 
 from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli

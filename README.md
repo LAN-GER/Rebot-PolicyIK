@@ -100,12 +100,12 @@ RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scal
 ```bash
 # 示例 13：RS / DM 六轴单机多谐波齿槽转矩快速标定
 # RS（直接写入 config/rs_calibration/*.urdf 的 <torque_ripple> 标签）
-.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --check-only
-.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --joints 1 2 3 4 5 6
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --check-only
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --joints 1 2 3 4 5 6
 
 # DM（直接写入 config/dm_calibration/*.urdf 的 <torque_ripple> 标签）
-.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --config rebotarm_dm.yaml --check-only
-.venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --config rebotarm_dm.yaml --joints 1 2 3 4 5 6
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --check-only
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --joints 1 2 3 4 5 6
 
 # 示例 11：六轴 TCP 连续 C2 样条往复测试（支持 --max-joint-speed-deg-s、--axes、--log-csv）
 .venv-hardware/bin/python examples/11_tcp_6axis_sweep.py --max-joint-speed-deg-s 15 --axes x z --repeats-per-axis 1
