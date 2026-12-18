@@ -51,32 +51,24 @@ class HandGuiding(unittest.TestCase):
     def test_rs_dynamic_torque_matches_reference_controller(self):
         from rebot_dynamics_id import FeedforwardCompensator
         from rebot_policyik_sdk.rs_tracking import (
-            INTEGRAL_DEADBAND, INTEGRAL_DECAY_RATE, INTEGRAL_GATE_SPEED, KI,
+            INTEGRAL_DEADBAND, INTEGRAL_DECAY_RATE, INTEGRAL_GATE_SPEED, KI, load_urdf_ripple, urdf_friction_torque,
         )
 
         policy = PolicyIK(config_path="rebotarm_rs.yaml")._policy
         cfg = policy.config
+        self.assertIsNone(cfg.dynamics_yaml)
         q = np.array([.4, .8, .7, -.2, .1, -.3])
         ref = q + [.012, -.004, .002, .007, -.005, -.01]
         vel = np.array([.11, .2, -.12, -.06, .03, .16])
         acc = np.array([.3, -.5, -.1, .1, -.3, .05])
-        comp = FeedforwardCompensator(mode="full_dynamic", urdf_path=cfg.gravity_urdf,
-                                      dyn_config_path=cfg.dynamics_yaml, friction_scale=cfg.friction_scale)
-        expected = comp.compute(q, ref, vel, acc)
-        def _ripple_at(angle):
-            if policy.tracking.unit_terms is None or policy.tracking.ripple_scale <= 0.:
-                return np.zeros(6)
-            offset, order, cosine, sine = policy.tracking.unit_terms
-            phase = order * angle
-            rip = offset + cosine * np.cos(phase) + sine * np.sin(phase)
-            for e_order, e_cos, e_sin in policy.tracking.extra_harmonics:
-                e_phase = e_order * angle
-                rip = rip + e_cos * np.cos(e_phase) + e_sin * np.sin(e_phase)
-            return policy.tracking.ripple_scale * rip
-        expected_ref = expected + _ripple_at(ref)
+        comp = FeedforwardCompensator(mode="urdf_rnea", urdf_path=cfg.gravity_urdf)
+        expected = comp.compute(q, ref, vel, acc) + urdf_friction_torque(comp.model, vel, cfg.friction_scale)
+        ripple = load_urdf_ripple(cfg.gravity_urdf, ripple_scale=cfg.ripple_scale)
+        self.assertIsNotNone(ripple)
+        expected_ref = expected + ripple.torque(ref)
         np.testing.assert_allclose(policy.tracking_torque(q, ref, vel, acc), expected_ref, atol=1e-8)
         np.testing.assert_allclose(policy.tracking_torque(q, ref, vel, acc, ripple_q=q),
-                                   expected + _ripple_at(q), atol=1e-8)
+                                   expected + ripple.torque(q), atol=1e-8)
         policy.tracking.update_integral(q, ref, vel, .03)
         gate = np.clip(np.abs(vel) / INTEGRAL_GATE_SPEED, 0., 1.)
         residual = np.sign(ref - q) * np.maximum(np.abs(ref - q) - INTEGRAL_DEADBAND, 0.)

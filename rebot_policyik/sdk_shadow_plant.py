@@ -23,8 +23,8 @@ def _calibrated_model(xml, config, payload_kg):
     from rebot_dynamics_id import FeedforwardCompensator
 
     rs = config.arm == "rs"
-    dynamics = FeedforwardCompensator(mode="full_dynamic" if rs else "urdf_gravity",
-                                      urdf_path=config.gravity_urdf, dyn_config_path=config.dynamics_yaml)
+    dynamics = FeedforwardCompensator(mode="urdf_rnea" if rs else "urdf_gravity",
+                                      urdf_path=config.gravity_urdf)
     rigid = dynamics.model
     spec = mujoco.MjSpec.from_file(str(xml))
     if rs:
@@ -81,8 +81,8 @@ def _calibrated_model(xml, config, payload_kg):
         payload.ipos[:] = tcp.pos
         payload.inertia[:] = .4 * payload_kg * .02**2
     model.dof_armature[:] = dynamics.armature
-    model.dof_damping[:] = 0. if rs else rigid.damping
-    model.dof_frictionloss[:] = 0. if rs else rigid.friction
+    model.dof_damping[:] = rigid.damping
+    model.dof_frictionloss[:] = rigid.friction
     mujoco.mj_setConst(model, mujoco.MjData(model))
     return model, dynamics
 
@@ -99,15 +99,11 @@ class Plant:
         if config is None:
             m = mujoco.MjModel.from_xml_path(str(xml))
         else:
-            from rebot_policyik_sdk.rs_tracking import RSTracking, load_urdf_ripple, resolve_tracking_mode
+            from rebot_policyik_sdk.rs_tracking import load_urdf_ripple
             m, self.dynamics = _calibrated_model(xml, config, payload_kg)
-            if self.dm:
-                ripple = load_urdf_ripple(config.gravity_urdf)
-                if ripple is not None:
-                    self.ripple = ripple.torque
-            else:
-                path = config.dynamics_yaml
-                self.ripple = RSTracking(self.dynamics, path, resolve_tracking_mode(path, "auto")).ripple_torque
+            ripple = load_urdf_ripple(config.gravity_urdf)
+            if ripple is not None:
+                self.ripple = ripple.torque
         self.model = m
         self.data = d = mujoco.MjData(m)
         self.ids = [m.actuator(name + "_servo").id for name in JOINTS]
@@ -144,20 +140,8 @@ class Plant:
         self._step_after_send(i)
 
     def _motor_load(self):
-        from rebot_dynamics_id.physical_consistency import compute_joint_load_proxy, evaluate_passive_friction
-
-        d, dyn = self.data, self.dynamics
         if self.ripple is not None:
-            d.qfrc_applied[:] = -self.ripple(d.qpos)
-        if not self.dm:
-            # Evaluate friction at actual speed, independent of the controller's FF scale.
-            # Treat it as implicit damping to avoid exciting the low-inertia wrist.
-            v = np.where(np.abs(d.qvel) < 1e-9, 1e-9, d.qvel)
-            load = None
-            if np.any(dyn.friction_params[:, 5]):
-                load = compute_joint_load_proxy(dyn.compute(d.qpos), load_ref_torque=dyn.load_ref_torque_nm)
-            friction = evaluate_passive_friction(v, dyn.friction_params, dyn.v_c, dyn.v_s, load)
-            self.model.dof_damping[:] = friction / v
+            self.data.qfrc_applied[:] = -self.ripple(self.data.qpos)
 
     def _step_after_send(self, i):
         if i == 5:

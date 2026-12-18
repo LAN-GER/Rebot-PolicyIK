@@ -1,8 +1,10 @@
 """Blocking position and pose control for the B601 family."""
 
+import atexit
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import gc
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
@@ -32,6 +34,39 @@ DM_FOLD_EXTRA_LIFTS = np.deg2rad([.5, 1., 1.5, 2.])
 DM_FOLD_CLEAR_DWELL = .1  # Let the lift settle before sampling the first planning origin.
 DM_FOLD_CLEAR_TIMEOUT = 2.
 DM_FOLDED_CONTACT_PAIRS = (("link2", "link4"), ("link2", "link5"))
+
+_GC_FREEZE_LOCK = Lock()
+_GC_FREEZE_DEPTH = 0
+
+
+def _unfreeze_gc_on_exit():
+    global _GC_FREEZE_DEPTH
+    with _GC_FREEZE_LOCK:
+        if _GC_FREEZE_DEPTH > 0:
+            _GC_FREEZE_DEPTH = 0
+            gc.unfreeze()
+
+
+atexit.register(_unfreeze_gc_on_exit)
+
+
+def _enter_servo_gc_guard():
+    """Collect and freeze startup objects so Gen-2 GC cannot stall the 200–250 Hz servo thread."""
+    global _GC_FREEZE_DEPTH
+    with _GC_FREEZE_LOCK:
+        if _GC_FREEZE_DEPTH == 0:
+            gc.collect()
+            gc.freeze()
+        _GC_FREEZE_DEPTH += 1
+
+
+def _exit_servo_gc_guard():
+    global _GC_FREEZE_DEPTH
+    with _GC_FREEZE_LOCK:
+        if _GC_FREEZE_DEPTH > 0:
+            _GC_FREEZE_DEPTH -= 1
+            if _GC_FREEZE_DEPTH == 0:
+                gc.unfreeze()
 
 
 class ControlFault(RuntimeError):
@@ -206,6 +241,7 @@ class PolicyIK:
         self._hold_reason = self._hold_notice = None
         self._session = 0
         self._homed_and_disabled = False
+        self._gc_guarded = False
 
     @property
     def homed_and_disabled(self):
@@ -233,6 +269,9 @@ class PolicyIK:
                 self._ready = self._closing = False
                 self._motion = self._motion_error = self._home_error = None
             try:
+                if not self._gc_guarded:
+                    _enter_servo_gc_guard()
+                    self._gc_guarded = True
                 self._bus.connect()
                 self._take_over()
                 self._running = True
@@ -441,19 +480,16 @@ class PolicyIK:
 
     def set_friction_scale(self, friction_scale):
         """Safely update feedforward friction_scale while holding stationary."""
-        arm = self.hardware_config.arm
         if isinstance(friction_scale, (int, float)):
             val = float(friction_scale)
             if not np.isfinite(val) or not 0. <= val <= 1.:
                 raise ValueError("friction_scale must lie in [0, 1]")
             parsed = val
-        elif arm == "dm":
+        else:
             arr = six(friction_scale)
             if np.any(arr < 0.) or np.any(arr > 1.):
-                raise ValueError("Per-axis DM friction_scale entries must lie in [0, 1]")
+                raise ValueError("Per-axis friction_scale entries must lie in [0, 1]")
             parsed = tuple(float(v) for v in arr)
-        else:
-            raise ValueError("RS friction_scale must be a scalar in [0, 1]")
         with self._changed:
             self._check_can_move()
             if self._goal is not None or self._home is not None:
@@ -461,6 +497,8 @@ class PolicyIK:
             self.hardware_config = replace(self.hardware_config, friction_scale=parsed)
             self._bus.config = self.hardware_config
             self._policy.config = self.hardware_config
+            if self._policy.tracking is not None:
+                self._policy.tracking.friction_scale = parsed
             if self._policy.feedforward is not None and isinstance(parsed, float):
                 self._policy.feedforward.friction_scale = parsed
 
@@ -950,6 +988,7 @@ class PolicyIK:
                 # shifts k=126/240 ripple feedforward out of phase.
                 age = np.clip(now - self._axis_stamps, 0., .02) if smooth_ff else 0.
                 q_rotor = self._previous_q + velocity * age
+                friction = self._policy.tracking.friction_torque(velocity)
                 tau = self._policy.tracking_torque(q_ff, self._policy.reference, velocity, acceleration,
                                                    ripple_q=q_rotor)
                 self._bus.send(self._policy.reference, tau, self._stamp, velocity=vel_ff)
@@ -1071,6 +1110,9 @@ class PolicyIK:
         else:
             self._bus.close()
         self._thread = None
+        if self._gc_guarded:
+            self._gc_guarded = False
+            _exit_servo_gc_guard()
 
     def end(self, *, home=True):
         """On normal shutdown return J1–J6 to zero, then disable. home=False stops directly."""

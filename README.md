@@ -79,7 +79,7 @@ python3.10 -m venv .venv-hardware
 
 **PolicyIK 位姿控制（示例 10）**
 
-每次辨识完成后，停止当前控制程序，将 **RS** 同一次导出的 **一个 URDF 和一个关节动力学 YAML** 放入 [config/rs_calibration/](config/rs_calibration/)，或将 **DM** 辨识后的 **单个 URDF 文件**（辨识参数内嵌于 URDF 中）放入 [config/dm_calibration/](config/dm_calibration/)，替换上一组。可直接保留导出文件名。程序启动时自动加载标定文件。用 `--check-only` 或 `--verbose` 查看实际路径和控制模式。模型网格、MJCF 和辨识报告无需复制。
+每次辨识完成后，停止当前控制程序，将 **RS** 或 **DM** 辨识后的**单个 URDF 文件**（辨识惯量、质心与 `<dynamics friction>` 摩擦参数均内嵌于 URDF 中）分别放入 [config/rs_calibration/](config/rs_calibration/) 或 [config/dm_calibration/](config/dm_calibration/)，替换上一份。可直接保留导出文件名。程序启动时自动加载标定文件。用 `--check-only` 或 `--verbose` 查看实际路径和控制模式。模型网格、MJCF 和辨识报告无需复制。
 
 ```bash
 # RS（默认，通过 config/rebotarm.yaml 指向 rebotarm_rs.yaml）
@@ -95,11 +95,11 @@ python3.10 -m venv .venv-hardware
 
 RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scale`、`ki_scale`、`ripple_scale`）统一在 [RS 配置](config/rebotarm_rs.yaml) 中设置，重启后生效。RS 默认使用 **250 Hz 固定相位发送 + 发送拍优先调度** 以避免 1 Mbps CAN 拥塞，并支持单机多谐波齿槽转矩前馈（`full_dynamic_ripple`）与转子角锁相。[RS 配置](config/rebotarm_rs.yaml) · [DM 配置](config/rebotarm_dm.yaml)
 
-**RS / DM 齿槽脉动单机标定与连续运动示例（示例 11–13）**
+**RS / DM 齿槽脉动单机标定、连续运动与自动调参示例（示例 11–14）**
 
 ```bash
 # 示例 13：RS / DM 六轴单机多谐波齿槽转矩快速标定
-# RS（写入 config/rs_calibration/joint_dynamics.yaml）
+# RS（直接写入 config/rs_calibration/*.urdf 的 <torque_ripple> 标签）
 .venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --check-only
 .venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --joints 1 2 3 4 5 6
 

@@ -2,8 +2,8 @@
 
 在无碰撞安全姿态下，逐轴慢速正反双向扫动 J1–J6（默认 6°/s），消除摩擦与动态相位滞后，
 拟合每轴锁定在转角上的周期性磁齿槽谐波 `cos_nm * cos(k*q) + sin_nm * sin(k*q)`：
-- **B601-RS**：自动备份并写入 `config/rs_calibration/joint_dynamics.yaml`（开启多谐波 `full_dynamic_ripple` 前馈）；
-- **B601-DM**：自动备份并将 `<torque_ripple>` 直接写入 `config/dm_calibration/*.urdf` 对应 `<joint>` 标签下，
+- **B601-RS / B601-DM**：自动备份并将 `<torque_ripple>` 直接写入 `calibration_dir` 下对应的单一辨识 URDF
+  （`config/rs_calibration/*.urdf` 或 `config/dm_calibration/*.urdf`）的 `<joint>` 标签下，
   运行时由 SDK 自动读取并在 MIT 控制中做转子角锁相前馈补偿。
 """
 
@@ -15,7 +15,6 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 import pinocchio as pin
-import yaml
 
 from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli
@@ -146,29 +145,6 @@ def _fit_joint_harmonic(q, dq, res, orders, max_amp):
     )
 
 
-def _write_ripple_yaml(dynamics_yaml: Path, results_by_joint):
-    backup = dynamics_yaml.with_suffix(dynamics_yaml.suffix + ".bak")
-    if not backup.exists():
-        copyfile(dynamics_yaml, backup)
-        print(f"已备份原文件 / Backed up original YAML: {backup}", flush=True)
-    raw = yaml.safe_load(dynamics_yaml.read_text())
-    for j, row in enumerate(raw["joints"]):
-        if j not in results_by_joint:
-            continue
-        res = results_by_joint[j]
-        row["torque_offset_nm"] = 0.0
-        entry = {
-            "harmonic_order": float(res["order"]),
-            "cos_nm": round(float(res["cos_nm"]), 6),
-            "sin_nm": round(float(res["sin_nm"]), 6),
-        }
-        if res.get("extra"):
-            entry["extra"] = res["extra"]
-        row["torque_ripple"] = entry
-    dynamics_yaml.write_text(yaml.safe_dump(raw, sort_keys=False))
-    print(f"已写入单机多谐波齿槽参数 / Saved torque_ripple to: {dynamics_yaml}", flush=True)
-
-
 def _write_ripple_urdf(urdf_path: Path, results_by_joint):
     backup = urdf_path.with_suffix(urdf_path.suffix + ".bak")
     if not backup.exists():
@@ -251,10 +227,9 @@ def main(argv=None):
     candidate_orders = preset["candidate_orders"]
     max_ripple_amp_nm = preset["max_ripple_amp_nm"]
 
-    target_file = cfg.dynamics_yaml if cfg.arm == "rs" else cfg.gravity_urdf
-    target_kind = "YAML" if cfg.arm == "rs" else "URDF"
+    target_file = cfg.gravity_urdf
     print_device(arm.policy)
-    print(f"标定目标文件 / Target {target_kind}: {target_file}", flush=True)
+    print(f"标定目标文件 / Target URDF: {target_file}", flush=True)
     print(f"标定速度 / Sweep speed: {args.speed_deg_s:g}°/s · 基准姿态 / Base pose: {base_pose_deg}°", flush=True)
 
     q_base = np.deg2rad(base_pose_deg)
@@ -308,8 +283,7 @@ def main(argv=None):
                 policy._policy.tracking.integral[:] = 0.0
             if policy._policy.urdf_ripple is not None:
                 policy._policy.urdf_ripple.ripple_scale = 0.0
-            if policy._policy.feedforward is not None and hasattr(policy._policy.feedforward, "friction_scale"):
-                policy._policy.feedforward.friction_scale = 0.0
+            policy.set_friction_scale(0.0)
 
             print("\n移动到安全标定姿态 / Moving to safe calibration posture...", flush=True)
             q_start = policy._policy.reference.copy()
@@ -374,13 +348,10 @@ def main(argv=None):
                       f"(amp={fit['amp']:.3f} Nm{ex}, R²={fit['r2']:.2f})", flush=True)
 
             if args.dry_run:
-                print(f"\n(--dry-run 模式：未修改 {target_kind} 文件)", flush=True)
-            elif cfg.arm == "rs":
-                _write_ripple_yaml(cfg.dynamics_yaml, results_by_joint)
-                print("下次运行 rebotarm_rs.yaml 将自动启用多谐波 full_dynamic_ripple 前馈！", flush=True)
+                print("\n(--dry-run 模式：未修改 URDF 文件)", flush=True)
             else:
                 _write_ripple_urdf(cfg.gravity_urdf, results_by_joint)
-                print("下次运行 rebotarm_dm.yaml 将自动从 URDF 加载多谐波齿槽前馈！", flush=True)
+                print(f"下次运行 rebotarm_{cfg.arm}.yaml 将自动从 URDF 加载多谐波齿槽前馈！", flush=True)
 
             print("\n标定完成，正在安全回零 / Calibration finished, homing...", flush=True)
             return 0

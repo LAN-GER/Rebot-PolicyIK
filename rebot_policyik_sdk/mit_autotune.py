@@ -1,7 +1,7 @@
 """Two-stage automatic MIT gain & friction tuner for B601-RS and B601-DM.
 
 Stage 1 (offline, physics-based):
-    Uses the calibrated Pinocchio URDF (+ RS joint_dynamics.yaml when present) to compute
+    Uses the calibrated Pinocchio URDF to compute
     effective inertia M_ii(q) + armature, TCP Jacobian lever arms, identified Coulomb friction,
     and protocol-aware initial MIT gains (kp, kd), friction_scale, and control rate.
 
@@ -161,33 +161,10 @@ def _sample_workspace_poses(kin_model, arm, *, count=24):
 
 
 def _load_identified_dynamics(config):
-    """Return (dyn_model, armature_6, fc_6) from calibrated URDF (+ optional RS YAML)."""
+    """Return (dyn_model, armature_6, fc_6) from the calibrated URDF."""
     dyn_model = pin.buildModelFromUrdf(str(config.gravity_urdf))
     armature = np.array([MOTOR_SPECS[j.model].default_armature for j in config.joints], dtype=float)
     fc = np.asarray(dyn_model.friction[:6], dtype=float).copy()
-    if config.dynamics_yaml is not None and config.dynamics_yaml.is_file():
-        raw = yaml.safe_load(config.dynamics_yaml.read_text(encoding="utf-8")) or {}
-        rows = raw.get("joints", [])
-        if len(rows) == 6:
-            for i, row in enumerate(rows):
-                for key in ("armature_kg_m2", "rotor_inertia", "armature"):
-                    if key in row and isfinite(float(row[key])) and float(row[key]) > 0.0:
-                        armature[i] = max(armature[i], float(row[key]))
-                        break
-                if "f_c_static_nm" in row and isfinite(float(row["f_c_static_nm"])):
-                    fc[i] = abs(float(row["f_c_static_nm"]))
-                else:
-                    fric = row.get("friction")
-                    if isinstance(fric, dict):
-                        fc_vals = [
-                            float(fric[k])
-                            for k in ("coulomb_pos", "coulomb_neg", "fc_pos", "fc_neg", "fc")
-                            if k in fric and isfinite(float(fric[k]))
-                        ]
-                        if fc_vals:
-                            fc[i] = float(np.mean(np.abs(fc_vals)))
-                    elif "fc" in row and isfinite(float(row["fc"])):
-                        fc[i] = abs(float(row["fc"]))
     return dyn_model, armature, fc
 
 

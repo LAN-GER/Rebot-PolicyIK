@@ -187,12 +187,11 @@ def load_config(path=DEFAULT_CONFIG):
     gravity_urdf = _calibration_file(calibration_dir, (".urdf",))
     dynamics_yaml = None
     if arm == "rs":
-        dynamics_yaml = _calibration_file(calibration_dir, (".yaml", ".yml"))
         rs_tracking = "auto" if rs_tracking is None else rs_tracking
         if rs_tracking not in ("auto", "full_dynamic", "full_dynamic_ripple"):
             raise ValueError(f"Unsupported RS tracking mode: {rs_tracking}")
         from .rs_tracking import resolve_tracking_mode
-        rs_tracking = resolve_tracking_mode(dynamics_yaml, rs_tracking)
+        rs_tracking = resolve_tracking_mode(gravity_urdf, rs_tracking)
     elif rs_tracking is not None:
         raise ValueError("rs_tracking is only supported for B601-RS profiles")
     if tracking_gains is not None:
@@ -203,11 +202,11 @@ def load_config(path=DEFAULT_CONFIG):
         if not isfinite(friction_scale) or not 0. <= friction_scale <= 1.:
             raise ValueError("friction_scale must be a finite number in [0, 1]")
         friction_scale = float(friction_scale)
-    elif (arm == "dm" and isinstance(friction_scale, list) and len(friction_scale) == len(JOINTS)
+    elif (isinstance(friction_scale, list) and len(friction_scale) == len(JOINTS)
           and all(type(v) in (int, float) and isfinite(v) and 0. <= v <= 1. for v in friction_scale)):
         friction_scale = tuple(float(v) for v in friction_scale)
     else:
-        raise ValueError("friction_scale must be a finite number in [0, 1] (or six numbers in [0, 1] for DM)")
+        raise ValueError("friction_scale must be a finite number or six numbers in [0, 1]")
     if ki_scale is None:
         ki_scale = 1.
     if type(ki_scale) not in (int, float) or not isfinite(ki_scale) or not 0. <= ki_scale <= 2.:

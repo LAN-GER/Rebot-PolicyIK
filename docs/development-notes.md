@@ -255,15 +255,15 @@ DM 位姿控制在 J3 实测角位于 `[-3°, +3°]` 时，先检查 `min(J3 实
 
 ### 动力学配置和增益
 
-示例 13 将单机齿槽标定系数写入 [RS 关节动力学文件](../config/rs_calibration/joint_dynamics.yaml)或 [DM URDF](../config/dm_calibration/reBot-DevArm_identified.urdf)。首次写回时会在原文件旁生成 `.bak` 备份，Git 会忽略这些本机备份。下文的真机测试数据对应各次试验当时的标定参数。
+示例 13 将单机齿槽标定系数直接写入 [RS 辨识 URDF](../config/rs_calibration/ReBot_Arm_RS_identified_rs_20261215_152724.urdf) 或 [DM 辨识 URDF](../config/dm_calibration/reBot-DevArm_identified.urdf) 的 `<torque_ripple>` 标签。首次写回时会在原文件旁生成 `.bak` 备份，Git 会忽略这些本机备份。下文的真机测试数据对应各次试验当时的标定参数。
 
-- **RS**　[RS 配置](../config/rebotarm_rs.yaml)统一通过 `calibration_dir: rs_calibration` 加载一份辨识 URDF 和一份关节动力学 YAML，并直接配置 MIT 增益与 `friction_scale`、`ki_scale`、`ripple_scale`。示例 10 默认通过 `config/rebotarm.yaml` 选择此配置，`--check-only` 会打印实际文件和解析后的模式，然后离线退出。完整的更新步骤见[快速使用](../README.md#动力学配置与辨识文件)。
+- **RS**　[RS 配置](../config/rebotarm_rs.yaml)统一通过 `calibration_dir: rs_calibration` 加载单一辨识 URDF（内嵌辨识质心/惯量、`<dynamics friction>` 摩擦参数与 `<torque_ripple>` 齿槽参数），并直接配置 MIT 增益与 `friction_scale`、`ki_scale`、`ripple_scale`。示例 10 默认通过 `config/rebotarm.yaml` 选择此配置，`--check-only` 会打印实际文件和解析后的模式，然后离线退出。完整的更新步骤见[快速使用](../README.md#动力学配置与辨识文件)。[RS 配置](../config/rebotarm_rs.yaml) · [辨识 URDF](../config/rs_calibration/ReBot_Arm_RS_identified_rs_20261215_152724.urdf)
 - **DM**　使用 `arm_control_mode: mit` 和 `rate: 200`，从 `calibration_dir: dm_calibration` 加载单一辨识 URDF。质心、惯量、`<dynamics friction>` 摩擦参数与 `<torque_ripple>` 齿槽参数来自该 URDF。启动时先设置 MIT 模式再使能，运行时按控制阶段叠加重力、速度、摩擦、齿槽前馈和主机侧补充阻尼。[DM 配置](../config/rebotarm_dm.yaml) · [辨识 URDF](../config/dm_calibration/reBot-DevArm_identified.urdf)
 - **增益**　RS 和 DM 的 MIT 增益均直接在各自配置的 `joints` 中设置（自定义外层包装配置仍可用 `tracking_gains.kp/kd` 覆盖）。示例 9 的柔顺增益在 `gravity_compensation` 中调整。
 
 随仓库提供的 RS 配置使用 `friction_scale: 0.45`、`ki_scale: 0.2` 和 `ripple_scale: 1.0`，`rs_tracking: auto` 读取当前辨识文件后解析为 `full_dynamic_ripple`。DM 的 `friction_scale` 按 J1–J6 为 `[0.75, 0.55, 0.85, 0.50, 0.65, 0.70]`，`ripple_scale` 为 `1.0`。[RS 配置](../config/rebotarm_rs.yaml) · [DM 配置](../config/rebotarm_dm.yaml)
 
-RS 的 `rs_tracking: auto` 根据辨识 YAML 选择模式。纯物理参数使用 `full_dynamic`，包含完整六轴偏置和齿槽谐波系数时使用 `full_dynamic_ripple`（支持主谐波 `harmonic_order/cos_nm/sin_nm` 及可选多谐波列表 `extra`）。本机偏置和谐波适用于辨识时的机械臂及编码器零位，可用 [13_rs_ripple_calibrate.py](../examples/13_rs_ripple_calibrate.py) 按单机现场快速标定。配置同时提供 `friction_scale`（摩擦前馈缩放）、`ki_scale`（外环积分缩放）和 `ripple_scale`（齿槽前馈缩放）；若只需使用物理参数，可显式设置 `rs_tracking: full_dynamic` 或 `ripple_scale: 0.0`。同一目录留多份同类型文件、缺失其中一份或配置缺少 `calibration_dir` 时，加载会报错。
+RS 的 `rs_tracking: auto` 根据辨识 URDF 中的 `<torque_ripple>` 标签选择模式：纯物理辨识 URDF 使用 `full_dynamic`（`urdf_rnea` + URDF 摩擦前馈 + 外环积分），包含 `<torque_ripple>` 谐波系数时使用 `full_dynamic_ripple`（支持每轴多个 `<harmonic order="..." cos_nm="..." sin_nm="..."/>`）。本机偏置和谐波适用于辨识时的机械臂及编码器零位，可用 [13_rs_ripple_calibrate.py](../examples/13_rs_ripple_calibrate.py) 按单机现场快速标定并直接写回 URDF。配置同时提供 `friction_scale`（摩擦前馈缩放，支持标量或 6 轴数组）、`ki_scale`（外环积分缩放）和 `ripple_scale`（齿槽前馈缩放）；若只需使用物理参数，可显式设置 `rs_tracking: full_dynamic` 或 `ripple_scale: 0.0`。同一目录留多份 URDF、缺失 URDF 或配置缺少 `calibration_dir` 时，加载会报错。
 
 RS 全动力学跟踪在 **250 Hz 固定相位 MIT 发送循环**中运行（路径阶段上层反馈为 100 Hz，反馈新鲜时发送拍优先于反馈读取执行）：重力、惯量与摩擦前馈基于连续轨迹参考 `q_ref`、`v_ref`、`a_ref` 计算，**高阶齿槽前馈则单独按每轴实测角 + 平滑参考速度的时间外推 `q_rotor = q_meas + v_ref * clip(now - axis_stamps, 0, 0.02)` 锁相计算**；外环积分按反馈周期更新，带死区、低速门控与换向快速泄放。DM 在 **200 Hz 固定相位、发送拍优先 MIT 循环**（与 100 Hz 路径反馈严格 2:1 锁相）中发送位置参考、平滑样条速度前馈、MIT 增益以及 URDF 辨识重力、分轴 `tanh(v / 0.04)` 摩擦前馈与 `<torque_ripple>` 齿槽前馈，并对配置中超过达妙协议硬件上限（`5.0 Nm·s/rad`）的阻尼叠加主机侧零延迟粘性阻尼及轻量限幅积分 `DM_KI`。[DM 配置](../config/rebotarm_dm.yaml) · [DM 辨识目录](../config/dm_calibration/)
 
@@ -298,7 +298,7 @@ RS 全动力学跟踪在 **250 Hz 固定相位 MIT 发送循环**中运行（路
 .venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_dm.yaml
 ```
 
-`sim_pose` 和带硬件配置的 `sdk_shadow_plant.Plant` 使用同一动力学模型。MuJoCo 保留原有碰撞几何和电机力矩限制，六轴质量、质心和惯量来自 `calibration_dir` 的辨识 URDF。RS 夹爪固定在仿真原有开度，已计入腕部的质量不会重复叠加。RS 还从 `joint_dynamics.yaml` 读取转子惯量、被动摩擦和多谐波齿槽力矩。DM 使用 URDF 的摩擦、阻尼与齿槽项。模型按实际仿真角度和速度计算负载，独立于控制器的前馈比例。物理步长不超过 1 毫秒。训练环境和 SDK 路径碰撞模型保持原样。
+`sim_pose` 和带硬件配置的 `sdk_shadow_plant.Plant` 使用同一动力学模型。MuJoCo 保留原有碰撞几何和电机力矩限制，六轴质量、质心、惯量、关节摩擦、阻尼与多谐波齿槽力矩均直接来自 `calibration_dir` 下的单一辨识 URDF。RS 夹爪固定在仿真原有开度，已计入腕部的质量不会重复叠加。模型按实际仿真角度和速度计算负载，独立于控制器的前馈比例。物理步长不超过 1 毫秒。训练环境和 SDK 路径碰撞模型保持原样。
 
 `--payload-kg` 在 TCP 附加球形惯量（半径 20 mm），控制器不预知这部分质量，也不增加碰撞几何。每行 JSON 的 `reference_restarts` 统计基础轨迹结束后六轴速度指令同时归零又重新非零的次数。另有仿真关节速度峰值、速度指令与前馈力矩最大单拍变化、到位时间及误差。时间从轨迹开始计算。仿真采用固定周期和理想反馈，未复现实际总线抖动、编码器量化、齿隙或温漂。
 
@@ -344,7 +344,7 @@ SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)
 | 常规位姿 / IK 控制 | **MIT 模式**（250 Hz 固定相位 + 发送拍优先） | **MIT 模式**（200 Hz 固定相位 + 发送拍优先，与 100 Hz 反馈 2:1 锁相） |
 | 规划与连续轨迹 | RRT-Connect 避碰规划 + `ContinuousTrajectoryMotion`（C2 样条流） | 同左 |
 | 末端精调（PolicyIK） | 30 Hz XYZ PPO / 6D PPO + **250 Hz 五次曲线叠加与前馈**（`stream_fine`） | 同左（200 Hz `stream_fine`） |
-| 动力学与前馈 | 辨识 URDF/YAML 全动力学 + 摩擦/积分整形 + **多谐波齿槽转子角锁相前馈** | 辨识 URDF 重力 + **分轴 Stribeck 摩擦前馈** + `<torque_ripple>` + 主机侧超 5.0 阻尼 + 轻积分 |
+| 动力学与前馈 | 辨识 URDF RNEA 动力学 + `<dynamics friction>` / 积分整形 + **多谐波 `<torque_ripple>` 转子角锁相前馈** | 辨识 URDF 重力 + **分轴 `<dynamics friction>` 摩擦前馈** + `<torque_ripple>` + 主机侧超 5.0 阻尼 + 轻积分 |
 | 手动拖动（示例 9） | MIT 会话，纯重力补偿 + 低阻尼跟随（对齐 Seeed 体验） | 同左（统一 MIT 会话，直接加载 `config/dm_calibration/`） |
 | 示例 10 回零 | 45°/s 上限，目标为六轴 `0°`，逐轴 ±2° 判稳 | 45°/s 上限，目标为 `[0, -1, -1, 0, 0, 0]°`，逐轴 ±5° 判稳 |
 
@@ -378,8 +378,8 @@ SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)
 #### 阶段 4：单机多谐波齿槽脉动标定与前馈（`full_dynamic_ripple`）
 - **现象与根因**：对 `15°/s` 遥测做空间阶次扫描，定位到低速微抖主要由电机+行星减速器磁齿槽主导——**RS-06（J1–J3，9:1 × 14 极对）为 `k=126` 及其倍频 `k=252`**，**RS-00（J4–J6，10:1）为 `k=140 / 240 / 280`**。
 - **改进**：
-  1. 编写单机标定工具 [13_rs_ripple_calibrate.py](../examples/13_rs_ripple_calibrate.py)：在安全无碰撞基准姿态 `[0, 45°, 60°, 0, 0, 0]°` 下对指定关节执行 `6°/s` 双向慢速扫动，自动完成多谐波联合最小二乘回归与正反向相位一致性校验，备份原文件并写入 [config/rs_calibration/joint_dynamics.yaml](../config/rs_calibration/joint_dynamics.yaml)；
-  2. [rs_tracking.py](../rebot_policyik_sdk/rs_tracking.py) 扩展支持主谐波 + `extra` 多谐波叠加，将各轴齿槽速度脉动压低 **70%–90%**。
+  1. 编写单机标定工具 [13_rs_ripple_calibrate.py](../examples/13_rs_ripple_calibrate.py)：在安全无碰撞基准姿态 `[0, 45°, 60°, 0, 0, 0]°` 下对指定关节执行 `6°/s` 双向慢速扫动，自动完成多谐波联合最小二乘回归与正反向相位一致性校验，备份原文件并直接写入单一辨识 URDF（[ReBot_Arm_RS_identified_rs_20261215_152724.urdf](../config/rs_calibration/ReBot_Arm_RS_identified_rs_20261215_152724.urdf)）的 `<torque_ripple>` 标签；
+  2. [rs_tracking.py](../rebot_policyik_sdk/rs_tracking.py) 统一通过 `load_urdf_ripple` 加载多谐波 `<harmonic>` 叠加，将各轴齿槽速度脉动压低 **70%–90%**。
 
 #### 阶段 5：转子角外推锁相前馈与负载工况微调
 - **现象与根因**：全六轴标定后实测分析发现，`k=126` 单周期仅 `2.86°`、`k=240` 单周期仅 `1.50°`；用目标角 `q_ref` 算齿槽相位时，仅 `0.25°~0.44°` 的跟踪滞后就会导致 `45°~60°` 错相（J3 最大产生 `0.584 Nm` 错相误差，占满幅值 92%）。同时 J4 在水平工作姿态承受 `~1.9 Nm` 负载电流时，RS-00 定子槽 `k=240` 脉动略高于空载标定值。

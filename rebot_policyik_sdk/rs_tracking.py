@@ -1,9 +1,8 @@
-"""B601-RS rectangle tracking preset from the calibrated PolicyIK controller."""
+"""B601-RS tracking feedforward and shared URDF friction / cogging ripple loaders."""
 
 import xml.etree.ElementTree as ET
 
 import numpy as np
-import yaml
 
 from .hardware_config import JOINTS
 
@@ -16,67 +15,42 @@ INTEGRAL_DECAY_RATE = 4.    # 1/s when stopped
 INTEGRAL_REVERSE_DECAY = 8.  # 1/s when reference reverses against stored windup
 
 
-def _load_joint_rows(path):
-    calibration = yaml.safe_load(path.read_text())
-    if not isinstance(calibration, dict) or calibration.get("model", "rs") not in ("rs", "rebot_rs"):
-        raise ValueError(f"Expected an RS dynamics calibration in {path}")
-    rows = calibration.get("joints")
-    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        raise ValueError(f"Expected a list of joint dynamics entries in {path}")
-    if [row.get("name") for row in rows] != JOINTS:
-        raise ValueError(f"Expected six dynamics entries in J1–J6 order in {path}")
-    return rows
+def urdf_friction_torque(model, velocity, friction_scale):
+    """Smooth Stribeck-free Coulomb + viscous friction feedforward from URDF <dynamics> tags."""
+    scale = np.asarray(friction_scale, dtype=float)
+    if not np.any(scale > 0.):
+        return np.zeros(6)
+    fc = np.asarray(model.friction[:6], dtype=float)
+    fv = np.asarray(model.damping[:6], dtype=float)
+    if not (np.any(fc > 0.) or np.any(fv > 0.)):
+        return np.zeros(6)
+    v = np.asarray(velocity, dtype=float)
+    # Smooth tanh transition (0.04 rad/s ≈ 2.3 deg/s) pre-loads slow-speed friction cleanly.
+    return scale * (fc * np.tanh(v / .04) + fv * v)
 
 
-def resolve_tracking_mode(path, requested):
-    rows = _load_joint_rows(path)
+def resolve_tracking_mode(urdf_path, requested):
     if requested == "full_dynamic":
         return requested
-    if not any("torque_offset_nm" in r or "torque_ripple" in r for r in rows) and requested == "auto":
-        return "full_dynamic"
-    for row in rows:
-        ripple = row.get("torque_ripple")
-        if ("torque_offset_nm" not in row or not isinstance(ripple, dict)
-                or not {"harmonic_order", "cos_nm", "sin_nm"} <= ripple.keys()):
-            raise ValueError(f"Incomplete offset/ripple parameters for {row['name']} in {path}")
+    ripple = load_urdf_ripple(urdf_path)
+    if ripple is None:
+        if requested == "auto":
+            return "full_dynamic"
+        raise ValueError(f"Missing <torque_ripple> parameters in {urdf_path}")
     return "full_dynamic_ripple"
 
 
 class RSTracking:
-    def __init__(self, compensator, calibration, mode, *, ki_scale=1., ripple_scale=1.):
+    def __init__(self, compensator, urdf_path, mode, *, friction_scale=.5, ki_scale=1., ripple_scale=1.):
         self.compensator = compensator
+        self.friction_scale = friction_scale
         self.ki = KI * float(ki_scale)
         self.ripple_scale = float(ripple_scale)
-        self.unit_terms = None
-        self.extra_harmonics = []
+        self.urdf_ripple = None
         if mode == "full_dynamic_ripple":
-            rows = _load_joint_rows(calibration)
-            ripple = [r["torque_ripple"] for r in rows]
-            self.unit_terms = np.array([
-                [row["torque_offset_nm"] for row in rows],
-                [r["harmonic_order"] for r in ripple],
-                [r["cos_nm"] for r in ripple],
-                [r["sin_nm"] for r in ripple],
-            ])
-            if not np.isfinite(self.unit_terms).all():
-                raise ValueError("Invalid RS motor calibration")
-            # Optional additional harmonics per joint (e.g. 2nd harmonic 252/280).
-            max_extra = max((len(r.get("extra", ())) for r in ripple), default=0)
-            for slot in range(max_extra):
-                orders = np.zeros(6)
-                cosines = np.zeros(6)
-                sines = np.zeros(6)
-                for j, r in enumerate(ripple):
-                    extras = r.get("extra", ())
-                    if slot < len(extras):
-                        item = extras[slot]
-                        orders[j] = float(item["harmonic_order"])
-                        cosines[j] = float(item["cos_nm"])
-                        sines[j] = float(item["sin_nm"])
-                terms = np.array([orders, cosines, sines])
-                if not np.isfinite(terms).all():
-                    raise ValueError("Invalid extra RS harmonic calibration")
-                self.extra_harmonics.append(terms)
+            self.urdf_ripple = load_urdf_ripple(urdf_path, ripple_scale=1.)
+            if self.urdf_ripple is None:
+                raise ValueError(f"Missing <torque_ripple> parameters in {urdf_path}")
         self.integral = np.zeros(6)
 
     def update_integral(self, q, reference, velocity, elapsed):
@@ -90,24 +64,22 @@ class RSTracking:
         self.integral += self.ki * gate * residual * dt
         np.clip(self.integral, -I_LIMIT, I_LIMIT, out=self.integral)
 
+    def friction_torque(self, velocity):
+        return urdf_friction_torque(self.compensator.model, velocity, self.friction_scale)
+
     def torque(self, q, reference, velocity, acceleration, *, ripple_q=None):
         tau = self.compensator.compute(q, reference, velocity, acceleration)
-        if self.unit_terms is not None and self.ripple_scale > 0.:
+        tau = tau + self.friction_torque(velocity)
+        if self.urdf_ripple is not None and self.ripple_scale > 0.:
             q_rip = reference if ripple_q is None else ripple_q
-            tau += self.ripple_scale * self.ripple_torque(q_rip)
+            tau = tau + self.ripple_scale * self.ripple_torque(q_rip)
         return tau + self.integral
 
     def ripple_torque(self, q_rip):
         """Unscaled torque needed to balance the identified motor harmonics."""
-        if self.unit_terms is None:
+        if self.urdf_ripple is None:
             return np.zeros(6)
-        offset, order, cosine, sine = self.unit_terms
-        phase = order * q_rip
-        ripple = offset + cosine * np.cos(phase) + sine * np.sin(phase)
-        for e_order, e_cos, e_sin in self.extra_harmonics:
-            e_phase = e_order * q_rip
-            ripple = ripple + e_cos * np.cos(e_phase) + e_sin * np.sin(e_phase)
-        return ripple
+        return self.urdf_ripple.torque(q_rip)
 
 
 class UrdfRipple:
@@ -145,6 +117,8 @@ def load_urdf_ripple(urdf_path, *, ripple_scale=1.):
         found_any = True
         offsets[j] = float(node.attrib.get("offset_nm", "0.0"))
         for term in node.findall("harmonic"):
+            if not {"order", "cos_nm", "sin_nm"} <= term.attrib.keys():
+                raise ValueError(f"Incomplete <torque_ripple> harmonic for {name} in {urdf_path}")
             order = float(term.attrib["order"])
             cos_nm = float(term.attrib["cos_nm"])
             sin_nm = float(term.attrib["sin_nm"])

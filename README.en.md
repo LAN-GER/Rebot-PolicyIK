@@ -79,7 +79,7 @@ Both hardware profiles load their calibration through `calibration_dir`. The SDK
 
 **PolicyIK pose control (example 10)**
 
-After identification, stop the controller and place one URDF + one joint dynamics YAML from the same RS run into [config/rs_calibration/](config/rs_calibration/), or a **single calibrated URDF** (with identified inertial parameters embedded) into [config/dm_calibration/](config/dm_calibration/) for DM, replacing the previous files. Keep the original export names. The example loads them at startup. Use `--check-only` or `--verbose` to see the resolved paths and control mode.
+After identification, stop the controller and place the **single calibrated URDF** (with identified inertial properties and `<dynamics friction>` embedded) into [config/rs_calibration/](config/rs_calibration/) for RS or [config/dm_calibration/](config/dm_calibration/) for DM, replacing the previous file. Keep the original export names. The example loads it at startup. Use `--check-only` or `--verbose` to see the resolved paths and control mode.
 
 ```bash
 # RS (default via config/rebotarm.yaml -> rebotarm_rs.yaml)
@@ -95,11 +95,11 @@ Use `--check-only` to load and validate the calibration files offline.
 
 RS MIT gains (`joints[].kp/kd`) and low-speed smoothness parameters (`friction_scale`, `ki_scale`, `ripple_scale`) are configured directly in [rebotarm_rs.yaml](config/rebotarm_rs.yaml) and take effect on restart. RS runs a **250 Hz fixed-phase, send-first MIT loop** to avoid 1 Mbps CAN saturation, with single-unit multi-harmonic cogging feedforward (`full_dynamic_ripple`) phase-locked to the extrapolated rotor angle. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
 
-**RS / DM ripple calibration & continuous trajectory demos (examples 11–13)**
+**RS / DM ripple calibration, continuous trajectory & MIT auto-tune demos (examples 11–14)**
 
 ```bash
 # Example 13: Single-unit multi-harmonic cogging ripple calibration
-# RS (writes config/rs_calibration/joint_dynamics.yaml)
+# RS (writes <torque_ripple> tags directly into config/rs_calibration/*.urdf)
 .venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --check-only
 .venv-hardware/bin/python examples/13_rs_ripple_calibrate.py --joints 1 2 3 4 5 6
 

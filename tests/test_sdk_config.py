@@ -109,12 +109,14 @@ class HardwareConfiguration(unittest.TestCase):
             for motor, p, d in zip(bus.enabled, kp, kd):
                 motor.send_mit.assert_called_once_with(0., 0., p, d, 0.)
 
-    def test_calibration_directory_uses_the_current_pair(self):
-        from rebot_policyik_sdk.hardware_config import load_config
+    def test_calibration_directory_uses_single_urdf_for_rs(self):
+        import xml.etree.ElementTree as ET
         from shutil import copyfile
+        from rebot_policyik_sdk.hardware_config import load_config
 
         profile = DEFAULT_CONFIG.parent / "rebotarm_rs.yaml"
         source = load_config("rebotarm_rs.yaml")
+        self.assertIsNone(source.dynamics_yaml)
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             folder = root / "exports"
@@ -122,32 +124,39 @@ class HardwareConfiguration(unittest.TestCase):
             selector = root / "device.yaml"
             selector.write_text(yaml.safe_dump(dict(hardware_yaml=str(profile), calibration_dir="exports",
                                                     rs_tracking="auto")))
-            urdf = folder / "latest.urdf"
-            copyfile(source.gravity_urdf, urdf)
-            params = folder / "rs_joint_dynamics.yml"
             with self.assertRaisesRegex(ValueError, "found none"):
                 load_config(selector)
-            copyfile(source.dynamics_yaml, params)
+            urdf = folder / "latest.urdf"
+            copyfile(source.gravity_urdf, urdf)
             cfg = load_config(selector)
-            self.assertEqual((cfg.gravity_urdf, cfg.dynamics_yaml), (urdf, params))
-            self.assertEqual(cfg.rs_tracking, source.rs_tracking)
+            self.assertEqual((cfg.gravity_urdf, cfg.dynamics_yaml), (urdf, None))
+            self.assertEqual(cfg.rs_tracking, "full_dynamic_ripple")
 
-            raw = yaml.safe_load(params.read_text())
-            for row in raw["joints"]:
-                row["torque_offset_nm"] = 0.01
-                row["torque_ripple"] = dict(harmonic_order=126.0, cos_nm=0.1, sin_nm=0.2)
-            params.write_text(yaml.safe_dump(raw))
-            self.assertEqual(load_config(selector).rs_tracking, "full_dynamic_ripple")
+            # Strip all <torque_ripple> tags -> auto falls back to full_dynamic, explicit ripple errors.
+            tree = ET.fromstring(urdf.read_text(encoding="utf-8"))
+            for jnode in tree.findall("joint"):
+                for old in list(jnode.findall("torque_ripple")):
+                    jnode.remove(old)
+            urdf.write_text('<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(tree, encoding="unicode") + "\n",
+                            encoding="utf-8")
+            self.assertEqual(load_config(selector).rs_tracking, "full_dynamic")
+            selector_rip = root / "device_ripple.yaml"
+            selector_rip.write_text(yaml.safe_dump(dict(hardware_yaml=str(profile), calibration_dir="exports",
+                                                        rs_tracking="full_dynamic_ripple")))
+            with self.assertRaisesRegex(ValueError, "torque_ripple"):
+                load_config(selector_rip)
 
-            del raw["joints"][0]["torque_ripple"]
-            params.write_text(yaml.safe_dump(raw))
+            # Malformed <harmonic> attribute is rejected.
+            j1 = next(j for j in tree.findall("joint") if j.attrib.get("name") == "joint1")
+            node = ET.SubElement(j1, "torque_ripple", offset_nm="0.0")
+            ET.SubElement(node, "harmonic", order="126", cos_nm="0.1")
+            urdf.write_text('<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(tree, encoding="unicode") + "\n",
+                            encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Incomplete.*joint1"):
                 load_config(selector)
-            for row in raw["joints"]:
-                row.pop("torque_ripple", None)
-                row.pop("torque_offset_nm")
-            params.write_text(yaml.safe_dump(raw))
-            self.assertEqual(load_config(selector).rs_tracking, "full_dynamic")
-            copyfile(params, folder / "old.yaml")
-            with self.assertRaisesRegex(ValueError, "old.yaml"):
+
+            # A second URDF in calibration_dir is rejected.
+            copyfile(source.gravity_urdf, urdf)
+            copyfile(urdf, folder / "old.urdf")
+            with self.assertRaisesRegex(ValueError, "old.urdf"):
                 load_config(selector)

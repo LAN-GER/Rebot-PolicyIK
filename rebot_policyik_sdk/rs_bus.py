@@ -98,7 +98,9 @@ class RSBus:
             if snap is None or state is None or not 0 <= snap.feedback_age_s <= self.MAX_FEEDBACK_AGE:
                 if after is not None:
                     continue  # During the handoff the first streamed frame can still be in flight.
-                raise RuntimeError(f"Missing or stale feedback from {j.name}")
+                detail = ("no state snapshot" if snap is None or state is None
+                          else f"age {snap.feedback_age_s * 1000:.1f} ms, limit {self.MAX_FEEDBACK_AGE * 1000:.1f} ms")
+                raise RuntimeError(f"Missing or stale feedback from {j.name} ({detail})")
             sample_time = sampled_at - snap.feedback_age_s
             if after is not None and sample_time <= after:
                 continue

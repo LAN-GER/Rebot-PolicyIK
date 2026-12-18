@@ -35,7 +35,6 @@ class IdentifiedPlant(unittest.TestCase):
 
     def test_physical_friction_and_cogging_are_independent_of_feedforward_scales(self):
         from dataclasses import replace
-        from rebot_dynamics_id.physical_consistency import evaluate_passive_friction
 
         for name in ("rs", "dm"):
             with self.subTest(arm=name):
@@ -48,13 +47,8 @@ class IdentifiedPlant(unittest.TestCase):
                 self.assertGreater(np.linalg.norm(plant.data.qfrc_applied), .01)
                 np.testing.assert_allclose(plant.data.qfrc_applied, -plant.ripple(q))
                 dyn = plant.dynamics
-                if name == "rs":
-                    expected = evaluate_passive_friction(v, dyn.friction_params, dyn.v_c, dyn.v_s)
-                    np.testing.assert_allclose(plant.model.dof_damping * v, expected)
-                    np.testing.assert_array_equal(plant.model.dof_frictionloss, np.zeros(6))
-                else:
-                    np.testing.assert_allclose(plant.model.dof_frictionloss, dyn.model.friction)
-                    np.testing.assert_allclose(plant.model.dof_damping, dyn.model.damping)
+                np.testing.assert_allclose(plant.model.dof_frictionloss, dyn.model.friction)
+                np.testing.assert_allclose(plant.model.dof_damping, dyn.model.damping)
 
     def test_rs_blend_on_loaded_pose_does_not_restart_the_reference(self):
         with patch("rebot_policyik_sdk.rs_bus.RSBus.connect", side_effect=AssertionError("real bus")):

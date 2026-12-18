@@ -61,11 +61,9 @@ class JointPolicy:
 
             if config.rs_tracking:
                 from .rs_tracking import RSTracking
-                calibration = config.dynamics_yaml
-                self.feedforward = FeedforwardCompensator(mode="full_dynamic", urdf_path=config.gravity_urdf,
-                                                          dyn_config_path=calibration,
-                                                          friction_scale=config.friction_scale)
-                self.tracking = RSTracking(self.feedforward, calibration, config.rs_tracking,
+                self.feedforward = FeedforwardCompensator(mode="urdf_rnea", urdf_path=config.gravity_urdf)
+                self.tracking = RSTracking(self.feedforward, config.gravity_urdf, config.rs_tracking,
+                                           friction_scale=config.friction_scale,
                                            ki_scale=config.ki_scale, ripple_scale=config.ripple_scale)
             else:
                 from .rs_tracking import load_urdf_ripple
@@ -181,17 +179,8 @@ class JointPolicy:
     def urdf_friction_torque(self, velocity):
         if self.feedforward is None:
             return np.zeros(6)
-        scale = np.asarray(self.config.friction_scale, dtype=float)
-        if not np.any(scale > 0.):
-            return np.zeros(6)
-        model = self.feedforward.model
-        fc = np.asarray(model.friction[:6], dtype=float)
-        fv = np.asarray(model.damping[:6], dtype=float)
-        if not (np.any(fc > 0.) or np.any(fv > 0.)):
-            return np.zeros(6)
-        v = six(velocity)
-        # Smooth tanh transition (0.04 rad/s ≈ 2.3 deg/s) pre-loads slow-speed Stribeck friction cleanly.
-        return scale * (fc * np.tanh(v / .04) + fv * v)
+        from .rs_tracking import urdf_friction_torque
+        return urdf_friction_torque(self.feedforward.model, six(velocity), self.config.friction_scale)
 
     def gravity(self, q):
         if not self.use_gravity_feedforward:

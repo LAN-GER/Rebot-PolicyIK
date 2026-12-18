@@ -602,11 +602,23 @@ class PolicyIKTest(TestCase):
         self.ctrl.start()
         target = self.ctrl.get_position()
         self.motors[1].stale = True
-        with self.assertRaisesRegex(RuntimeError, "joint2"):
+        with self.assertRaisesRegex(RuntimeError, r"joint2 \(age 1000\.0 ms, limit 66\.7 ms\)"):
             self.ctrl.move_to_ik(*target)
         with self.assertRaisesRegex(RuntimeError, "joint2"):
             self.ctrl.end()
         self.assertTrue(all(m.disabled for m in self.motors))
+
+    def test_start_freezes_gc_during_servo_and_unfreezes_on_end(self):
+        import gc
+        from time import monotonic
+
+        self.assertEqual(gc.get_freeze_count(), 0)
+        with self.ctrl:
+            self.assertGreater(gc.get_freeze_count(), 0)
+            t0 = monotonic()
+            gc.collect()
+            self.assertLess(monotonic() - t0, 0.015)
+        self.assertEqual(gc.get_freeze_count(), 0)
 
     def test_end_interrupts_blocking_move_and_releases_bus(self):
         self.ctrl.start()

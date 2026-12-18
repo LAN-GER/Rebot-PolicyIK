@@ -25,7 +25,7 @@ version = {attr = "rebot_policyik_sdk.__version__"}
 
 [tool.setuptools.package-data]
 rebot_policyik_sdk = [
-    "config/rs_calibration/*.urdf", "config/rs_calibration/*.yaml", "config/rs_calibration/*.yml",
+    "config/rs_calibration/*.urdf",
     "config/dm_calibration/*.urdf", "models/LICENSE-rebot-dynamics-id",
     "config/*.yaml", "models/*/meshes/*/*.stl", "models/*/meshes/*/*.STL", "models/*/*_pose.pt",
     "models/rs/b601_rs.pt", "models/rs/b601_rs.urdf", "models/rs/rs_collision.xml",
