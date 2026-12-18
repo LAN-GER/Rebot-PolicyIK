@@ -13,7 +13,7 @@ urdf: ../models/dm/b601_dm.urdf
 end_effector_frame: end_link
 calibration_dir: dm_calibration
 # 辨识 URDF 摩擦前馈比例 (0.0~1.0，支持单值或 6 轴数组)；按各轴实测静摩擦留足安全余量，重点消除 J3 低速黏滑 / Per-axis URDF friction FF scale.
-friction_scale: [0.75, 0.55, 0.85, 0.50, 0.65, 0.70]
+friction_scale: [0.70, 0.55, 0.85, 0.45, 0.70, 0.70]
 # 谐波齿槽前馈比例 (0.0~1.0)；用示例 13 标定写入 DM URDF 后自动生效，0.0 可关闭对比 / Harmonic ripple FF scale.
 ripple_scale: 1.0
 # 手动拖动 / Hand guiding (example 9)
@@ -21,7 +21,7 @@ gravity_compensation: {kp: 1.5, kd: 0.1, transition_s: 0.5, tau_scale: [1.0, 1.0
 joints:
   - {name: joint1, motor_id: 0x01, feedback_id: 0x11, model: 4340P,  kp: 165, kd: 12}
   - {name: joint2, motor_id: 0x02, feedback_id: 0x12, model: 4340P,  kp: 360, kd: 12}
-  - {name: joint3, motor_id: 0x03, feedback_id: 0x13, model: 4340P,  kp: 325, kd: 12}
+  - {name: joint3, motor_id: 0x03, feedback_id: 0x13, model: 4340P,  kp: 325, kd: 9.5}
   - {name: joint4, motor_id: 0x04, feedback_id: 0x14, model: "4310", kp: 75,  kd: 4.8}
-  - {name: joint5, motor_id: 0x05, feedback_id: 0x15, model: "4310", kp: 70,  kd: 2.4}
-  - {name: joint6, motor_id: 0x06, feedback_id: 0x16, model: "4310", kp: 32,  kd: 2}
+  - {name: joint5, motor_id: 0x05, feedback_id: 0x15, model: "4310", kp: 75,  kd: 2}
+  - {name: joint6, motor_id: 0x06, feedback_id: 0x16, model: "4310", kp: 44,  kd: 2.6}

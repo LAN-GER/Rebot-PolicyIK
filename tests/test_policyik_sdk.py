@@ -620,6 +620,40 @@ class PolicyIKTest(TestCase):
             self.assertLess(monotonic() - t0, 0.015)
         self.assertEqual(gc.get_freeze_count(), 0)
 
+    def test_refinement_stalled_reapproaches_once_then_fails_safely(self):
+        from rebot_policyik_sdk.motion import PlannedMotion, RefinementStalled
+
+        with self.ctrl as arm:
+            target = np.array(arm.get_position()) + [.004, 0., 0.]
+            calls = []
+            real_advance = PlannedMotion.advance
+
+            def stall_once(motion, *args, **kwargs):
+                if not calls:
+                    calls.append("stalled")
+                    raise RefinementStalled("Simulated stall during first attempt")
+                return real_advance(motion, *args, **kwargs)
+
+            report = {}
+            with mock.patch.object(PlannedMotion, "advance", stall_once):
+                self.assertTrue(arm.move_to_ik(*target, timeout=8., diagnostics=report))
+            self.assertEqual(report["reapproaches"], 1)
+
+            # A persistent stall must stop after at most one re-approach and keep holding.
+            attempts = []
+
+            def stall_always(motion, *args, **kwargs):
+                attempts.append(id(motion))
+                raise RefinementStalled("Persistent fine stall")
+
+            report2 = {}
+            with mock.patch.object(PlannedMotion, "advance", stall_always):
+                with self.assertRaisesRegex(RefinementStalled, "Persistent fine stall"):
+                    arm.move_to_ik(*target, timeout=5., diagnostics=report2)
+            self.assertEqual(report2["reapproaches"], 1)
+            self.assertEqual(len(set(attempts)), 2)
+            self.assertFalse(any(m.disabled for m in self.motors))
+
     def test_end_interrupts_blocking_move_and_releases_bus(self):
         self.ctrl.start()
         target = np.array(self.ctrl.get_position()) + [.03, 0., 0.]

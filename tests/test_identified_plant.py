@@ -61,3 +61,15 @@ class IdentifiedPlant(unittest.TestCase):
         self.assertLess(blended["post_path_peak_command_step_deg_s"], staged["post_path_peak_command_step_deg_s"])
         self.assertLessEqual(blended["position_mm"], 1.)
         self.assertLessEqual(blended["rotation_deg"], 1.)
+
+    def test_dm_blend_on_loaded_pose_does_not_restart_the_reference(self):
+        with patch("rebot_policyik_sdk.rs_bus.DMBus.connect", side_effect=AssertionError("real bus")):
+            staged, blended = [simulate("rebotarm_dm.yaml", [.3] * 3, .15, blend=enabled)
+                               for enabled in (False, True)]
+        self.assertEqual(staged["blend_updates"], 0)
+        self.assertGreater(staged["reference_restarts"], 0)
+        self.assertGreater(blended["blend_updates"], 0)
+        self.assertEqual(blended["reference_restarts"], 0)
+        self.assertLess(blended["post_path_peak_command_step_deg_s"], staged["post_path_peak_command_step_deg_s"])
+        self.assertLessEqual(blended["position_mm"], 1.)
+        self.assertLessEqual(blended["rotation_deg"], 1.)

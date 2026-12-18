@@ -48,7 +48,7 @@ class HardwareConfig:
     arm_control_mode: str = "mit"
     j2_positive_zero_tolerance_deg: float = 0.
     home_tolerance_deg: float = 2.
-    friction_scale: float = .5
+    friction_scale: float | tuple[float, ...] = .5
     ki_scale: float = 1.
     ripple_scale: float = 1.
     j3_positive_zero_tolerance_deg: float = 0.

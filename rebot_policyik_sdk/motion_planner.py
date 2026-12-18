@@ -28,6 +28,19 @@ def rotation_error(target, actual):
     return delta
 
 
+def _interpolate_rotation(start_rot, rot_vec, u):
+    """Geodesic SO(3) interpolation exp(u * rot_vec) @ start_rot."""
+    total = float(np.linalg.norm(rot_vec))
+    angle = total * float(u)
+    if angle < 1e-12:
+        return start_rot.copy()
+    axis = rot_vec / total
+    quat, mat = np.empty(4), np.empty(9)
+    mujoco.mju_axisAngle2Quat(quat, axis, angle)
+    mujoco.mju_quat2Mat(mat, quat)
+    return mat.reshape(3, 3) @ start_rot
+
+
 class JointPlanner:
     def __init__(self, env, seed=0):
         self.env = env
@@ -128,39 +141,136 @@ class JointPlanner:
         waypoints[-1] = a
         return waypoints
 
+    def _task_residual(self, q, xyz, rotation):
+        delta = xyz - self.tcp_at(q)
+        if rotation is not None:
+            angular = rotation_error(rotation, self.tcp.xmat.reshape(3, 3))
+            delta = np.r_[delta, ROTATION_WEIGHT * angular]
+        return delta
+
+    def solve_ik(self, seed, xyz, rotation=None, *, max_iters=100, tol=0.00012):
+        """Active-set damped least-squares IK with adaptive LM damping and backtracking."""
+        with_rotation = rotation is not None
+        sig_floor = 0.03 if with_rotation else 0.06
+        q = np.clip(np.asarray(seed, dtype=float), self.low, self.high)
+        delta = self._task_residual(q, xyz, rotation)
+        err = float(np.linalg.norm(delta))
+        lam = 0.015
+        eye = np.eye(len(delta))
+        probe_synced = True
+        for _ in range(max_iters):
+            if err < tol:
+                return q
+            if not probe_synced:
+                self.tcp_at(q)
+            jac = self.task_jacobian(with_rotation)
+            sigma_min = float(np.linalg.svd(jac, compute_uv=False)[-1])
+            lam_eff = max(lam, 0.04 * max(0., 1. - sigma_min / sig_floor))
+            dq = jac.T @ np.linalg.solve(jac @ jac.T + (lam_eff * lam_eff) * eye, delta)
+            # Active-set projection: freeze joints pushing into hard limits and re-solve
+            # in the free subspace so remaining joints compensate directly.
+            active = ((q <= self.low + 1e-6) & (dq < 0.)) | ((q >= self.high - 1e-6) & (dq > 0.))
+            if np.any(active) and not np.all(active):
+                jac_free = jac.copy()
+                jac_free[:, active] = 0.
+                dq = jac_free.T @ np.linalg.solve(jac_free @ jac_free.T + (lam_eff * lam_eff) * eye, delta)
+            max_abs = float(np.max(np.abs(dq)))
+            if max_abs < 1e-9:
+                break
+            if max_abs > 0.25:
+                dq = dq * (0.25 / max_abs)
+            accepted = False
+            for alpha in (1.0, 0.5, 0.25, 0.125):
+                cand = np.clip(q + alpha * dq, self.low, self.high)
+                if float(np.max(np.abs(cand - q))) < 1e-8:
+                    continue
+                cand_delta = self._task_residual(cand, xyz, rotation)
+                cand_err = float(np.linalg.norm(cand_delta))
+                if cand_err < err - 1e-9:
+                    q, delta, err = cand, cand_delta, cand_err
+                    lam = max(1e-4, lam * 0.6)
+                    probe_synced = True
+                    accepted = True
+                    break
+            if not accepted:
+                probe_synced = False
+                lam *= 2.5
+                if lam > 0.5:
+                    break
+        return q if err < tol else None
+
     def goal_postures(self, start, xyz, rotation=None):
         # A position-only task has many IK branches. Try measured joints first,
         # then other postures if that branch is unreachable or in collision.
+        with_rotation = rotation is not None
+        sig_ref = 0.03 if with_rotation else 0.08
         seeds = [start, (self.low + self.high) / 2]
         seeds.extend(self.rng.uniform(self.low, self.high, (36, 6)))
         candidates = []
+        sigmas = []
         for seed in seeds:
-            q = seed.copy()
-            for _ in range(100):
-                delta = xyz - self.tcp_at(q)
-                if rotation is not None:
-                    angular = rotation_error(rotation, self.tcp.xmat.reshape(3, 3))
-                    delta = np.r_[delta, ROTATION_WEIGHT * angular]
-                if np.linalg.norm(delta) < .00012:
-                    if self.valid(q) and all(np.linalg.norm(q - c) > .1 for c in candidates):
-                        candidates.append(q)
+            q = self.solve_ik(seed, xyz, rotation)
+            if q is not None and self.valid(q) and all(np.linalg.norm(q - c) > .1 for c in candidates):
+                self.tcp_at(q)
+                jac = self.task_jacobian(with_rotation)
+                sigma_min = float(np.linalg.svd(jac, compute_uv=False)[-1])
+                candidates.append(q)
+                sigmas.append(sigma_min)
+                if len(candidates) >= 5:
                     break
-                jac = self.task_jacobian(rotation is not None)
-                dq = jac.T @ np.linalg.solve(jac @ jac.T + .015**2 * np.eye(len(delta)), delta)
-                step = np.clip(q + dq / max(1., np.max(np.abs(dq)) / .18), self.low, self.high)
-                if np.max(np.abs(step - q)) < 1e-7:
-                    break
-                q = step
-            if len(candidates) >= 5 or (candidates and np.linalg.norm(candidates[0] - start) < .7):
-                break
-        def cost(q):
-            # Leave the local controller room to correct in either direction.
-            margin = np.minimum(q - self.low, self.high - q)
-            return np.linalg.norm(q - start) + 8 * np.linalg.norm(np.maximum(.18 - margin, 0.))
+                if len(candidates) == 1:
+                    dist0 = float(np.linalg.norm(candidates[0] - start))
+                    if dist0 < .35 or (dist0 < .7 and sigma_min >= .5 * sig_ref):
+                        break
 
-        return sorted(candidates, key=cost)
+        def cost(item):
+            q, sigma_min = item
+            # Leave the local controller room to correct in either direction and avoid
+            # ill-conditioned / near-singular branches when a better-conditioned one exists.
+            margin = np.minimum(q - self.low, self.high - q)
+            sing = max(0., (sig_ref - sigma_min) / sig_ref)
+            return (float(np.linalg.norm(q - start))
+                    + 8. * float(np.linalg.norm(np.maximum(.18 - margin, 0.)))
+                    + 1.5 * sing * sing)
+
+        return [q for q, _ in sorted(zip(candidates, sigmas), key=cost)]
+
+    def linear_pose_trajectory(self, start, goal_xyz, goal_rotation=None, *,
+                               step_m=0.005, step_rad=np.deg2rad(2.0),
+                               max_joint_step=np.deg2rad(25.0)):
+        """Build a collision-verified joint knot sequence along a straight SE(3) path."""
+        q_prev = np.asarray(start, dtype=float).copy()
+        start_xyz = self.tcp_at(q_prev)
+        start_rot = self.tcp.xmat.reshape(3, 3).copy()
+        target_rot = start_rot if goal_rotation is None else np.asarray(goal_rotation, dtype=float)
+        goal_xyz = np.asarray(goal_xyz, dtype=float)
+        dist = float(np.linalg.norm(goal_xyz - start_xyz))
+        rot_vec = rotation_error(target_rot, start_rot)
+        angle = float(np.linalg.norm(rot_vec))
+        steps = max(1, int(np.ceil(max(dist / step_m, angle / step_rad))))
+        knots = [q_prev]
+        for i in range(1, steps + 1):
+            u = i / steps
+            xyz_i = start_xyz + u * (goal_xyz - start_xyz)
+            rot_i = _interpolate_rotation(start_rot, rot_vec, u)
+            q_i = self.solve_ik(q_prev, xyz_i, rot_i, max_iters=60, tol=0.00012)
+            if q_i is None:
+                return None, target_rot, f"Cartesian linear IK failed at {100. * u:.0f}% ({i}/{steps})"
+            if float(np.max(np.abs(q_i - q_prev))) > max_joint_step:
+                return None, target_rot, f"Cartesian linear path hit a branch flip or singularity at {100. * u:.0f}% ({i}/{steps})"
+            if not self.valid(q_i) or not self.edge_valid(q_prev, q_i):
+                return None, target_rot, f"Cartesian linear path violates joint limits or collision model at {100. * u:.0f}% ({i}/{steps})"
+            knots.append(q_i)
+            q_prev = q_i
+        return np.asarray(knots, dtype=float), target_rot, None
 
     def path_to(self, start, postures):
+        if not postures:
+            return None
+        # Fast path: when the preferred IK branch is directly reachable along a
+        # collision-free straight joint segment, skip OMPL RRT-Connect entirely.
+        if self.edge_valid(start, postures[0]):
+            return [start.copy(), postures[0].copy()]
         space = ob.RealVectorStateSpace(len(start))
         bounds = ob.RealVectorBounds(len(start))
         for i, (low, high) in enumerate(zip(self.low, self.high)):

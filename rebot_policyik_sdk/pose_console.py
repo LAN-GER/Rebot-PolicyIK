@@ -23,6 +23,7 @@ def interact(ctrl, rebotarm, *, details=False, verbose=False):
         print("XYZ (m)", " ".join(f"{v:.4f}" for v in pose[:3]),
               "· RPY (rad)", " ".join(f"{v:.4f}" for v in pose[3:]))
     print("x y z [roll pitch yaw] · 仅 XYZ 保持姿态 / XYZ keeps orientation")
+    print("lin x y z [roll pitch yaw] · 笛卡尔直线运动 / Cartesian linear move")
     print("state 关节/Joints · end_state 位姿/Pose · q 回零退出/Home")
     while True:
         print_hold_notice(arm)
@@ -48,16 +49,22 @@ def interact(ctrl, rebotarm, *, details=False, verbose=False):
             if parts[0] == "g" and len(parts) == 2:
                 print("夹爪未配置 / Gripper not configured.")
                 continue
-            values = tuple(map(float, parts))
+            linear = parts[0] in {"lin", "linear"}
+            num_parts = parts[1:] if linear else parts
+            values = tuple(map(float, num_parts))
             if len(values) not in (3, 6) or not all(map(isfinite, values)):
                 raise ValueError
         except ValueError:
-            print("请输入三个或六个有限数值 / Enter 3 or 6 finite numbers.")
+            print("请输入三个或六个有限数值（可加 lin 前缀走笛卡尔直线）/ Enter 3 or 6 finite numbers (optional 'lin' prefix).")
             continue
         report = {}
-        if len(values) == 3:
-            values += tuple(arm.get_pose()[3:])
-        if not ctrl.move_to_ik(*values, diagnostics=report):
+        if linear:
+            ok = ctrl.move_linear_pose(*values, diagnostics=report)
+        else:
+            if len(values) == 3:
+                values += tuple(arm.get_pose()[3:])
+            ok = ctrl.move_to_ik(*values, diagnostics=report)
+        if not ok:
             if ctrl.last_error == "目标超时":
                 print("目标超时，保持位置 / Timed out, holding. 请输入下一目标 / Enter next target.", flush=True)
             else:

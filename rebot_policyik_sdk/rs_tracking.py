@@ -14,6 +14,107 @@ INTEGRAL_GATE_SPEED = .05   # rad/s (~2.9 deg/s); keeps integral gentle at slow 
 INTEGRAL_DECAY_RATE = 4.    # 1/s when stopped
 INTEGRAL_REVERSE_DECAY = 8.  # 1/s when reference reverses against stored windup
 
+RIPPLE_GUARD_V_MIN = np.deg2rad(4.)    # rad/s; below this friction/stick-slip dominates
+RIPPLE_GUARD_V_MAX = np.deg2rad(35.)   # rad/s; keeps k=240 well below 50 Hz Nyquist
+RIPPLE_GUARD_A_MAX = .35               # rad/s^2 (~20 deg/s^2); ignore ramp inertia transients
+RIPPLE_GUARD_EMA_TAU = .25             # s; strips DC gravity + directional friction offset
+RIPPLE_GUARD_WINDOW = 1.5              # s; exponential correlation window
+RIPPLE_GUARD_MIN_TRAVEL = .35          # rad (~20 deg; >= 7 full k=126 / 13 k=240 cycles)
+RIPPLE_GUARD_MIN_RMS = .08             # Nm (~0.11 Nm peak); ignore noise-floor harmonics
+RIPPLE_GUARD_NEG_ALPHA = -.25          # unnormalized slope < -0.25
+RIPPLE_GUARD_NEG_CORR = -.45           # Pearson r < -0.45 (statistically significant anti-phase)
+RIPPLE_GUARD_BAD_DWELL = .40           # s of persistent anti-phase evidence before muting
+RIPPLE_GUARD_FADE_TIME = .15           # s smooth fade-out so muting causes zero torque step
+
+
+class RipplePhaseGuard:
+    """Online per-joint phase detector that smoothly mutes anti-phase cogging feedforward.
+
+    Correlates high-pass filtered non-gravity motor torque ``tau_meas - g(q)`` against the
+    unscaled modeled ripple ``r(q)`` during near-constant-speed motion (``|v| in [4, 35] deg/s``,
+    ``|a_ref| <= 0.35 rad/s^2``). Only mutes an axis when modeled ripple is significant
+    (``rms >= 0.08 Nm``) and BOTH unnormalized slope (``alpha < -0.25``) and Pearson
+    correlation (``r < -0.45``) stay strongly negative, preventing inertia/friction false alarms.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.scale = np.ones(6)
+        self.muted = np.zeros(6, dtype=bool)
+        self.alignment = np.full(6, np.nan)
+        self.correlation = np.full(6, np.nan)
+        self._dir = np.zeros(6)
+        self._y_ema = np.zeros(6)
+        self._r_ema = np.zeros(6)
+        self._has_ema = np.zeros(6, dtype=bool)
+        self._s_rr = np.zeros(6)
+        self._s_yy = np.zeros(6)
+        self._s_yr = np.zeros(6)
+        self._weight = np.zeros(6)
+        self._travel = np.zeros(6)
+        self._bad_time = np.zeros(6)
+
+    def update(self, velocity, tau_meas, gravity, ripple_unscaled, elapsed, *, acceleration=None):
+        """Update per-axis phase correlation; return list of ``(joint_index, alpha)`` newly muted."""
+        dt = float(np.clip(elapsed, 0., .05))
+        if dt <= 0.:
+            return []
+        if self.muted.any():
+            self.scale = np.where(self.muted, np.maximum(0., self.scale - dt / RIPPLE_GUARD_FADE_TIME), self.scale)
+        tau = np.asarray(tau_meas, dtype=float)
+        if tau.shape != (6,) or not np.isfinite(tau).all():
+            return []
+        v = np.asarray(velocity, dtype=float)
+        acc = np.zeros(6) if acceleration is None else np.asarray(acceleration, dtype=float)
+        y = tau - np.asarray(gravity, dtype=float)
+        r = np.asarray(ripple_unscaled, dtype=float)
+        beta = 1. - np.exp(-dt / RIPPLE_GUARD_EMA_TAU)
+        decay = np.exp(-dt / RIPPLE_GUARD_WINDOW)
+        newly_muted = []
+        for j in range(6):
+            if self.muted[j]:
+                continue
+            av = abs(float(v[j]))
+            aa = abs(float(acc[j]))
+            if not (RIPPLE_GUARD_V_MIN <= av <= RIPPLE_GUARD_V_MAX) or aa > RIPPLE_GUARD_A_MAX:
+                if av < .5 * RIPPLE_GUARD_V_MIN or aa > RIPPLE_GUARD_A_MAX:
+                    self._has_ema[j] = False
+                continue
+            sgn = 1. if v[j] > 0. else -1.
+            if not self._has_ema[j] or self._dir[j] != sgn:
+                self._y_ema[j] = float(y[j])
+                self._r_ema[j] = float(r[j])
+                self._dir[j] = sgn
+                self._has_ema[j] = True
+                continue
+            self._y_ema[j] += beta * (float(y[j]) - self._y_ema[j])
+            self._r_ema[j] += beta * (float(r[j]) - self._r_ema[j])
+            y_hp = float(y[j]) - self._y_ema[j]
+            r_hp = float(r[j]) - self._r_ema[j]
+            self._s_rr[j] = decay * self._s_rr[j] + (r_hp * r_hp) * dt
+            self._s_yy[j] = decay * self._s_yy[j] + (y_hp * y_hp) * dt
+            self._s_yr[j] = decay * self._s_yr[j] + (y_hp * r_hp) * dt
+            self._weight[j] = decay * self._weight[j] + dt
+            self._travel[j] += av * dt
+            if self._travel[j] >= RIPPLE_GUARD_MIN_TRAVEL and self._weight[j] >= .3:
+                rms_r = np.sqrt(self._s_rr[j] / self._weight[j])
+                if rms_r >= RIPPLE_GUARD_MIN_RMS and self._s_yy[j] > 1e-12:
+                    alpha = float(self._s_yr[j] / max(self._s_rr[j], 1e-12))
+                    corr = float(self._s_yr[j] / np.sqrt(self._s_rr[j] * self._s_yy[j]))
+                    self.alignment[j] = alpha
+                    self.correlation[j] = corr
+                    if alpha < RIPPLE_GUARD_NEG_ALPHA and corr < RIPPLE_GUARD_NEG_CORR:
+                        self._bad_time[j] += dt
+                        if self._bad_time[j] >= RIPPLE_GUARD_BAD_DWELL:
+                            self.muted[j] = True
+                            self.scale[j] = max(0., self.scale[j] - dt / RIPPLE_GUARD_FADE_TIME)
+                            newly_muted.append((j, alpha))
+                    else:
+                        self._bad_time[j] = max(0., self._bad_time[j] - dt)
+        return newly_muted
+
 
 def urdf_friction_torque(model, velocity, friction_scale):
     """Smooth Stribeck-free Coulomb + viscous friction feedforward from URDF <dynamics> tags."""
@@ -47,6 +148,7 @@ class RSTracking:
         self.ki = KI * float(ki_scale)
         self.ripple_scale = float(ripple_scale)
         self.urdf_ripple = None
+        self.ripple_guard = RipplePhaseGuard()
         if mode == "full_dynamic_ripple":
             self.urdf_ripple = load_urdf_ripple(urdf_path, ripple_scale=1.)
             if self.urdf_ripple is None:
@@ -72,14 +174,14 @@ class RSTracking:
         tau = tau + self.friction_torque(velocity)
         if self.urdf_ripple is not None and self.ripple_scale > 0.:
             q_rip = reference if ripple_q is None else ripple_q
-            tau = tau + self.ripple_scale * self.ripple_torque(q_rip)
+            tau = tau + (self.ripple_scale * self.ripple_guard.scale) * self.ripple_torque(q_rip)
         return tau + self.integral
 
     def ripple_torque(self, q_rip):
         """Unscaled torque needed to balance the identified motor harmonics."""
         if self.urdf_ripple is None:
             return np.zeros(6)
-        return self.urdf_ripple.torque(q_rip)
+        return self.urdf_ripple.unscaled_torque(q_rip)
 
 
 class UrdfRipple:
@@ -89,15 +191,19 @@ class UrdfRipple:
         self.offsets = np.asarray(offsets, dtype=float)
         self.harmonics = harmonics  # list of (orders_6, cos_6, sin_6) arrays
         self.ripple_scale = float(ripple_scale)
+        self.ripple_guard = RipplePhaseGuard()
 
-    def torque(self, q):
-        if self.ripple_scale <= 0.:
-            return np.zeros(6)
+    def unscaled_torque(self, q):
         ripple = self.offsets.copy()
         for orders, cosines, sines in self.harmonics:
             phase = orders * q
             ripple = ripple + cosines * np.cos(phase) + sines * np.sin(phase)
-        return self.ripple_scale * ripple
+        return ripple
+
+    def torque(self, q):
+        if self.ripple_scale <= 0.:
+            return np.zeros(6)
+        return (self.ripple_scale * self.ripple_guard.scale) * self.unscaled_torque(q)
 
 
 def load_urdf_ripple(urdf_path, *, ripple_scale=1.):

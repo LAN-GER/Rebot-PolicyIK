@@ -47,5 +47,22 @@ class RebotArmEndPose:
             self.last_error = "目标超时"
         return reached
 
+    def move_linear_pose(self, x, y, z, roll=None, pitch=None, yaw=None, *,
+                         speed=None, refine=True, diagnostics=None):
+        self.last_error = None
+        if not self._started:
+            self.last_error = "控制器未启动"
+            return False
+        try:
+            reached = self.rebotarm.policy.move_linear_pose(
+                x, y, z, roll, pitch, yaw, speed=speed, timeout=self.timeout,
+                refine=refine, diagnostics=diagnostics)
+        except MotionRejected as exc:
+            self.last_error = str(exc)
+            return False
+        if not reached:
+            self.last_error = "目标超时"
+        return reached
+
     def set_gripper_target(self, pos):
         raise ValueError("当前 PolicyIK 配置仅控制 J1–J6，未配置夹爪电机")

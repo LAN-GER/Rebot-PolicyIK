@@ -46,7 +46,7 @@ The read-only preflight samples all six encoders and rehearses a 5 mm lift on si
 .venv-hardware/bin/python examples/10_policyIK_pose.py
 ```
 
-- **Enter a goal.** `x y z` keeps the current tool orientation. `x y z roll pitch yaw` sets the complete pose. Use metres and radians. For free tool orientation, use the [position-only example](examples/policyik_xyz.py).
+- **Enter a goal.** `x y z` keeps the current tool orientation; `x y z roll pitch yaw` sets the complete pose. Prefix with `lin` (`lin x y z [roll pitch yaw]`) for a **collision-checked Cartesian straight-line move** (`arm.move_linear_pose(...)` / `ctrl.move_linear_pose(...)` in the SDK). Use metres and radians. For free tool orientation, use the [position-only example](examples/policyik_xyz.py).
 - **Inspect the arm.** `state` shows the six joint angles. `end_state` shows the tool pose. After a recoverable rejection the terminal reports the reason and the arm holds while waiting for another goal.
 - **Exit.** Enter `q` to plan the return to park. The drives disable after settling. If parking is blocked and a hold can be maintained, clear the path and enter `q` to retry. Support the arm before entering `disable` to disable manually.
 
@@ -93,7 +93,7 @@ After identification, stop the controller and place the **single calibrated URDF
 
 Use `--check-only` to load and validate the calibration files offline.
 
-RS MIT gains (`joints[].kp/kd`) and low-speed smoothness parameters (`friction_scale`, `ki_scale`, `ripple_scale`) are configured directly in [rebotarm_rs.yaml](config/rebotarm_rs.yaml) and take effect on restart. RS runs a **250 Hz fixed-phase, send-first MIT loop** to avoid 1 Mbps CAN saturation, with single-unit multi-harmonic cogging feedforward (`full_dynamic_ripple`) phase-locked to the extrapolated rotor angle. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
+RS MIT gains (`joints[].kp/kd`) and low-speed smoothness parameters (`friction_scale`, `ki_scale`, `ripple_scale`) are configured directly in [rebotarm_rs.yaml](config/rebotarm_rs.yaml) and take effect on restart. RS runs a **250 Hz fixed-phase, send-first MIT loop** to avoid 1 Mbps CAN saturation, with single-unit multi-harmonic cogging feedforward (`full_dynamic_ripple`) phase-locked to the extrapolated rotor angle and an online anti-phase guard (`RipplePhaseGuard`) that smoothly mutes any axis whose encoder zero has shifted and prompts re-running example 13. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
 
 **RS / DM ripple calibration, continuous trajectory & MIT auto-tune demos (examples 11–14)**
 

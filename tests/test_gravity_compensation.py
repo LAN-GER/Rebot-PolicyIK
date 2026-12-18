@@ -277,3 +277,52 @@ class HandGuiding(unittest.TestCase):
             self.assertEqual(exit_code.exception.code, 0)
             driver.assert_not_called()
             driver.from_dm_serial.assert_not_called()
+
+    def test_ripple_phase_guard_mutes_only_antiphase_joints_smoothly(self):
+        from rebot_policyik_sdk.rs_tracking import RipplePhaseGuard
+
+        guard = RipplePhaseGuard()
+        orders = np.array([126., 126., 126., 240., 240., 140.])
+        amps = np.array([0.55, 0.40, 0.65, 0.08, 0.12, 0.18])
+        # J1 (150 deg) and J5 (125 deg) are anti-phase; J2/J3/J4/J6 are well-calibrated (0–25 deg).
+        phase_err = np.deg2rad([150., 0., 20., 15., 125., 25.])
+        dt = 0.01
+        v = np.deg2rad([15., 15., -15., 12., -12., 18.])
+        q = np.zeros(6)
+        gravity = np.array([0., -4.0, 6.0, 1.5, 0.1, 0.0])
+        friction = np.array([0.7, 0.35, 0.4, 0.17, 0.15, 0.18]) * np.sign(v)
+
+        # Non-finite motor torques must be ignored without muting.
+        self.assertEqual(guard.update(v, np.full(6, np.nan), gravity, amps, dt), [])
+        self.assertTrue(np.all(guard.scale == 1.))
+
+        tripped = []
+        for _ in range(300):  # 3.0 s of 100 Hz constant-speed motion
+            q = q + v * dt
+            phys_ripple = amps * np.cos(orders * q)
+            model_ripple = amps * np.cos(orders * q + phase_err)
+            tau_meas = gravity + friction + phys_ripple
+            tripped.extend(guard.update(v, tau_meas, gravity, model_ripple, dt, acceleration=np.zeros(6)))
+
+        muted_indices = {idx for idx, _ in tripped}
+        self.assertEqual(muted_indices, {0, 4})
+        self.assertTrue(guard.muted[0] and guard.muted[4])
+        self.assertFalse(any(guard.muted[i] for i in (1, 2, 3, 5)))
+        np.testing.assert_allclose(guard.scale[[0, 4]], [0., 0.], atol=1e-9)
+        np.testing.assert_allclose(guard.scale[[1, 2, 3, 5]], [1., 1., 1., 1.], atol=1e-9)
+
+        # Tiny DM-style ripple (0.059 Nm, k=40) under quintic acceleration/deceleration inertia
+        # must never false-trigger the guard.
+        dm_guard = RipplePhaseGuard()
+        q = np.zeros(6)
+        T = 2.0
+        for step in range(200):
+            u = step / 200.
+            dq = np.full(6, 0.7 * 30. * u**2 * (1. - u)**2 / T)
+            ddq = np.full(6, 0.7 * 60. * u * (1. - u) * (1. - 2. * u) / (T**2))
+            q = q + dq * dt
+            rip = 0.059 * np.sin(40. * q)
+            tau_meas = gravity + 1.77 * np.tanh(dq / 0.04) + 0.5 * ddq + rip
+            self.assertEqual(dm_guard.update(dq, tau_meas, gravity, rip, dt, acceleration=ddq), [])
+        self.assertFalse(dm_guard.muted.any())
+        np.testing.assert_allclose(dm_guard.scale, np.ones(6))

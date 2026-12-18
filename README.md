@@ -46,7 +46,7 @@ python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python examples/10_policyIK_pose.py
 ```
 
-- **输入目标**　`x y z` 保持当前末端姿态，`x y z roll pitch yaw` 指定完整位姿。位置用米，角度用弧度。只控制位置、允许末端自由转向时，使用 [纯位置示例](examples/policyik_xyz.py)。
+- **输入目标**　`x y z` 保持当前末端姿态，`x y z roll pitch yaw` 指定完整位姿；加 `lin` 前缀（`lin x y z [roll pitch yaw]`）可沿**带碰撞校验的笛卡尔直线**运动（SDK 对应 `arm.move_linear_pose(...)` / `ctrl.move_linear_pose(...)`）。位置用米，角度用弧度。只控制位置、允许末端自由转向时，使用 [纯位置示例](examples/policyik_xyz.py)。
 - **查看状态**　`state` 显示六个关节角，`end_state` 显示末端位姿。可恢复的目标错误会显示原因，机械臂保持位置，等待下一次输入。
 - **退出**　`q` 规划回零，确认稳定后失能。若回零受阻且仍能保持，清空路径后输入 `q` 重试。支撑好机械臂后可输入 `disable` 手动失能。
 
@@ -93,7 +93,7 @@ python3.10 -m venv .venv-hardware
 
 `--check-only` 会在连接电机前完成加载和离线校验并退出。
 
-RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scale`、`ki_scale`、`ripple_scale`）统一在 [RS 配置](config/rebotarm_rs.yaml) 中设置，重启后生效。RS 默认使用 **250 Hz 固定相位发送 + 发送拍优先调度** 以避免 1 Mbps CAN 拥塞，并支持单机多谐波齿槽转矩前馈（`full_dynamic_ripple`）与转子角锁相。[RS 配置](config/rebotarm_rs.yaml) · [DM 配置](config/rebotarm_dm.yaml)
+RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scale`、`ki_scale`、`ripple_scale`）统一在 [RS 配置](config/rebotarm_rs.yaml) 中设置，重启后生效。RS 默认使用 **250 Hz 固定相位发送 + 发送拍优先调度** 以避免 1 Mbps CAN 拥塞，支持单机多谐波齿槽转矩前馈（`full_dynamic_ripple`）与转子角锁相，并内置在线错相自保护（`RipplePhaseGuard`）：若电机重装或零位偏移导致单轴齿槽明显反相，会自动平滑关闭该轴齿槽补偿并提示重跑示例 13。[RS 配置](config/rebotarm_rs.yaml) · [DM 配置](config/rebotarm_dm.yaml)
 
 **RS / DM 齿槽脉动单机标定、连续运动与自动调参示例（示例 11–14）**
 

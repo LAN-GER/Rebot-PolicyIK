@@ -5,6 +5,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import gc
+import sys
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
@@ -14,7 +15,7 @@ from .hardware_config import DEFAULT_CONFIG, load_config
 from .policy import JOINTS, JointPolicy, six
 import pinocchio as pin
 from .motion import (ContinuousTrajectoryMotion, HardwareGeometry, HOME_REST_SPEED, HOME_SETTLE_TIMEOUT,
-                     HOME_TOLERANCE, MotionRejected, PlannedMotion, WAYPOINT_TOLERANCE)
+                     HOME_TOLERANCE, MotionRejected, PlannedMotion, RefinementStalled, WAYPOINT_TOLERANCE)
 from .motion_planner import rotation_error
 from .rs_bus import DMBus, DriveFeedbackFault, RSBus
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
@@ -34,6 +35,7 @@ DM_FOLD_EXTRA_LIFTS = np.deg2rad([.5, 1., 1.5, 2.])
 DM_FOLD_CLEAR_DWELL = .1  # Let the lift settle before sampling the first planning origin.
 DM_FOLD_CLEAR_TIMEOUT = 2.
 DM_FOLDED_CONTACT_PAIRS = (("link2", "link4"), ("link2", "link5"))
+MAX_REFINEMENT_REAPPROACHES = 1
 
 _GC_FREEZE_LOCK = Lock()
 _GC_FREEZE_DEPTH = 0
@@ -95,6 +97,7 @@ class _MoveTrace:
         self.handoff_samples = deque()
         self.last_path_send = None
         self.max_path_send_gap = 0.
+        self.reapproaches = 0
         self.started = monotonic()
         self.observe(q, ref, xyz, rotation, velocity, motor_velocity)
 
@@ -145,7 +148,8 @@ class _MoveTrace:
                       motor_speed_deg_s=None if self.motor_velocity is None else np.rad2deg(self.motor_velocity).tolist())
         result.update(path_feedback_frames=self.path_samples, tracking_limited_frames=self.paced_samples,
                       tracking_limited_frames_by_joint=self.paced_by_axis.copy(),
-                      max_path_send_gap_ms=1000 * self.max_path_send_gap)
+                      max_path_send_gap_ms=1000 * self.max_path_send_gap,
+                      reapproaches=self.reapproaches)
         if target_rotation is not None:
             result["rotation_error_deg"] = float(np.rad2deg(np.linalg.norm(rotation_error(target_rotation, self.rotation))))
         if self.handoff_samples:
@@ -259,6 +263,9 @@ class PolicyIK:
             with self._changed:
                 if self._policy.tracking is not None:
                     self._policy.tracking.integral.fill(0.)
+                    self._policy.tracking.ripple_guard.reset()
+                if self._policy.urdf_ripple is not None:
+                    self._policy.urdf_ripple.ripple_guard.reset()
                 self._dm_integral.fill(0.)
                 self._session += 1
                 self._geometry.set_hand_guiding(self._start_for_guiding)
@@ -544,6 +551,225 @@ class PolicyIK:
         """Reach end-effector XYZ and base-frame RPY. Angular tolerance is one degree."""
         return self._move(x, y, z, (roll, pitch, yaw), tolerance, timeout, diagnostics)
 
+    def move_linear_pose(self, x, y, z, roll=None, pitch=None, yaw=None, *,
+                         speed=None, step_m=.005, step_rad=np.deg2rad(2.),
+                         tolerance=.001, timeout=15., refine=True, diagnostics=None):
+        """Move TCP along a collision-verified straight Cartesian path (SE(3) geodesic).
+
+        Leave roll/pitch/yaw as None to keep the current measured orientation.
+        """
+        if not self._request.acquire(blocking=False):
+            raise RuntimeError("A move is already active")
+        try:
+            with self._changed:
+                self._check_can_move()
+                if self._guide_origin is not None:
+                    raise MotionRejected("请先停止拖动 / End hand guiding before moving")
+                session = self._session
+            try:
+                rpy = (roll, pitch, yaw)
+                if all(v is None for v in rpy):
+                    rotation = None
+                elif any(v is None for v in rpy):
+                    raise ValueError("Provide all three roll, pitch, yaw or leave all three None")
+                else:
+                    if not np.isfinite(rpy).all():
+                        raise ValueError("roll, pitch and yaw must be finite radians")
+                    rotation = pin.rpy.rpyToMatrix(*rpy)
+                return self._execute_linear_move(
+                    x, y, z, rotation, speed, step_m, step_rad, tolerance, timeout,
+                    bool(refine), diagnostics, session)
+            except ControlFault:
+                raise
+            except Exception as exc:
+                with self._changed:
+                    self._check_can_move()
+                    if self._session != session:
+                        raise RuntimeError("PolicyIK session ended") from exc
+                if isinstance(exc, MotionRejected):
+                    raise
+                raise MotionRejected(str(exc)) from exc
+        finally:
+            self._request.release()
+
+    def _execute_linear_move(self, x, y, z, rotation, speed, step_m, step_rad,
+                             tolerance, timeout, refine, diagnostics, session):
+        if diagnostics is not None:
+            if not isinstance(diagnostics, dict):
+                raise TypeError("diagnostics must be a dict")
+            diagnostics.clear()
+        goal = np.asarray([x, y, z], dtype=float)
+        if goal.shape != (3,) or not np.isfinite(goal).all():
+            raise ValueError("x, y and z must be finite base-frame coordinates in metres")
+        if np.linalg.norm(goal) > self._policy.reach_radius:
+            raise ValueError("Target is outside the arm's maximum geometric reach")
+        use_speed = self._speed if speed is None else float(speed)
+        if not all(np.isfinite(v) and v > 0 for v in (use_speed, step_m, step_rad, tolerance, timeout)):
+            raise ValueError("speed, step_m, step_rad, tolerance and timeout must be finite and positive")
+        trace = None
+        resolved_rotation = rotation
+        try:
+            with self._changed:
+                self._check_can_move()
+                if not self._ready:
+                    raise RuntimeError("PolicyIK has not acquired feedback")
+                if session != self._session:
+                    raise RuntimeError("PolicyIK session ended")
+                if self._xyz is None:
+                    raise MotionRejected(self._hold_reason or "末端位姿不可用")
+                if self._geometry.hand_guiding:
+                    self._policy.check_feedback_limits(self._previous_q)
+                    ref = self._policy.reference
+                    if np.any(ref < self._geometry.ik_low) or np.any(ref > self._geometry.ik_high):
+                        raise MotionRejected("拖动到 IK 范围内再运动 / Guide inside IK limits before moving")
+                    self._geometry.set_hand_guiding(False)
+                if diagnostics is not None:
+                    trace = self._move_trace = _MoveTrace(self._previous_q.copy(), self._policy.reference.copy(),
+                                                          self._xyz, self._rotation, self._velocity,
+                                                          self._motor_velocity)
+                deadline = monotonic() + timeout
+                epoch = self._hold_epoch
+                measured = self._previous_q.copy()
+                reference = self._policy.reference.copy()
+            knots, endpoint, resolved_rotation = self._geometry.plan_linear(
+                measured, goal, tolerance, rotation, step_m=step_m, step_rad=step_rad)
+            join_reference = None
+            spline_knots = knots
+            if not np.array_equal(reference, knots[0]) and len(knots) >= 2:
+                joined = np.vstack([reference, knots[1:]])
+                if self._geometry.verify_spline(joined):
+                    join_reference = reference
+                    spline_knots = joined
+            if not refine:
+                exec_knots = (spline_knots if join_reference is not None
+                              else (knots if np.max(np.abs(knots[0] - reference)) <= 1e-6
+                                    else np.vstack([reference, knots])))
+                if exec_knots is not spline_knots and not self._geometry.verify_spline(exec_knots):
+                    raise MotionRejected("Linear spline start bridge violates joint limits or collision model")
+                motion = ContinuousTrajectoryMotion(
+                    self._geometry, self._policy, exec_knots, use_speed, goal, resolved_rotation)
+                with self._changed:
+                    self._check_can_move()
+                    if self._session != session:
+                        raise RuntimeError("PolicyIK session ended during planning")
+                    if self._hold_epoch != epoch:
+                        raise MotionRejected(self._hold_reason or "规划期间进入保持")
+                    self._bus.require_fresh(self._stamp, "After linear trajectory verification")
+                    if np.max(np.abs(self._previous_q - measured)) > .04:
+                        raise MotionRejected("Measured pose changed during planning")
+                    if monotonic() >= deadline:
+                        return False
+                    self._hold_reason = self._hold_notice = None
+                    self._motion = motion
+                    if trace is not None:
+                        trace.motion = motion
+                    self._goal, self._tolerance = goal, tolerance
+                    self._deadline, self._motion_error, self._reached = deadline, None, False
+                    try:
+                        self._changed.wait_for(lambda: self._goal is None or not self._running
+                                               or self._session != session, max(0., deadline - monotonic()))
+                        if self._session != session:
+                            raise RuntimeError("PolicyIK session ended")
+                        self._check_can_move()
+                        if self._motion_error is not None:
+                            raise self._motion_error
+                        return self._reached
+                    finally:
+                        if self._session == session:
+                            self._goal = self._motion = None
+                            if (not self._reached and self._motion_error is None and self._running
+                                    and not self._closing and not self._stop.is_set()):
+                                try:
+                                    self._hold_measured()
+                                except Exception as exc:
+                                    self._fault = f"Cannot verify hold after interrupted linear move: {exc}"
+                                    self._running = False
+                                    self._stop.set()
+                                    self._changed.notify_all()
+                                    raise ControlFault(self._fault) from exc
+            # refine=True: stream the C2 Cartesian straight-line spline via PlannedMotion so
+            # early tail blending + 6D PolicyIK PPO refinement confirm < 1 mm / 1 deg.
+            for attempt in range(MAX_REFINEMENT_REAPPROACHES + 1):
+                if attempt > 0:
+                    with self._changed:
+                        self._check_can_move()
+                        if session != self._session:
+                            raise RuntimeError("PolicyIK session ended")
+                        if self._xyz is None:
+                            raise MotionRejected(self._hold_reason or "末端位姿不可用")
+                        if monotonic() >= deadline:
+                            return False
+                        epoch = self._hold_epoch
+                        measured = self._previous_q.copy()
+                        reference = self._policy.reference.copy()
+                    path, endpoint = self._geometry.plan(measured, goal, tolerance, endpoint, resolved_rotation)
+                    join_reference = None
+                    if (not np.array_equal(reference, path[0])
+                            and self._geometry.can_join_first_edge(reference, path)):
+                        join_reference = reference
+                    effective_route = [join_reference, *path[1:]] if join_reference is not None else path
+                    spline_knots = self._geometry.smooth_path(effective_route)
+                else:
+                    path = list(knots)
+                retry = False
+                with self._changed:
+                    self._check_can_move()
+                    if self._session != session:
+                        raise RuntimeError("PolicyIK session ended during planning")
+                    if self._hold_epoch != epoch:
+                        raise MotionRejected(self._hold_reason or "规划期间进入保持")
+                    if monotonic() >= deadline:
+                        return False
+                    self._hold_reason = self._hold_notice = None
+                    self._motion = self._install_path(
+                        path, use_speed, goal, join_reference=join_reference,
+                        rotation=resolved_rotation, spline_knots=spline_knots,
+                        fallback_spline_knots=knots if attempt == 0 else None,
+                        spline_parameterization="uniform" if attempt == 0 else "chord")
+                    if trace is not None:
+                        trace.motion = self._motion
+                    self._goal, self._tolerance = goal, tolerance
+                    self._deadline, self._motion_error, self._reached = deadline, None, False
+                    try:
+                        self._changed.wait_for(lambda: self._goal is None or not self._running
+                                               or self._session != session, max(0., deadline - monotonic()))
+                        if self._session != session:
+                            raise RuntimeError("PolicyIK session ended")
+                        self._check_can_move()
+                        if self._motion_error is not None:
+                            if (isinstance(self._motion_error, RefinementStalled)
+                                    and self._motion_error.recoverable
+                                    and attempt < MAX_REFINEMENT_REAPPROACHES
+                                    and monotonic() < deadline):
+                                retry = True
+                                if trace is not None:
+                                    trace.reapproaches += 1
+                            else:
+                                raise self._motion_error
+                        else:
+                            return self._reached
+                    finally:
+                        if self._session == session:
+                            self._goal = self._motion = None
+                            if (not self._reached and self._motion_error is None and self._running
+                                    and not self._closing and not self._stop.is_set()):
+                                try:
+                                    self._hold_measured()
+                                except Exception as exc:
+                                    self._fault = f"Cannot verify hold after interrupted linear move: {exc}"
+                                    self._running = False
+                                    self._stop.set()
+                                    self._changed.notify_all()
+                                    raise ControlFault(self._fault) from exc
+                if not retry:
+                    return False
+        finally:
+            if trace is not None:
+                with self._changed:
+                    if self._move_trace is trace:
+                        self._move_trace = None
+                diagnostics.update(trace.report(goal, resolved_rotation))
+
     def follow_joint_trajectory(self, waypoints, *, speed=None, timeout=None, diagnostics=None):
         """Stream a continuous, collision-verified 6-joint spline without stopping at interior knots."""
         if not self._request.acquire(blocking=False):
@@ -613,12 +839,9 @@ class PolicyIK:
                     if not planner.edge_valid(a, b):
                         raise MotionRejected("Trajectory violates joint limits or collision model")
             goal, rotation, _ = self._policy.fk(knots[-1])
+            if not self._geometry.verify_spline(knots):
+                raise MotionRejected("Spline interior violates joint limits or collision model")
             motion = ContinuousTrajectoryMotion(self._geometry, self._policy, knots, use_speed, goal, rotation)
-            with self._geometry.plan_lock:
-                planner = self._geometry.planner
-                for u in np.linspace(0., 1., max(60, len(knots) * 2)):
-                    if not planner.valid(np.asarray(motion.segment.spline(u), dtype=float)):
-                        raise MotionRejected("Spline interior violates joint limits or collision model")
             use_timeout = motion.timeout if timeout is None else float(timeout)
             if not np.isfinite(use_timeout) or use_timeout <= 0:
                 raise ValueError("timeout must be positive")
@@ -725,57 +948,83 @@ class PolicyIK:
                     if np.any(ref < self._geometry.ik_low) or np.any(ref > self._geometry.ik_high):
                         raise MotionRejected("拖动到 IK 范围内再运动 / Guide inside IK limits before moving")
                     self._geometry.set_hand_guiding(False)
-                epoch = self._hold_epoch
-                measured = self._previous_q.copy()
-                reference = self._policy.reference.copy()
                 if diagnostics is not None:
-                    trace = self._move_trace = _MoveTrace(measured, reference, self._xyz, self._rotation,
-                                                          self._velocity, self._motor_velocity)
+                    trace = self._move_trace = _MoveTrace(self._previous_q.copy(), self._policy.reference.copy(),
+                                                          self._xyz, self._rotation, self._velocity,
+                                                          self._motor_velocity)
                 deadline = monotonic() + timeout
-            # Numerical IK and OMPL run on this thread, outside the bus lock.
-            path, _ = self._geometry.plan(measured, goal, tolerance, None, rotation)
-            join_reference = None
-            if (not np.array_equal(reference, path[0])
-                    and self._geometry.can_join_first_edge(reference, path)):
-                join_reference = reference
-            with self._changed:
-                self._check_can_move()
-                if self._session != session:
-                    raise RuntimeError("PolicyIK session ended during planning")
-                if self._hold_epoch != epoch:
-                    raise MotionRejected(self._hold_reason or "规划期间进入保持")
-                if monotonic() >= deadline:
-                    return False
-                self._hold_reason = self._hold_notice = None
-                self._motion = self._install_path(path, self._speed, goal, join_reference=join_reference,
-                                                  rotation=rotation)
-                if trace is not None:
-                    trace.motion = self._motion
-                self._goal, self._tolerance = goal, tolerance
-                self._deadline, self._motion_error, self._reached = deadline, None, False
-                try:
-                    self._changed.wait_for(lambda: self._goal is None or not self._running
-                                           or self._session != session, max(0., deadline - monotonic()))
-                    if self._session != session:
-                        raise RuntimeError("PolicyIK session ended")
+
+            endpoint = None
+            for attempt in range(MAX_REFINEMENT_REAPPROACHES + 1):
+                with self._changed:
                     self._check_can_move()
-                    if self._motion_error is not None:
-                        raise self._motion_error
-                    return self._reached
-                finally:
-                    if self._session == session:
-                        self._goal = self._motion = None
-                        if (not self._reached and self._motion_error is None and self._running
-                                and not self._closing and not self._stop.is_set()):
-                            # Stop pursuing the last moving reference under the same lock as servo output.
-                            try:
-                                self._hold_measured()
-                            except Exception as exc:
-                                self._fault = f"Cannot verify hold after interrupted move: {exc}"
-                                self._running = False
-                                self._stop.set()
-                                self._changed.notify_all()
-                                raise ControlFault(self._fault) from exc
+                    if session != self._session:
+                        raise RuntimeError("PolicyIK session ended")
+                    if self._xyz is None:
+                        raise MotionRejected(self._hold_reason or "末端位姿不可用")
+                    if monotonic() >= deadline:
+                        return False
+                    epoch = self._hold_epoch
+                    measured = self._previous_q.copy()
+                    reference = self._policy.reference.copy()
+                # Numerical IK and OMPL run on this thread, outside the bus lock.
+                path, endpoint = self._geometry.plan(measured, goal, tolerance, endpoint, rotation)
+                join_reference = None
+                if (not np.array_equal(reference, path[0])
+                        and self._geometry.can_join_first_edge(reference, path)):
+                    join_reference = reference
+                effective_route = [join_reference, *path[1:]] if join_reference is not None else path
+                spline_knots = self._geometry.smooth_path(effective_route)
+                retry = False
+                with self._changed:
+                    self._check_can_move()
+                    if self._session != session:
+                        raise RuntimeError("PolicyIK session ended during planning")
+                    if self._hold_epoch != epoch:
+                        raise MotionRejected(self._hold_reason or "规划期间进入保持")
+                    if monotonic() >= deadline:
+                        return False
+                    self._hold_reason = self._hold_notice = None
+                    self._motion = self._install_path(path, self._speed, goal, join_reference=join_reference,
+                                                      rotation=rotation, spline_knots=spline_knots)
+                    if trace is not None:
+                        trace.motion = self._motion
+                    self._goal, self._tolerance = goal, tolerance
+                    self._deadline, self._motion_error, self._reached = deadline, None, False
+                    try:
+                        self._changed.wait_for(lambda: self._goal is None or not self._running
+                                               or self._session != session, max(0., deadline - monotonic()))
+                        if self._session != session:
+                            raise RuntimeError("PolicyIK session ended")
+                        self._check_can_move()
+                        if self._motion_error is not None:
+                            if (isinstance(self._motion_error, RefinementStalled)
+                                    and self._motion_error.recoverable
+                                    and attempt < MAX_REFINEMENT_REAPPROACHES
+                                    and monotonic() < deadline):
+                                retry = True
+                                if trace is not None:
+                                    trace.reapproaches += 1
+                            else:
+                                raise self._motion_error
+                        else:
+                            return self._reached
+                    finally:
+                        if self._session == session:
+                            self._goal = self._motion = None
+                            if (not self._reached and self._motion_error is None and self._running
+                                    and not self._closing and not self._stop.is_set()):
+                                # Stop pursuing the last moving reference under the same lock as servo output.
+                                try:
+                                    self._hold_measured()
+                                except Exception as exc:
+                                    self._fault = f"Cannot verify hold after interrupted move: {exc}"
+                                    self._running = False
+                                    self._stop.set()
+                                    self._changed.notify_all()
+                                    raise ControlFault(self._fault) from exc
+                if not retry:
+                    return False
         finally:
             if trace is not None:
                 with self._changed:
@@ -784,7 +1033,8 @@ class PolicyIK:
                 # The detached trace can be formatted without holding the servo lock.
                 diagnostics.update(trace.report(goal, rotation))
 
-    def _install_path(self, path, speed, goal, *, join_reference=None, rotation=None):
+    def _install_path(self, path, speed, goal, *, join_reference=None, rotation=None,
+                      spline_knots=None, fallback_spline_knots=None, spline_parameterization="chord"):
         # Called under _changed with the newest encoder frame. Bridge the small
         # drift during planning explicitly, before accepting the planned route.
         self._bus.require_fresh(self._stamp, "After motion planning")
@@ -797,8 +1047,16 @@ class PolicyIK:
             # The arm already occupies the planning origin. Interpolate from the
             # last sent reference along the independently verified first edge.
             path = [join_reference, *path[1:]]
+        if spline_knots is not None and not np.allclose(spline_knots[0], path[0], atol=1e-9):
+            if (fallback_spline_knots is not None
+                    and np.allclose(fallback_spline_knots[0], path[0], atol=1e-9)):
+                spline_knots = fallback_spline_knots
+            else:
+                spline_knots = None
         return PlannedMotion(self._geometry, self._policy, path, speed, goal, rotation,
-                             fine_speed=self._fine_speed, pose_blend=self._pose_blend)
+                             fine_speed=self._fine_speed, pose_blend=self._pose_blend,
+                             spline_knots=spline_knots,
+                             spline_parameterization=spline_parameterization)
 
     def _read_joints(self, after=None):
         sample = self._bus.feedback(after=after)
@@ -849,6 +1107,9 @@ class PolicyIK:
                         np.clip(self._dm_integral, -DM_I_LIMIT, DM_I_LIMIT, out=self._dm_integral)
                     else:
                         self._dm_integral *= np.exp(-dt_i * 4.)
+            if (self._ready and not self._geometry.hand_guiding and elapsed > 0
+                    and (self._goal is not None or self._home is not None)):
+                self._update_ripple_guard(q, elapsed)
             if self._guide_origin is not None:
                 self._follow_measured(stamp, q)
             self._geometry.check_hold(q, self._policy.reference)
@@ -861,6 +1122,27 @@ class PolicyIK:
                 self._try_advance(elapsed, stamp, sending=False)
         self._ready = True
         self._changed.notify_all()
+
+    def _update_ripple_guard(self, q, elapsed):
+        tracking = self._policy.tracking
+        if tracking is not None and tracking.urdf_ripple is not None and tracking.ripple_scale > 0.:
+            guard = tracking.ripple_guard
+            unscaled = tracking.ripple_torque(q)
+        elif self._policy.urdf_ripple is not None and self._policy.urdf_ripple.ripple_scale > 0.:
+            guard = self._policy.urdf_ripple.ripple_guard
+            unscaled = self._policy.urdf_ripple.unscaled_torque(q)
+        else:
+            return
+        vel = self._velocity if self._motor_velocity is None else self._motor_velocity
+        _, acc = self._tracking_derivatives()
+        tripped = guard.update(vel, self._bus.torques, self._gravity, unscaled, elapsed, acceleration=acc)
+        for j, alpha in tripped:
+            msg = (f"{JOINTS[j]} 齿槽前馈疑似错相 (α={alpha:+.2f})，已自动平滑关闭该轴齿槽补偿，"
+                   f"建议重跑 examples/13_ripple_calibrate.py / "
+                   f"Auto-muted out-of-phase cogging ripple on {JOINTS[j]}")
+            print(f"警告/Warning · {msg}", file=sys.stderr, flush=True)
+            if self._hold_notice is None:
+                self._hold_notice = msg
 
     def _send_hold(self):
         # Capture one stationary reference, then keep it fixed across subsequent faults.
@@ -1194,8 +1476,10 @@ class PolicyIK:
             measured = self._previous_q.copy()
         if guided:
             route = [measured, self._geometry.home]
+            spline_knots = None
         else:
             route, _ = self._geometry.plan(measured, None, 0.)
+            spline_knots = self._geometry.smooth_path(route)
         with self._changed:
             self._check_running()
             if self._stop.is_set():
@@ -1203,7 +1487,7 @@ class PolicyIK:
             if self._hold_epoch != epoch:
                 raise MotionRejected(self._hold_reason or "回零规划期间进入保持")
             self._hold_reason = self._hold_notice = None
-            path = self._install_path(route, self._home_speed, None)
+            path = self._install_path(route, self._home_speed, None, spline_knots=spline_knots)
             self._home = path
             self._changed.notify_all()
 

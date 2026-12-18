@@ -52,7 +52,7 @@
     <limit lower="-2.8" upper="2.8" effort="27" velocity="50" />
     <dynamics damping="0.000000" friction="1.771785" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="40" cos_nm="0.023148" sin_nm="0.036542" />
+      <harmonic order="40" cos_nm="0.000994" sin_nm="0.059348" />
     </torque_ripple>
   </joint>
   <link name="link2">
@@ -85,7 +85,7 @@
     <limit lower="-3.14" upper="0" effort="27" velocity="50" />
     <dynamics damping="0.000000" friction="0.808827" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="120" cos_nm="0.000000" sin_nm="0.000000" />
+      <harmonic order="40" cos_nm="0.000000" sin_nm="0.000000" />
     </torque_ripple>
   </joint>
   <link name="link3">
@@ -118,7 +118,7 @@
     <limit lower="-3.14" upper="0" effort="27" velocity="50" />
     <dynamics damping="0.000000" friction="1.393761" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="80" cos_nm="0.000000" sin_nm="0.000000" />
+      <harmonic order="40" cos_nm="-0.002329" sin_nm="-0.026489" />
     </torque_ripple>
   </joint>
   <link name="link4">
@@ -151,7 +151,7 @@
     <limit lower="-1.87" upper="1.57" effort="7" velocity="200" />
     <dynamics damping="0.000000" friction="0.238028" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="240" cos_nm="-0.054837" sin_nm="0.009257" />
+      <harmonic order="240" cos_nm="0.051865" sin_nm="0.026926" />
     </torque_ripple>
   </joint>
   <link name="link5">
@@ -217,7 +217,8 @@
     <limit lower="-3.14" upper="3.14" effort="7" velocity="200" />
     <dynamics damping="0.000000" friction="0.117466" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="240" cos_nm="-0.027567" sin_nm="0.019626" />
+      <harmonic order="240" cos_nm="0.019559" sin_nm="0.026631" />
+      <harmonic order="140" cos_nm="-0.013125" sin_nm="0.029747" />
     </torque_ripple>
   </joint>
   <link name="end_link">

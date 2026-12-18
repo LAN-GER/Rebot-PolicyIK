@@ -6,7 +6,7 @@ from threading import Lock
 import mujoco
 import numpy as np
 
-from .motion_planner import JointPlanner, ROTATION_WEIGHT, rotation_error
+from .motion_planner import EDGE_RESOLUTION, JointPlanner, ROTATION_WEIGHT, rotation_error
 from .pose_io import DM_POSE_RESPONSE_TIME, FINE_RESPONSE_TIME, POSE_STEP
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, reference_step_limit
 from .workspace import workspace_excludes
@@ -21,6 +21,8 @@ FINE_REGION = .006  # metres, also applied to the weighted rotation error
 DM_POSE_SETTLE_TIME = .25  # allow the drives to finish following the final path reference
 POSE_BLEND_TIME = .25
 POSE_BLEND_ENTRY_RATIO = 1.5  # ignore small temporary tracking lag while the path is moving
+POSE_BLEND_TAIL_ENTRY_RATIO = 1.15  # near rest in the last 250 ms, persistent sag will not clear on its own
+POSE_BLEND_TAIL_WINDOW = .25
 POSE_BLEND_RESPONSE_FACTOR = 2.  # the drives are still closing part of the error
 POSE_BLEND_WINDOW = .40  # seconds of nominal travel at the end of the last edge
 ORIENTATION_TOLERANCE = np.deg2rad(1.)
@@ -64,6 +66,10 @@ class MotionRejected(ValueError):
 
 class RefinementStalled(MotionRejected):
     """Request one new approach closer to the same verified IK endpoint."""
+
+    def __init__(self, message, *, recoverable=True):
+        super().__init__(message)
+        self.recoverable = recoverable
 
 
 class HardwareGeometry:
@@ -144,6 +150,89 @@ class HardwareGeometry:
         # Check the entire alternative first edge outside the servo thread.
         with self.plan_lock:
             return self.planner.edge_valid(reference, path[1])
+
+    def _verify_spline_locked(self, planner, knots, *, parameterization="uniform"):
+        """Verify joint limits and collision clearance along a cubic spline."""
+        from scipy.interpolate import CubicSpline
+
+        pts = np.asarray(knots, dtype=float)
+        if pts.ndim != 2 or pts.shape[1] != 6 or len(pts) < 2 or not np.isfinite(pts).all():
+            return False
+        seg_lengths = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+        total = float(np.sum(seg_lengths))
+        if total <= 1e-12:
+            return planner.valid(pts[0])
+        if parameterization == "chord":
+            keep = np.r_[True, seg_lengths > 1e-12]
+            pts = pts[keep]
+            if len(pts) < 2:
+                return planner.valid(pts[0])
+            seg_lengths = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+            total = float(np.sum(seg_lengths))
+            arc = np.r_[0., np.cumsum(seg_lengths)] / total
+            arc[-1] = 1.
+        else:
+            arc = np.linspace(0., 1., len(pts))
+        spline = CubicSpline(arc, pts, axis=0, bc_type="not-a-knot")
+        # Check knots and dense interior samples with full edge_valid between consecutive samples
+        # so every EDGE_RESOLUTION substep along the curved spline is collision-verified.
+        samples = max(60, len(pts) * 2, min(400, int(np.ceil(total / (3. * EDGE_RESOLUTION))) + 1))
+        grid = np.linspace(0., 1., samples)
+        curve = np.asarray(spline(grid), dtype=float)
+        curve[0] = pts[0]
+        curve[-1] = pts[-1]
+        if not planner.valid(curve[0]):
+            return False
+        for a, b in zip(curve, curve[1:]):
+            if not planner.edge_valid(a, b):
+                return False
+        return True
+
+    def smooth_path(self, path):
+        """Convert a verified multi-segment polyline into a collision-verified C2 spline."""
+        pts = [np.asarray(p, dtype=float) for p in path]
+        filtered = [pts[0]]
+        for p in pts[1:]:
+            if float(np.linalg.norm(p - filtered[-1])) > 1e-6:
+                filtered.append(p)
+        if len(filtered) < 3:
+            return None
+        with self.plan_lock:
+            planner = self.planner
+            planner.sync()
+            for blend_frac in (0.30, 0.16, 0.08):
+                knots = _build_corner_blend_knots(filtered, blend_frac)
+                if self._verify_spline_locked(planner, knots, parameterization="chord"):
+                    return knots
+        return None
+
+    def plan_linear(self, measured, goal, tolerance, rotation=None, *,
+                    step_m=0.005, step_rad=np.deg2rad(2.0)):
+        """Plan a collision-verified Cartesian straight-line trajectory in SE(3)."""
+        with self.plan_lock:
+            planner = self.planner
+            start = np.clip(measured, self.command_low, self.command_high)
+            self.data.qpos[self.q_idx] = start
+            mujoco.mj_kinematics(self.model, self.data)
+            planner.sync()
+            if not planner.valid(start):
+                raise MotionRejected("Starting pose violates the collision model")
+            if workspace_excludes(self, goal, tolerance):
+                raise MotionRejected("Target outside joint-limited workspace")
+            knots, target_rot, reason = planner.linear_pose_trajectory(
+                start, goal, rotation, step_m=step_m, step_rad=step_rad)
+            if knots is None:
+                raise MotionRejected(reason or "Cartesian linear path rejected")
+            if not self._verify_spline_locked(planner, knots, parameterization="uniform"):
+                raise MotionRejected("Linear spline interior violates joint limits or collision model")
+            return knots, knots[-1].copy(), target_rot
+
+    def verify_spline(self, knots, *, parameterization="uniform"):
+        """Public thread-safe check for whether a joint spline stays clear of limits and collisions."""
+        with self.plan_lock:
+            planner = self.planner
+            planner.sync()
+            return self._verify_spline_locked(planner, knots, parameterization=parameterization)
 
     def plan(self, measured, goal, tolerance, endpoint=None, rotation=None):
         with self.plan_lock:
@@ -317,7 +406,8 @@ class PlannedMotion:
     """Track verified edges and optionally blend local pose corrections into the last one."""
 
     def __init__(self, geometry, policy, path, speed, goal, rotation=None, *,
-                 fine_speed=FIRST_TRIAL_SPEED, pose_blend=True):
+                 fine_speed=FIRST_TRIAL_SPEED, pose_blend=True, spline_knots=None,
+                 spline_parameterization="chord"):
         self.geometry, self.policy, self.speed = geometry, policy, speed
         self.fine_speed = min(speed, fine_speed)
         self.goal = goal
@@ -341,17 +431,47 @@ class PlannedMotion:
         self._settling = False
         self.waypoints = list(path)
         self.has_start_bridge = not np.array_equal(path[0], policy.reference)
-        if not self.has_start_bridge:
+        self._spline_knots = None
+        self._spline_parameterization = spline_parameterization
+        if spline_knots is not None:
+            knots = np.asarray(spline_knots, dtype=float)
+            if (knots.ndim == 2 and knots.shape[1] == 6 and len(knots) >= 2
+                    and np.allclose(knots[0], path[0], atol=1e-9)):
+                self._spline_knots = knots
+        if self._spline_knots is not None:
+            self.waypoints = ([path[0], self._spline_knots[-1]] if self.has_start_bridge
+                              else [self._spline_knots[-1]])
+        elif not self.has_start_bridge:
             self.waypoints = self.waypoints[1:]
-        self.timeout = sum(segment_duration(a, b, speed, goal is None)
-                           for a, b in zip([policy.reference, *self.waypoints], self.waypoints))
-        self.timeout = 1.5 * self.timeout + 3 * len(self.waypoints)
         self.index = 0
         self._next_segment()
+        if self._spline_knots is not None:
+            if self.has_start_bridge:
+                spline_seg = JointTrajectorySegment(
+                    self._spline_knots, speed, parking=goal is None,
+                    home_tolerance=self.geometry.home_tolerance,
+                    parameterization=self._spline_parameterization)
+                total = self.segment.duration + spline_seg.duration
+            else:
+                total = self.segment.duration
+            self.timeout = 1.5 * total + 3. * max(1, len(self.waypoints))
+        else:
+            self.timeout = sum(segment_duration(a, b, speed, goal is None)
+                               for a, b in zip([policy.reference, *self.waypoints], self.waypoints))
+            self.timeout = 1.5 * self.timeout + 3 * len(self.waypoints)
 
     def _next_segment(self):
         last = self.index == len(self.waypoints) - 1
         handoff = last and self.goal is not None
+        if last and self._spline_knots is not None:
+            self.segment = JointTrajectorySegment(
+                self._spline_knots, self.speed,
+                parking=last and self.goal is None,
+                rest_speed=HANDOFF_SPEED if handoff else ARRIVAL_SPEED,
+                waypoint_tolerance=HANDOFF_JOINT_TOLERANCE if handoff else WAYPOINT_TOLERANCE,
+                home_tolerance=self.geometry.home_tolerance,
+                parameterization=self._spline_parameterization)
+            return
         self.segment = JointSegment(self.policy.reference, self.speed, self.waypoints[self.index],
                                     parking=last and self.goal is None, homing=self.goal is None,
                                     rest_speed=HANDOFF_SPEED if handoff else ARRIVAL_SPEED,
@@ -512,7 +632,16 @@ class PlannedMotion:
         angular = rotation_error(self.rotation @ end_rot.T @ nominal_rot, rotation)
         miss, turn = np.linalg.norm(translation), np.linalg.norm(angular)
         # Leave a margin for encoder quantization and lag that settles on its own.
-        threshold = 1. if self.blend_updates else POSE_BLEND_ENTRY_RATIO
+        # Near rest in the last 250 ms, dynamic lag has faded so a smaller persistent error
+        # (> 1.15x tolerance) indicates static load sag that should blend without restarting.
+        remaining = seg.duration - seg.elapsed
+        if self.blend_updates:
+            threshold = 1.
+        elif (remaining <= POSE_BLEND_TAIL_WINDOW
+              and max(speed, float(np.max(np.abs(velocity)))) <= .5 * HANDOFF_SPEED):
+            threshold = POSE_BLEND_TAIL_ENTRY_RATIO
+        else:
+            threshold = POSE_BLEND_ENTRY_RATIO
         if (max(miss, ROTATION_WEIGHT * turn) > FINE_REGION
                 or (miss <= threshold * tolerance and turn <= threshold * ORIENTATION_TOLERANCE)):
             self._blend_ready_since = None
@@ -573,12 +702,12 @@ class PlannedMotion:
             step = policy.reference - previous
             policy.reference = previous  # Stage the proposal until the guard accepts it.
             if not np.isfinite(step).all() or np.max(np.abs(step)) > bound + 1e-12:
-                raise RefinementStalled("PolicyIK proposal exceeds the fine-control step limit")
+                raise RefinementStalled("PolicyIK proposal exceeds the fine-control step limit", recoverable=False)
         else:
             residual = np.r_[translation, ROTATION_WEIGHT * angular]
             step = policy.pose_step(jac, residual, velocity)
             if not np.isfinite(step).all():
-                raise RefinementStalled("Non-finite pose correction")
+                raise RefinementStalled("Non-finite pose correction", recoverable=False)
         # The encoder residual includes motion the drives have yet to follow.
         # Bound the predicted translation and rotation of each new correction.
         action_unit = POSE_STEP if angular is not None else reference_step_limit(distance)
@@ -687,47 +816,105 @@ def _scurve(tau, ramp):
     return 1. - vc * r * H, vc * h, -(vc / r) * dh
 
 
+def _build_corner_blend_knots(pts, blend_frac):
+    """Build C2-friendly anchor knots along a multi-segment polyline with rounded corners."""
+    n = len(pts)
+    knots = [pts[0]]
+    for i in range(n - 1):
+        p0, p1 = pts[i], pts[i + 1]
+        edge = p1 - p0
+        edge_len = float(np.linalg.norm(edge))
+        a = 0. if i == 0 else blend_frac
+        b = 1. if i == n - 2 else 1. - blend_frac
+        span = max(0., b - a)
+        # Keep long straight edges straight by anchoring every ~0.25 rad.
+        substeps = max(1, int(np.ceil(span * edge_len / 0.25)))
+        for k in range(substeps + 1):
+            t = a + span * (k / substeps)
+            q = p0 + t * edge
+            if float(np.linalg.norm(q - knots[-1])) > 1e-6:
+                knots.append(q)
+        if i < n - 2:
+            # Quadratic Bezier apex at interior corner p1 keeps the C2 spline
+            # tangent-aligned with both adjacent edges without outward overshoot.
+            q_before = p0 + (1. - blend_frac) * edge
+            q_after = p1 + blend_frac * (pts[i + 2] - p1)
+            apex = 0.25 * q_before + 0.5 * p1 + 0.25 * q_after
+            if float(np.linalg.norm(apex - knots[-1])) > 1e-6:
+                knots.append(apex)
+    if float(np.linalg.norm(pts[-1] - knots[-1])) > 1e-9:
+        knots.append(pts[-1])
+    else:
+        knots[-1] = pts[-1].copy()
+    return np.asarray(knots, dtype=float)
+
+
 class JointTrajectorySegment:
     """C2-smooth continuous multi-waypoint spline streamed without intermediate stops."""
 
-    def __init__(self, knots, speed, *, max_accel=MAX_JOINT_ACCEL,
-                 waypoint_tolerance=HANDOFF_JOINT_TOLERANCE, rest_speed=HANDOFF_SPEED):
+    def __init__(self, knots, speed, *, max_accel=MAX_JOINT_ACCEL, parking=False,
+                 waypoint_tolerance=HANDOFF_JOINT_TOLERANCE, rest_speed=HANDOFF_SPEED,
+                 home_tolerance=HOME_TOLERANCE, parameterization="uniform"):
         from scipy.interpolate import CubicSpline
 
         pts = np.asarray(knots, dtype=float)
         if pts.ndim != 2 or pts.shape[1] != 6 or len(pts) < 2 or not np.isfinite(pts).all():
             raise ValueError("Expected at least two finite 6-joint waypoints")
-        arc = np.linspace(0., 1., len(pts))
         self.start = pts[0].copy()
         self.target = pts[-1].copy()
-        self.spline = CubicSpline(arc, pts, axis=0, bc_type="not-a-knot")
-        # Sample along the actual S-curve to compute exact velocity & acceleration bounds.
-        taus = np.linspace(0., 1., max(300, len(pts) * 4))
-        grid = np.linspace(0., 1., len(taus))
-        dq_du_all = self.spline(grid, 1)
-        max_dq_du = float(np.max(np.abs(dq_du_all)))
-        t_est = max(CONTROL_DT, max_dq_du / speed)
-        self.ramp = float(np.clip(.9 / max(t_est, 1.8), .08, .45))
-        s_vals = np.empty_like(taus)
-        ds_vals = np.empty_like(taus)
-        d2s_vals = np.empty_like(taus)
-        for idx, tau in enumerate(taus):
-            s_vals[idx], ds_vals[idx], d2s_vals[idx] = _scurve(tau, self.ramp)
-        q1 = self.spline(s_vals, 1)
-        q2 = self.spline(s_vals, 2)
-        v_unit = q1 * ds_vals[:, None]
-        a_unit = q1 * d2s_vals[:, None] + q2 * (ds_vals[:, None]**2)
-        t_vel = float(np.max(np.abs(v_unit))) / speed
-        max_a_unit = float(np.max(np.abs(a_unit)))
-        t_acc = float(np.sqrt(max_a_unit / max_accel)) if max_a_unit > 0. else 0.
-        self.duration = max(CONTROL_DT, t_vel, t_acc)
-        self.parking = False
-        self.position_tolerance = waypoint_tolerance
-        self.rest_speed = rest_speed
+        seg_lengths = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+        total_len = float(np.sum(seg_lengths))
+        self.parking = parking
+        self.position_tolerance = home_tolerance if parking else waypoint_tolerance
+        self.rest_speed = HOME_REST_SPEED if parking else rest_speed
+        if total_len <= 1e-12:
+            self.spline = None
+            self.ramp = 0.25
+            self.duration = CONTROL_DT
+            self.peak_velocity = np.zeros(6)
+            self._taus = np.array([0., 1.])
+            self._tail_max_speed = np.array([0., 0.])
+            self._tail_max_accel = np.array([0., 0.])
+        else:
+            if parameterization == "chord":
+                keep = np.r_[True, seg_lengths > 1e-12]
+                pts = pts[keep]
+                seg_lengths = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+                total_len = float(np.sum(seg_lengths))
+                arc = np.r_[0., np.cumsum(seg_lengths)] / total_len
+                arc[-1] = 1.
+            else:
+                arc = np.linspace(0., 1., len(pts))
+            self.spline = CubicSpline(arc, pts, axis=0, bc_type="not-a-knot")
+            # Sample along the actual S-curve to compute exact velocity & acceleration bounds.
+            taus = np.linspace(0., 1., max(300, len(pts) * 4))
+            grid = np.linspace(0., 1., len(taus))
+            dq_du_all = self.spline(grid, 1)
+            max_dq_du = float(np.max(np.abs(dq_du_all)))
+            t_est = max(CONTROL_DT, max_dq_du / speed)
+            self.ramp = float(np.clip(.9 / max(t_est, 1.8), .08, .45))
+            s_vals = np.empty_like(taus)
+            ds_vals = np.empty_like(taus)
+            d2s_vals = np.empty_like(taus)
+            for idx, tau in enumerate(taus):
+                s_vals[idx], ds_vals[idx], d2s_vals[idx] = _scurve(tau, self.ramp)
+            q1 = self.spline(s_vals, 1)
+            q2 = self.spline(s_vals, 2)
+            v_unit = q1 * ds_vals[:, None]
+            a_unit = q1 * d2s_vals[:, None] + q2 * (ds_vals[:, None]**2)
+            t_vel = 1.001 * float(np.max(np.abs(v_unit))) / speed
+            max_a_unit = float(np.max(np.abs(a_unit)))
+            t_acc = float(np.sqrt(1.001 * max_a_unit / max_accel)) if max_a_unit > 0. else 0.
+            self.duration = max(CONTROL_DT, t_vel, t_acc)
+            self.peak_velocity = np.max(np.abs(v_unit), axis=0) / self.duration
+            v_abs = np.max(np.abs(v_unit), axis=1) / self.duration
+            a_abs = np.max(np.abs(a_unit), axis=1) / (self.duration**2)
+            self._taus = taus
+            self._tail_max_speed = np.maximum.accumulate(v_abs[::-1])[::-1]
+            self._tail_max_accel = np.maximum.accumulate(a_abs[::-1])[::-1]
         self.pace = 1.
         self.applied_pace = 0.
         self.limiting_axis = None
-        self.peak_velocity = np.max(np.abs(v_unit), axis=0) / self.duration
         self.reference = self.start.copy()
         self.elapsed = 0.
         self.max_axis_speed = 0.
@@ -735,6 +922,8 @@ class JointTrajectorySegment:
         self.done = False
 
     def _local_velocity(self):
+        if self.spline is None:
+            return np.zeros(6)
         s, ds, _ = _scurve(self.elapsed / self.duration, self.ramp)
         return self.spline(s, 1) * (ds / self.duration)
 
@@ -751,11 +940,16 @@ class JointTrajectorySegment:
         dt *= reference_fraction(q, self.reference, v * dt)
         self.applied_pace = dt / interval if interval > 0 else 0.
         self.elapsed = min(self.duration, self.elapsed + dt)
-        s, _, _ = _scurve(self.elapsed / self.duration, self.ramp)
-        self.reference = self.target.copy() if self.elapsed >= self.duration else np.asarray(self.spline(s), dtype=float)
+        if self.spline is None or self.elapsed >= self.duration:
+            self.reference = self.target.copy()
+        else:
+            s, _, _ = _scurve(self.elapsed / self.duration, self.ramp)
+            self.reference = np.asarray(self.spline(s), dtype=float)
         return self.reference
 
     def derivatives(self):
+        if self.spline is None:
+            return np.zeros(6), np.zeros(6)
         s, ds, d2s = _scurve(self.elapsed / self.duration, self.ramp)
         rate = self.applied_pace / self.duration
         du_dt = ds * rate
@@ -763,6 +957,14 @@ class JointTrajectorySegment:
         q1 = np.asarray(self.spline(s, 1), dtype=float)
         q2 = np.asarray(self.spline(s, 2), dtype=float)
         return q1 * du_dt, q1 * d2u_dt2 + q2 * (du_dt**2)
+
+    def tail_limits(self):
+        """Worst full-pace speed and acceleration remaining along this spline."""
+        if self.spline is None or self.elapsed >= self.duration:
+            return 0., 0.
+        tau = float(np.clip(self.elapsed / self.duration, 0., 1.))
+        idx = min(int(np.searchsorted(self._taus, tau, side="left")), len(self._taus) - 1)
+        return float(self._tail_max_speed[idx]), float(self._tail_max_accel[idx])
 
     def advance(self, interval, stamp, q, velocity):
         self.advance_reference(interval, q)
@@ -774,7 +976,7 @@ class JointTrajectorySegment:
         if self.elapsed >= self.duration and at_target and at_rest:
             if self.settled_since is None:
                 self.settled_since = stamp
-            self.done = stamp - self.settled_since >= CONTROL_DT
+            self.done = stamp - self.settled_since >= (.2 if self.parking else CONTROL_DT)
         else:
             self.settled_since = None
         return self.reference

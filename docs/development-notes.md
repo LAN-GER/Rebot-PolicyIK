@@ -286,7 +286,7 @@ RS 全动力学跟踪在 **250 Hz 固定相位 MIT 发送循环**中运行（路
 
 沿规划路径运动和回零时，每次 MIT 发送都重算五次曲线上的位置参考，并用最近有效的六轴反馈复查限位和碰撞。RS 与 DM 的默认发送频率分别为 250 Hz 和 200 Hz，路径、精调和回零反馈均为 100 Hz，精调修正按 30 Hz 更新。发送延迟或关节跟踪滞后时，参考推进相应放慢。
 
-示例 10 在加载模型后、连接电机前执行一次 Python 全量垃圾回收，以减少首次运动过程中伺服线程长时间停顿的机会。运行期间仍启用自动垃圾回收。
+`PolicyIK.start()` 在启用伺服线程前执行引用计数的 `gc.collect(); gc.freeze()`，并在 `_finish()` / `atexit` 时解冻，避免运行期间 Gen-2 Python 垃圾回收触发 50–180 ms GIL 停顿导致 CAN 反馈超时。
 
 #### 使用辨识参数的 MuJoCo 仿真
 
@@ -320,9 +320,9 @@ SDK 0.4.12 在运动中按每帧编码器反馈调整路径推进速度。关节
 
 位姿示例默认每轴路径上限为 **40°/s**，精调上限为 **5°/s**，回零上限为 **45°/s**。`--max-joint-speed-deg-s 5` 将路径和精调限制在 5°/s，回零仍采用独立的 45°/s 上限。直接调用 SDK 时可用 `PolicyIK(max_joint_speed=math.radians(40), max_fine_speed=math.radians(5), max_home_speed=math.radians(45))` 配置相同的默认速度。
 
-输入 `x y z roll pitch yaw`，位置是基座坐标系中的米，姿态是弧度，采用 Seeed 的 RPY 约定。输入 `x y z` 时，目标姿态取输入时的实测 RPY。RS 的控制点为 `gripper_end`，DM 的控制点为 `end_link`。输入 `state` 查看六个关节角，`end_state` 查看当前 XYZ 和 RPY。可复制当前的六个数作为第一次输入；到位后保持，等待下一目标。
+输入 `x y z roll pitch yaw`，位置是基座坐标系中的米，姿态是弧度，采用 Seeed 的 RPY 约定。输入 `x y z` 时，目标姿态取输入时的实测 RPY。加 `lin` 前缀（`lin x y z [roll pitch yaw]`）走带碰撞校验的笛卡尔直线轨迹（SDK 对应 `arm.move_linear_pose(...)` / `ctrl.move_linear_pose(...)`）。RS 的控制点为 `gripper_end`，DM 的控制点为 `end_link`。输入 `state` 查看六个关节角，`end_state` 查看当前 XYZ 和 RPY。可复制当前的六个数作为第一次输入；到位后保持，等待下一目标。
 
-SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)`。规划器按完整位姿求候选关节角并用 RRT-Connect 检查路径。六维位姿精调和纯位置精调各自调用独立的 PPO 策略。默认要求位置误差不超过 1 mm、旋转误差不超过 1°。到位确认使用上文的编码器位置窗口。示例给每个目标 60 秒，可用 `--timeout` 设置。输入 `q`、`quit`、`exit`，或在交互时按 Ctrl+D 或 Ctrl+C，都会执行安全回零。仅在成功回零并失能后打印完成。回零受阻且六轴可保持时，终端持续保持有力，输入 `q` 重试回零；支撑好后可输入 `disable` 手动失能。
+SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)` 与 `arm.move_linear_pose(x, y, z, roll=None, pitch=None, yaw=None, *, speed=None, step_m=0.005, step_rad=2°, tolerance=0.001, timeout=15., refine=True)`。常规点到点规划优先检测直线无碰撞快速路径，阻挡时回退到 RRT-Connect，并对多段绕障路径做碰撞校验的 C2 样条平滑；六维位姿精调和纯位置精调各自调用独立的 PPO 策略。默认要求位置误差不超过 1 mm、旋转误差不超过 1°。到位确认使用上文的编码器位置窗口。示例给每个目标 60 秒，可用 `--timeout` 设置。输入 `q`、`quit`、`exit`，或在交互时按 Ctrl+D 或 Ctrl+C，都会执行安全回零。仅在成功回零并失能后打印完成。回零受阻且六轴可保持时，终端持续保持有力，输入 `q` 重试回零；支撑好后可输入 `disable` 手动失能。
 
 离线接口测试使用内存电机，可在 CAN 断开时执行。
 
@@ -423,7 +423,16 @@ SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)
 - **阶段 1（离线物理初值，`--offline-only`）**：用 Pinocchio `crba` 在工作空间采样计算各轴等效惯量 `I_eff = M_ii(q) + I_armature`、末端雅可比力臂 `L_i` 与辨识静摩擦 `Fc`，按带宽、抗静摩擦扰动下界及协议阻尼上限自动推导临界阻尼初值 `kp / kd`、推荐频率（RS `250 Hz` / DM `200 Hz`）与保守摩擦前馈比例。
 - **阶段 2A（真机分轴摩擦校验）**：在无碰撞安全姿态下以 `6°/s`、`20°/s` 做双向密集正弦扫动，实测 `tau - g(q)`，按 `0.75 × (Fc_实测 / Fc_模型)`（严格低于方向最小静摩擦 80%）自动给出安全 `friction_scale`，并自动告警 Stribeck 负斜率与重力/走线偏置异常。
 - **阶段 2B（真机闭环安全联动寻优）**：通过 `PolicyIK.set_mit_gains()` / `set_friction_scale()` 在不失能不断连的前提下逐轴运行低速激励（默认 RS `15°/s`、DM `22°/s`），直接基于 **16 位编码器位置残差 `q_meas - q_ref`** 做 `1.5–6 / 6–15 / 15–40 Hz` 末端位置抖动加窗 FFT 打分（摆脱 RS 测速噪声，且仅将高频力矩颤振用作硬安全护栏、不惩罚正常阻尼 `kd`）；试探 `kp` 时按 $\sqrt{k_{p,\text{new}}/k_{p,\text{old}}}$ 同步联动缩放 `kd` 保持阻尼比，并内置 **≥5% 不劣化门控**（未明显优于原配置则保留原值），最终保留注释备份 `.bak` 写回对应配置 YAML。
-- **实机验证结果**：自动调参已在 RS 与 DM 双机型真机闭环通过并写入当前配置——RS 整定为 `kp=[150, 215, 215, 125, 90, 105]`、`kd=[14, 20, 22, 5.5, 5, 4.6]`、`friction_scale=0.45`；DM 整定为 `kp=[165, 360, 325, 75, 70, 32]`、`kd=[12, 12, 12, 4.8, 2.4, 2.0]`、`friction_scale=[0.75, 0.55, 0.85, 0.50, 0.65, 0.70]`。
+- **实机验证结果**：自动调参已在 RS 与 DM 双机型真机闭环通过并写入当前配置——RS 整定为 `kp=[150, 215, 215, 125, 90, 105]`、`kd=[14, 20, 22, 5.5, 5, 4.6]`、`friction_scale=0.45`；DM 整定为 `kp=[165, 360, 325, 75, 70, 32]`、`kd=[12, 12, 12, 4.8, 2.4, 2.0]`、`friction_scale=[0.75, 0.55, 0.85, 0.50, 0.65, 0.70]`（后续真机细调见 [rebotarm_dm.yaml](../config/rebotarm_dm.yaml)）。
+
+### 5. IK 规划、闭环鲁棒性与笛卡尔直线优化
+在完成双机型单 URDF MIT 控制与伺服 GC 冻结后，围绕 IK 规划质量、闭环鲁棒性与实用接口完成了两轮（P0 / P1）系统优化：
+1. **精调停滞自动重接近（P0-1）**：[motion.py](../rebot_policyik_sdk/motion.py) 与 [controller.py](../rebot_policyik_sdk/controller.py) 区分可恢复停滞（`RefinementStalled(recoverable=True)`，如大负载下短暂离开 6 mm 局部区或进展停滞）与不安全输出（`recoverable=False`，如策略步长超限或非有限值）。可恢复停滞时控制器自动向已验证的同一目标关节重新靠近 1 次（计入 `diagnostics["reapproaches"]`），不安全策略输出则立即中止保持。
+2. **DM 负载工况末段提前融合（P0-2）**：在最后 `250 ms` 近静止减速尾段（轴速 `≤ 2°/s`），将融合触发阈值由 `1.5×` 下调至 `1.15×`（`POSE_BLEND_TAIL_ENTRY_RATIO`），使 DM 携带 `150 g` 负载时的静态垂坠无需停下重启即可连续融合（仿真 `reference_restarts: 1 → 0`，单拍速度跳变减半），空载/轻载零误触发。
+3. **齿槽前馈在线错相自保护（P0-3）**：[rs_tracking.py](../rebot_policyik_sdk/rs_tracking.py) 新增 `RipplePhaseGuard` 并接入 RS/DM 反馈环。在近似匀速段（`|v| ∈ [4, 35]°/s`、`|a_ref| ≤ 0.35 rad/s²`）且建模脉动足够大（`rms ≥ 0.08 Nm`、行程 `≥ 20°`）时，联合检验高通力矩与齿槽模型的回归斜率 `α < -0.25` 与皮尔逊相关 `r < -0.45` 持续 `0.40 s`，仅对确认错相的单轴在 `0.15 s` 内平滑衰减关闭并提示重跑示例 13。
+4. **直线快速路径 + 升级数值 IK（P1-1）**：[motion_planner.py](../rebot_policyik_sdk/motion_planner.py) 在 `path_to()` 入口增加直线无碰撞快速通道（首选分支直连无碰时直接跳过 OMPL，`path_to` 耗时降至 `~1.4 ms`）；`solve_ik()` 引入 active-set 限位投影、奇异值自适应 LM 阻尼与回溯线搜索（单次求解 `~0.4 ms`）；`goal_postures()` 在多分支排序中加入最小奇异值 $\sigma_{\min}$ 惩罚，避开病态奇异分支同时保留近距局部早停。
+5. **多段 RRT 绕障 C2 样条平滑（P1-2）**：[motion.py](../rebot_policyik_sdk/motion.py) 新增 `HardwareGeometry.smooth_path()` 与 `JointTrajectorySegment.tail_limits()`。对 `>= 3` 路点的 RRT 绕障路径（含回零绕障）在规划线程上按 `0.30 → 0.16 → 0.08` 生成角点圆弧锚点、使用弦长参数化（`parameterization="chord"`）并逐段做 `edge_valid` 碰撞复核，通过则连续流式滑过中间拐点不降速停车，狭窄通道碰撞时自动回退至分段折线；正弦往返（示例 11/12）与笛卡尔直线继续默认使用均匀参数化（`parameterization="uniform"`），避免往返拐点曲率尖峰。
+6. **碰撞校验的笛卡尔直线接口（P1-3）**：新增 `PolicyIK.move_linear_pose()`、`RebotArmEndPose.move_linear_pose()` 与交互终端 `lin x y z [roll pitch yaw]`。按 `5 mm / 2°` 沿 SE(3) 测地线连续求解 6D IK，在动电机前完整校验限位、分支连续性、逐段碰撞与 C2 样条内部碰撞（并在规划期发生轻微编码器漂移时保留完整已校验直线样条，走短 `start_bridge` 后严格按直线执行），默认 `refine=True` 自动衔接末端 6D PolicyIK 融合与 `< 1 mm / 1°` 闭环确认。
 
 ## 开始训练
 

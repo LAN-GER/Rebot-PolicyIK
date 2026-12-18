@@ -556,6 +556,10 @@ class HardwarePaths(unittest.TestCase):
         q0 = self.q.copy()
         angles = np.linspace(0., 2. * np.pi, 25)
         knots = np.array([q0 + np.array([0.05 * np.sin(a), 0., 0., 0., 0., 0.]) for a in angles])
+        from rebot_policyik_sdk.motion import JointTrajectorySegment
+        # Sinusoidal turnaround must not trigger a chord-length cusp slowdown (>10 s).
+        seg = JointTrajectorySegment(knots, np.deg2rad(30.))
+        self.assertLess(seg.duration, 3.0)
         report = {}
         self.assertTrue(arm.follow_joint_trajectory(knots, speed=np.deg2rad(30.), diagnostics=report))
         self.assertEqual(report["policy_evaluations"], 0)
@@ -721,3 +725,176 @@ class HardwarePaths(unittest.TestCase):
         self.assertEqual(samples[0]["t_s"], -.5)
         self.assertEqual(samples[-1]["t_s"], .5)
         self.assertEqual(samples[100]["torque_nm"][0], 200)
+
+    def test_direct_edge_fast_path_skips_ompl_and_blocked_edge_uses_rrt(self):
+        g = self.arm._geometry
+        planner = g.planner
+        planner.sync()
+        start = self.q.copy()
+        goal_q = start.copy()
+        goal_q[0] += .15
+        self.assertTrue(planner.edge_valid(start, goal_q))
+        with patch("rebot_policyik_sdk.motion_planner.og.RRTConnect",
+                   side_effect=AssertionError("OMPL should not run when direct edge is clear")):
+            direct = planner.path_to(start, [goal_q])
+        self.assertEqual(len(direct), 2)
+        np.testing.assert_allclose(direct[0], start)
+        np.testing.assert_allclose(direct[1], goal_q)
+
+        # Blocked home edge must still fall back to OMPL RRT-Connect.
+        blocked = np.array([1.80752, 1.64755, .25369, -.20045, 1.26156, -1.47582])
+        self.assertFalse(planner.edge_valid(blocked, np.zeros(6)))
+        detour = planner.path_to(blocked, [np.zeros(6)])
+        self.assertIsNotNone(detour)
+        self.assertGreater(len(detour), 2)
+        for a, b in zip(detour, detour[1:]):
+            self.assertTrue(planner.edge_valid(a, b))
+
+    def test_active_limit_ik_converges_from_limit_boundary_within_bounds(self):
+        from rebot_policyik_sdk.motion_planner import rotation_error
+
+        planner = self.arm._geometry.planner
+        planner.sync()
+        target_q = np.array([.25, .85, 1.05, -.20, .35, .10])
+        target_xyz = planner.tcp_at(target_q)
+        target_rot = planner.tcp.xmat.reshape(3, 3).copy()
+        # Seed with J2 and J3 pinned right on their hard lower limits (0.0 rad)
+        # so active-set projection must handle limit-bound joints while converging.
+        seed = target_q.copy()
+        seed[1] = planner.low[1]
+        seed[2] = planner.low[2]
+        sol = planner.solve_ik(seed, target_xyz, target_rot)
+        self.assertIsNotNone(sol)
+        self.assertTrue(planner.in_bounds(sol))
+        pos = planner.tcp_at(sol)
+        self.assertLess(np.linalg.norm(pos - target_xyz), .0002)
+        self.assertLess(np.linalg.norm(rotation_error(target_rot, planner.tcp.xmat.reshape(3, 3))), .002)
+        # Even from the extreme opposite-branch limit corner, multi-seed goal_postures succeeds.
+        postures = planner.goal_postures(planner.low.copy(), target_xyz, target_rot)
+        self.assertGreater(len(postures), 0)
+        self.assertTrue(planner.valid(postures[0]))
+
+    def test_multi_segment_rrt_path_smooths_with_c2_spline_without_interior_stop(self):
+        from rebot_policyik_sdk.motion import ARRIVAL_SPEED, JointTrajectorySegment
+
+        g, policy = self.arm._geometry, self.arm._policy
+        q = np.array([1.80752, 1.64755, .25369, -.20045, 1.26156, -1.47582])
+        path, end = g.plan(q, None, 0.)
+        self.assertGreater(len(path), 2)
+        knots = g.smooth_path(path)
+        self.assertIsNotNone(knots)
+        self.assertTrue(g.verify_spline(knots, parameterization="chord"))
+
+        policy.reset(q)
+        speed = .25
+        motion = PlannedMotion(g, policy, path, speed, None, spline_knots=knots)
+        self.assertIsInstance(motion.segment, JointTrajectorySegment)
+        self.assertEqual(len(motion.waypoints), 1)
+        speeds = []
+        velocity = np.zeros(6)
+        cur = q.copy()
+        for i in range(int(motion.timeout / CONTROL_DT)):
+            motion.advance(CONTROL_DT, i * CONTROL_DT, cur, velocity, None, None)
+            velocity = (policy.reference - cur) / CONTROL_DT
+            self.assertLessEqual(np.max(np.abs(velocity)), speed + 1e-6)
+            cur = policy.reference.copy()
+            self.assertTrue(g.guard.valid(cur))
+            if motion.traversing:
+                speeds.append(float(np.max(np.abs(velocity))))
+            if motion.done:
+                break
+        self.assertTrue(motion.done)
+        np.testing.assert_array_equal(cur, np.zeros(6))
+        # Middle 60% of the smoothed multi-segment detour must glide continuously without stopping.
+        mid = speeds[int(len(speeds) * .2):int(len(speeds) * .8)]
+        self.assertGreater(len(mid), 10)
+        self.assertGreater(min(mid), ARRIVAL_SPEED)
+
+        # If spline interior ever clips a tight margin, smooth_path returns None cleanly.
+        with patch.object(g, "_verify_spline_locked", return_value=False):
+            self.assertIsNone(g.smooth_path(path))
+
+    def test_move_linear_pose_tracks_straight_line_and_rejects_blocked_path(self):
+        from rebot_policyik_sdk.motion_planner import rotation_error
+
+        arm = self.arm
+        g, p = arm._geometry, arm._policy
+        start_xyz = np.array([.30, -.06, .45])
+        end_xyz = np.array([.30, .06, .45])
+        target_rot = np.eye(3)
+        _, q_start = g.plan(np.zeros(6), start_xyz, .001, rotation=target_rot)
+        for motor, angle in zip(self.motors, q_start):
+            motor.pos = motor.reference = float(angle)
+        arm.start()
+        sent_refs = []
+        send = arm._bus.send
+
+        def record(ref, gravity, stamp, **kwargs):
+            send(ref, gravity, stamp, **kwargs)
+            if arm._motion is not None and arm._motion.traversing:
+                sent_refs.append(ref.copy())
+
+        report = {}
+        with patch.object(arm._bus, "send", side_effect=record):
+            self.assertTrue(arm.move_linear_pose(
+                *end_xyz, speed=np.deg2rad(45.), timeout=10., refine=True, diagnostics=report))
+        self.assertGreater(len(sent_refs), 20)
+        self.assertLess(report["position_error_mm"], 1.0)
+        self.assertLess(report["rotation_error_deg"], 1.0)
+
+        # Every streamed TCP sample must lie on the Cartesian line segment and keep orientation.
+        line_vec = end_xyz - start_xyz
+        line_len2 = float(np.dot(line_vec, line_vec))
+        max_dev_m = 0.
+        max_rot_deg = 0.
+        for ref in sent_refs:
+            xyz, rot, _ = p.fk(ref)
+            proj = np.clip(np.dot(xyz - start_xyz, line_vec) / line_len2, 0., 1.)
+            closest = start_xyz + proj * line_vec
+            max_dev_m = max(max_dev_m, float(np.linalg.norm(xyz - closest)))
+            max_rot_deg = max(max_rot_deg, float(np.rad2deg(np.linalg.norm(rotation_error(target_rot, rot)))))
+        self.assertLess(max_dev_m, .0015)
+        self.assertLess(max_rot_deg, .5)
+
+        # refine=False streams smoothly without running PolicyIK PPO evaluations.
+        report_no_refine = {}
+        self.assertTrue(arm.move_linear_pose(
+            *start_xyz, speed=np.deg2rad(60.), timeout=10., refine=False, diagnostics=report_no_refine))
+        self.assertEqual(report_no_refine["policy_evaluations"], 0)
+
+        # A linear path straight through the robot base/column must be rejected before moving.
+        before = [m.reference for m in self.motors]
+        with self.assertRaises(MotionRejected):
+            arm.move_linear_pose(-.30, 0., .15, speed=np.deg2rad(45.), timeout=5.)
+        np.testing.assert_allclose([m.reference for m in self.motors], before)
+
+    def test_linear_install_preserves_verified_spline_when_join_reference_is_rejected(self):
+        arm = self.arm
+        g = arm._geometry
+        start_xyz = np.array([.30, -.05, .45])
+        end_xyz = np.array([.30, .05, .45])
+        rot = np.eye(3)
+        _, q_start = g.plan(np.zeros(6), start_xyz, .001, rotation=rot)
+        knots, _, _ = g.plan_linear(q_start, end_xyz, .001, rot)
+        reference = q_start.copy()
+        reference[0] += .004  # Static offset vs measured start
+        arm._policy.reset(reference)
+        joined = np.vstack([reference, knots[1:]])
+        # Simulate encoder drifting > WAYPOINT_TOLERANCE (0.002 rad) during planning so
+        # _install_path rejects join_reference; it must still keep the verified linear knots.
+        drifted = q_start.copy()
+        drifted[0] += .003
+        arm._previous_q = drifted
+        arm._stamp = monotonic()
+        motion = arm._install_path(
+            list(knots), np.deg2rad(45.), end_xyz,
+            join_reference=reference, rotation=rot,
+            spline_knots=joined, fallback_spline_knots=knots,
+            spline_parameterization="uniform",
+        )
+        self.assertTrue(motion.has_start_bridge)
+        self.assertIsNotNone(motion._spline_knots)
+        np.testing.assert_allclose(motion._spline_knots, knots)
+        self.assertEqual(len(motion.waypoints), 2)
+        np.testing.assert_allclose(motion.waypoints[0], knots[0])
+        np.testing.assert_allclose(motion.waypoints[1], knots[-1])
