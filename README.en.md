@@ -46,16 +46,66 @@ python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
 ```
 
-This offline preflight replay uses recorded RS encoder data. The red line shows simulated tool displacement along the base Z axis toward a 5 mm lift.
+> **Recommended hardware bring-up order:** ① Export and load the calibrated URDF from the upstream dynamics identification pipeline → ② Run **Example 13** (optional single-unit cogging ripple calibration) and **Example 14** (two-stage MIT auto-tuning) for your arm → ③ Run the read-only preflight check, then launch **Examples 10 / 9 / 11 / 12**.
+
+### Dynamics profiles and calibration files
+
+Both hardware profiles load their calibration through `calibration_dir`, using calibrated URDFs exported by the upstream [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) repository. The SDK installs `rebot-dynamics-id` as a runtime feedforward dependency. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
+
+1. Run dynamics identification with [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) and stop any active controller.
+2. Place the **single exported calibrated URDF** (with identified inertial properties and `<dynamics friction>` embedded) into [config/rs_calibration/](config/rs_calibration/) for RS or [config/dm_calibration/](config/dm_calibration/) for DM, replacing the previous file (keep the original export name; meshes, MJCFs, and reports do not need to be copied).
+3. Verify the loaded URDF and control mode offline with `--check-only` before connecting to the motors:
+
+```bash
+# RS (default via config/rebotarm.yaml -> rebotarm_rs.yaml)
+.venv-hardware/bin/python examples/10_policyIK_pose.py --check-only
+
+# DM (loads config/dm_calibration/, MIT control with calibrated dynamics FF)
+.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml --check-only
+```
+
+### Single-unit ripple calibration & MIT auto-tuning (examples 13 & 14)
+
+After loading a new arm's calibrated URDF, calibrate motor-specific parameters before running pose and trajectory demos:
+
+1. **Example 13 (single-unit multi-harmonic cogging calibration, optional/recommended):** Sweeps joints gently in a collision-free posture and writes `<torque_ripple>` tags directly into the calibrated URDF (both RS and DM also run the online `RipplePhaseGuard`).
+2. **Example 14 (two-stage MIT auto-tuner):** Computes physics-based initial gains from the identified URDF and runs guarded closed-loop trials on the arm to tune per-joint `kp / kd` and `friction_scale`, writing back to `config/rebotarm_*.yaml` with a `.bak` backup.
+
+```bash
+# (Optional) Example 13: Single-unit multi-harmonic cogging ripple calibration
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --check-only
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --joints 1 2 3 4 5 6
+# For DM, pass --config rebotarm_dm.yaml
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --check-only
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --joints 1 2 3 4 5 6
+
+# Example 14: Two-stage automatic MIT gain & friction tuner
+# Offline physics-based initial estimate only (add --apply to write initial estimates)
+.venv-hardware/bin/python examples/14_mit_autotune.py --offline-only
+.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --check-only
+# Live hardware auto-tune (--dry-run runs trials without editing YAML; omit --dry-run to back up and save)
+.venv-hardware/bin/python examples/14_mit_autotune.py --dry-run
+.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --dry-run
+```
+
+RS MIT gains (`joints[].kp/kd`) and low-speed smoothness parameters (`friction_scale`, `ki_scale`, `ripple_scale`) live in [rebotarm_rs.yaml](config/rebotarm_rs.yaml) and take effect on restart. RS runs a **250 Hz fixed-phase, send-first MIT loop** to avoid 1 Mbps CAN saturation, with rotor-angle phase-locked `full_dynamic_ripple`. See the full engineering roadmap and hardware measurements in [Development notes & technical roadmap](docs/development-notes.en.md#technical-roadmap-and-hardware-optimization).
+
+### Preflight check and hardware control demos (examples 10–12)
+
+Once the calibrated URDF is loaded and Example 14 tuning is complete, run the read-only preflight check. It samples all six encoders and rehearses a 5 mm lift on simulated motors. The replay below uses recorded RS encoder data; the red line tracks simulated Z displacement.
 
 ![Simulated RS displacement and tool error during the 5 mm lift](docs/assets/shadow-lift.gif)
 
-The read-only preflight samples all six encoders and rehearses a 5 mm lift on simulated motors. The hardware example starts when the check passes.
+When the preflight check passes, launch **Example 10** (6D pose & Cartesian linear control):
 
 ```bash
+# RS (default)
 .venv/bin/python -m rebot_policyik.hardware_shadow \
   --output "runs/shadow-$(date +%Y%m%d-%H%M%S).json" && \
 .venv-hardware/bin/python examples/10_policyIK_pose.py
+
+# DM
+.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml
 ```
 
 - **Enter a goal.** `x y z` keeps the current tool orientation; `x y z roll pitch yaw` sets the complete pose. Prefix with `lin` (`lin x y z [roll pitch yaw]`) for a **collision-checked Cartesian straight-line move** (`arm.move_linear_pose(...)` / `ctrl.move_linear_pose(...)` in the SDK). Use metres and radians. For free tool orientation, use the [position-only example](examples/policyik_xyz.py).
@@ -79,6 +129,17 @@ Sample `--details` output
 已到位，保持位置 / Holding · 6.81 s · 误差 0.30 mm / 0.02° · PPO 48（融合 11）
 ```
 
+**Continuous trajectory demos (examples 11 & 12):** After calibration and pose verification, run Examples 11 and 12 to test continuous six-axis C2 spline tracking and smoothness:
+
+```bash
+# Example 11: Six-axis continuous C2 spline TCP sweep (supports --max-joint-speed-deg-s, --axes, --log-csv)
+.venv-hardware/bin/python examples/11_tcp_6axis_sweep.py --max-joint-speed-deg-s 15 --axes x z --repeats-per-axis 1
+
+# Example 12: Continuous TCP-pivot orientation & cone-orbit demo (RS / DM)
+.venv-hardware/bin/python examples/12_tcp_point_orbit.py
+.venv-hardware/bin/python examples/12_tcp_point_orbit.py --config rebotarm_dm.yaml --max-joint-speed-deg-s 45
+```
+
 [Compare staged and blended control offline](docs/development-notes.en.md#identified-mujoco-simulation) with the identified URDF and a simulated 100 g payload on each arm.
 
 ```bash
@@ -89,57 +150,6 @@ Sample `--details` output
 Each arm carries a simulated 100 g load and moves to `0.3 0.3 0.3` while holding its initial orientation. The left controller waits until the path ends to refine the pose. The right can start during deceleration. In this run, both DM controllers reached the goal in 3.35 s without refinement.
 
 ![Staged and blended pose control on RS and DM with a simulated load](docs/assets/sim-pose.gif)
-
-### Dynamics profiles and calibration files
-
-Both hardware profiles load their calibration through `calibration_dir`, using calibrated URDFs exported by the upstream [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) repository. The SDK installs `rebot-dynamics-id` as a runtime feedforward dependency. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
-
-**PolicyIK pose control (example 10)**
-
-After running dynamics identification with [Parameter-Identification](https://github.com/hopcan/Parameter-Identification), stop the controller and place the **single exported calibrated URDF** (with identified inertial properties and `<dynamics friction>` embedded) into [config/rs_calibration/](config/rs_calibration/) for RS or [config/dm_calibration/](config/dm_calibration/) for DM, replacing the previous file. Keep the original export names. The example loads it at startup. Use `--check-only` or `--verbose` to see the resolved paths and control mode.
-
-```bash
-# RS (default via config/rebotarm.yaml -> rebotarm_rs.yaml)
-.venv-hardware/bin/python examples/10_policyIK_pose.py --check-only
-.venv-hardware/bin/python examples/10_policyIK_pose.py
-
-# DM (loads config/dm_calibration/, MIT control with calibrated gravity FF)
-.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml --check-only
-.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml
-```
-
-Use `--check-only` to load and validate the calibration files offline.
-
-RS MIT gains (`joints[].kp/kd`) and low-speed smoothness parameters (`friction_scale`, `ki_scale`, `ripple_scale`) are configured directly in [rebotarm_rs.yaml](config/rebotarm_rs.yaml) and take effect on restart. RS runs a **250 Hz fixed-phase, send-first MIT loop** to avoid 1 Mbps CAN saturation, with single-unit multi-harmonic cogging feedforward (`full_dynamic_ripple`) phase-locked to the extrapolated rotor angle and an online anti-phase guard (`RipplePhaseGuard`) that smoothly mutes any axis whose encoder zero has shifted and prompts re-running example 13. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
-
-**RS / DM ripple calibration, continuous trajectory & MIT auto-tune demos (examples 11–14)**
-
-```bash
-# Example 13: Single-unit multi-harmonic cogging ripple calibration
-# RS (writes <torque_ripple> tags directly into config/rs_calibration/*.urdf)
-.venv-hardware/bin/python examples/13_ripple_calibrate.py --check-only
-.venv-hardware/bin/python examples/13_ripple_calibrate.py --joints 1 2 3 4 5 6
-
-# DM (writes <torque_ripple> tags directly into config/dm_calibration/*.urdf)
-.venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --check-only
-.venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --joints 1 2 3 4 5 6
-
-# Example 11: Six-axis continuous C2 spline TCP sweep (supports --max-joint-speed-deg-s, --axes, --log-csv)
-.venv-hardware/bin/python examples/11_tcp_6axis_sweep.py --max-joint-speed-deg-s 15 --axes x z --repeats-per-axis 1
-
-# Example 12: Continuous TCP-pivot orientation & cone-orbit demo (RS / DM)
-.venv-hardware/bin/python examples/12_tcp_point_orbit.py
-.venv-hardware/bin/python examples/12_tcp_point_orbit.py --config rebotarm_dm.yaml --max-joint-speed-deg-s 45
-
-# Example 14: Two-stage automatic MIT gain & friction tuner (RS / DM)
-# Offline physics-based initial estimate only (add --apply to write directly)
-.venv-hardware/bin/python examples/14_mit_autotune.py --offline-only
-.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --check-only
-# Live two-stage hardware auto-tune (--dry-run still runs the hardware trials and skips YAML writeback)
-.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --dry-run
-```
-
-See the full engineering roadmap and hardware measurements in [Development notes & technical roadmap](docs/development-notes.en.md#technical-roadmap-and-hardware-optimization).
 
 ### DM MIT control
 

@@ -46,16 +46,66 @@ python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
 ```
 
-下图使用已有的 RS 编码器记录离线回放预检。红线表示模拟末端沿基座 Z 轴的位移，目标为上移 5 mm。
+> **推荐真机上手顺序**：① 导入上游动力学辨识导出的 URDF 并离线校验 → ② 跑 **示例 13**（可选，单机齿槽标定）与 **示例 14**（两阶段 MIT 自动调参）完成本机参数标定 → ③ 跑只读预检后再运行 **示例 10 / 9 / 11 / 12** 等真机控制示例。
+
+### 动力学配置与辨识文件
+
+本工程已统一为**全参数辨识版本**，所有真机配置（[RS 配置](config/rebotarm_rs.yaml) 与 [DM 配置](config/rebotarm_dm.yaml)）均默认通过 `calibration_dir` 加载辨识动力学文件，安装 SDK 时会自动安装 `rebot-dynamics-id` 前馈依赖。上游动力学参数辨识参考 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification)，直接使用其辨识完成后导出的 URDF 即可。
+
+1. 使用 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) 完成本机动力学参数辨识，停止当前控制程序；
+2. 将 **RS** 或 **DM** 导出的**单个辨识 URDF 文件**（辨识惯量、质心与 `<dynamics friction>` 摩擦参数均内嵌于 URDF 中）分别放入 [config/rs_calibration/](config/rs_calibration/) 或 [config/dm_calibration/](config/dm_calibration/)，替换上一份（保留导出文件名即可，模型网格、MJCF 和辨识报告无需复制）；
+3. 用 `--check-only` 在连接电机前离线加载并校验辨识文件与控制模式：
+
+```bash
+# RS（默认，通过 config/rebotarm.yaml 指向 rebotarm_rs.yaml）
+.venv-hardware/bin/python examples/10_policyIK_pose.py --check-only
+
+# DM（加载 config/dm_calibration/，MIT 控制 + 辨识动力学前馈）
+.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml --check-only
+```
+
+### 单机齿槽标定与 MIT 自动调参（示例 13、14）
+
+放入新机械臂的辨识 URDF 后，建议先完成本机标定，再运行后续控制示例：
+
+1. **示例 13（单机多谐波齿槽转矩标定，可选/推荐）**：在无碰撞姿态下慢速双向扫动，直接把每轴 `<torque_ripple>` 系数写入当前辨识 URDF（RS/DM 均内置在线错相自保护 `RipplePhaseGuard`）。
+2. **示例 14（两阶段 MIT 自动调参）**：基于辨识 URDF 自动估算物理初值并在真机闭环寻优每轴 `kp / kd` 与 `friction_scale`，带安全护栏与 `.bak` 备份写回配置 YAML。
+
+```bash
+# （可选）示例 13：RS / DM 六轴单机多谐波齿槽标定
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --check-only
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --joints 1 2 3 4 5 6
+# DM 传入 --config rebotarm_dm.yaml
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --check-only
+.venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --joints 1 2 3 4 5 6
+
+# 示例 14：两阶段 MIT 自动调参（先离线/空跑检查，确认后再正式写回配置）
+# 仅离线物理估算初值（不连真机；加 --apply 可直接写回初值）
+.venv-hardware/bin/python examples/14_mit_autotune.py --offline-only
+.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --check-only
+# 真机两阶段自动调参（--dry-run 执行真机试验但跳过 YAML 写回；去掉 --dry-run 自动备份并写回配置）
+.venv-hardware/bin/python examples/14_mit_autotune.py --dry-run
+.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --dry-run
+```
+
+RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scale`、`ki_scale`、`ripple_scale`）统一在 [RS 配置](config/rebotarm_rs.yaml) 中设置，重启后生效。RS 默认使用 **250 Hz 固定相位发送 + 发送拍优先调度** 以避免 1 Mbps CAN 拥塞，支持 `full_dynamic_ripple` 与转子角锁相。完整的 RS/DM MIT 控制与低速平顺性优化技术路线见 [开发文档与技术路线](docs/development-notes.md#技术路线与真机优化记录)。
+
+### 运行真机预检与控制示例（示例 10–12）
+
+完成辨识 URDF 加载与示例 14 调参后，先运行只读预检：它采集六轴编码器，在模拟电机上预演上移 5 mm。下图使用已有的 RS 编码器记录离线回放预检，红线表示模拟末端沿基座 Z 轴的位移。
 
 ![RS 模拟上移 5 mm 的位移曲线与末端误差](docs/assets/shadow-lift.gif)
 
-先运行只读预检。它采集六轴编码器，在模拟电机上预演上移 5 mm。检查通过后，下列命令会启动真机示例。
+预检通过后即可启动 **示例 10**（六维位姿与直线控制）：
 
 ```bash
+# RS（默认）
 .venv/bin/python -m rebot_policyik.hardware_shadow \
   --output "runs/shadow-$(date +%Y%m%d-%H%M%S).json" && \
 .venv-hardware/bin/python examples/10_policyIK_pose.py
+
+# DM
+.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml
 ```
 
 - **输入目标**　`x y z` 保持当前末端姿态，`x y z roll pitch yaw` 指定完整位姿；加 `lin` 前缀（`lin x y z [roll pitch yaw]`）可沿**带碰撞校验的笛卡尔直线**运动（SDK 对应 `arm.move_linear_pose(...)` / `ctrl.move_linear_pose(...)`）。位置用米，角度用弧度。只控制位置、允许末端自由转向时，使用 [纯位置示例](examples/policyik_xyz.py)。
@@ -79,6 +129,17 @@ python3.10 -m venv .venv-hardware
 已到位，保持位置 / Holding · 6.81 s · 误差 0.30 mm / 0.02° · PPO 48（融合 11）
 ```
 
+**连续轨迹测试示例（示例 11、12）**：完成上述标定和定点验证后，可用示例 11 和 12 观察六轴连续 C2 样条的跟踪与平顺效果：
+
+```bash
+# 示例 11：六轴 TCP 连续 C2 样条往复测试（支持 --max-joint-speed-deg-s、--axes、--log-csv）
+.venv-hardware/bin/python examples/11_tcp_6axis_sweep.py --max-joint-speed-deg-s 15 --axes x z --repeats-per-axis 1
+
+# 示例 12：围绕固定 TCP 定点的连续姿态摆动与圆锥轨道测试（RS / DM 均支持）
+.venv-hardware/bin/python examples/12_tcp_point_orbit.py
+.venv-hardware/bin/python examples/12_tcp_point_orbit.py --config rebotarm_dm.yaml --max-joint-speed-deg-s 45
+```
+
 无需连接机械臂即可用辨识 URDF [对比分阶段精调和连续融合](docs/development-notes.md#使用辨识参数的-mujoco-仿真)。以下命令分别给 RS 和 DM 末端附加 100 g 仿真负载。
 
 ```bash
@@ -89,57 +150,6 @@ python3.10 -m venv .venv-hardware
 两款机械臂各带 100 g 仿真负载，保持初始姿态移向 `0.3 0.3 0.3`。左侧在路径结束后按需精调，右侧允许在减速时开始精调。本次 DM 两侧都直接到位，均耗时 3.35 秒。
 
 ![RS 和 DM 带载位姿控制的分阶段与连续融合对比](docs/assets/sim-pose.gif)
-
-### 动力学配置与辨识文件
-
-本工程已统一为**全参数辨识版本**，所有真机配置（[RS 配置](config/rebotarm_rs.yaml) 与 [DM 配置](config/rebotarm_dm.yaml)）均默认通过 `calibration_dir` 加载辨识动力学文件，安装 SDK 时会自动安装 `rebot-dynamics-id` 前馈依赖。上游动力学参数辨识参考 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification)，直接使用其辨识完成后导出的 URDF 即可。
-
-**PolicyIK 位姿控制（示例 10）**
-
-使用 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) 完成辨识后，停止当前控制程序，将 **RS** 或 **DM** 导出的**单个辨识 URDF 文件**（辨识惯量、质心与 `<dynamics friction>` 摩擦参数均内嵌于 URDF 中）分别放入 [config/rs_calibration/](config/rs_calibration/) 或 [config/dm_calibration/](config/dm_calibration/)，替换上一份。可直接保留导出文件名。程序启动时自动加载标定文件。用 `--check-only` 或 `--verbose` 查看实际路径和控制模式。模型网格、MJCF 和辨识报告无需复制。
-
-```bash
-# RS（默认，通过 config/rebotarm.yaml 指向 rebotarm_rs.yaml）
-.venv-hardware/bin/python examples/10_policyIK_pose.py --check-only
-.venv-hardware/bin/python examples/10_policyIK_pose.py
-
-# DM（加载 config/dm_calibration/，MIT 控制 + 辨识重力前馈）
-.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml --check-only
-.venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml
-```
-
-`--check-only` 会在连接电机前完成加载和离线校验并退出。
-
-RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scale`、`ki_scale`、`ripple_scale`）统一在 [RS 配置](config/rebotarm_rs.yaml) 中设置，重启后生效。RS 默认使用 **250 Hz 固定相位发送 + 发送拍优先调度** 以避免 1 Mbps CAN 拥塞，支持单机多谐波齿槽转矩前馈（`full_dynamic_ripple`）与转子角锁相，并内置在线错相自保护（`RipplePhaseGuard`）：若电机重装或零位偏移导致单轴齿槽明显反相，会自动平滑关闭该轴齿槽补偿并提示重跑示例 13。[RS 配置](config/rebotarm_rs.yaml) · [DM 配置](config/rebotarm_dm.yaml)
-
-**RS / DM 齿槽脉动单机标定、连续运动与自动调参示例（示例 11–14）**
-
-```bash
-# 示例 13：RS / DM 六轴单机多谐波齿槽转矩快速标定
-# RS（直接写入 config/rs_calibration/*.urdf 的 <torque_ripple> 标签）
-.venv-hardware/bin/python examples/13_ripple_calibrate.py --check-only
-.venv-hardware/bin/python examples/13_ripple_calibrate.py --joints 1 2 3 4 5 6
-
-# DM（直接写入 config/dm_calibration/*.urdf 的 <torque_ripple> 标签）
-.venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --check-only
-.venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --joints 1 2 3 4 5 6
-
-# 示例 11：六轴 TCP 连续 C2 样条往复测试（支持 --max-joint-speed-deg-s、--axes、--log-csv）
-.venv-hardware/bin/python examples/11_tcp_6axis_sweep.py --max-joint-speed-deg-s 15 --axes x z --repeats-per-axis 1
-
-# 示例 12：围绕固定 TCP 定点的连续姿态摆动与圆锥轨道测试（RS / DM 均支持）
-.venv-hardware/bin/python examples/12_tcp_point_orbit.py
-.venv-hardware/bin/python examples/12_tcp_point_orbit.py --config rebotarm_dm.yaml --max-joint-speed-deg-s 45
-
-# 示例 14：基于辨识参数的两阶段 MIT 自动调参（支持 RS / DM）
-# 仅离线物理估算初值（不连真机；加 --apply 可直接写回配置）
-.venv-hardware/bin/python examples/14_mit_autotune.py --offline-only
-.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --check-only
-# 真机两阶段自动调参（--dry-run 仍执行真机试验，跳过 YAML 写回）
-.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --dry-run
-```
-
-完整的 RS/DM MIT 控制与低速平顺性优化技术路线见 [开发文档与技术路线](docs/development-notes.md#技术路线与真机优化记录)。
 
 ### DM MIT 控制
 
