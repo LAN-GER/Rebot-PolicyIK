@@ -92,11 +92,11 @@ python3.10 -m venv .venv-hardware
 
 ### 动力学配置与辨识文件
 
-本工程已统一为**全参数辨识版本**，所有真机配置（[RS 配置](config/rebotarm_rs.yaml) 与 [DM 配置](config/rebotarm_dm.yaml)）均默认通过 `calibration_dir` 加载辨识动力学文件，安装 SDK 时会自动安装 `rebot-dynamics-id` 前馈依赖。
+本工程已统一为**全参数辨识版本**，所有真机配置（[RS 配置](config/rebotarm_rs.yaml) 与 [DM 配置](config/rebotarm_dm.yaml)）均默认通过 `calibration_dir` 加载辨识动力学文件，安装 SDK 时会自动安装 `rebot-dynamics-id` 前馈依赖。上游动力学参数辨识参考 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification)，直接使用其辨识完成后导出的 URDF 即可。
 
 **PolicyIK 位姿控制（示例 10）**
 
-每次辨识完成后，停止当前控制程序，将 **RS** 或 **DM** 辨识后的**单个 URDF 文件**（辨识惯量、质心与 `<dynamics friction>` 摩擦参数均内嵌于 URDF 中）分别放入 [config/rs_calibration/](config/rs_calibration/) 或 [config/dm_calibration/](config/dm_calibration/)，替换上一份。可直接保留导出文件名。程序启动时自动加载标定文件。用 `--check-only` 或 `--verbose` 查看实际路径和控制模式。模型网格、MJCF 和辨识报告无需复制。
+使用 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) 完成辨识后，停止当前控制程序，将 **RS** 或 **DM** 导出的**单个辨识 URDF 文件**（辨识惯量、质心与 `<dynamics friction>` 摩擦参数均内嵌于 URDF 中）分别放入 [config/rs_calibration/](config/rs_calibration/) 或 [config/dm_calibration/](config/dm_calibration/)，替换上一份。可直接保留导出文件名。程序启动时自动加载标定文件。用 `--check-only` 或 `--verbose` 查看实际路径和控制模式。模型网格、MJCF 和辨识报告无需复制。
 
 ```bash
 # RS（默认，通过 config/rebotarm.yaml 指向 rebotarm_rs.yaml）

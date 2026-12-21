@@ -92,11 +92,11 @@ Each arm carries a simulated 100 g load and moves to `0.3 0.3 0.3` while holding
 
 ### Dynamics profiles and calibration files
 
-Both hardware profiles load their calibration through `calibration_dir`. The SDK installs `rebot-dynamics-id` as a dependency. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
+Both hardware profiles load their calibration through `calibration_dir`, using calibrated URDFs exported by the upstream [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) repository. The SDK installs `rebot-dynamics-id` as a runtime feedforward dependency. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
 
 **PolicyIK pose control (example 10)**
 
-After identification, stop the controller and place the **single calibrated URDF** (with identified inertial properties and `<dynamics friction>` embedded) into [config/rs_calibration/](config/rs_calibration/) for RS or [config/dm_calibration/](config/dm_calibration/) for DM, replacing the previous file. Keep the original export names. The example loads it at startup. Use `--check-only` or `--verbose` to see the resolved paths and control mode.
+After running dynamics identification with [Parameter-Identification](https://github.com/hopcan/Parameter-Identification), stop the controller and place the **single exported calibrated URDF** (with identified inertial properties and `<dynamics friction>` embedded) into [config/rs_calibration/](config/rs_calibration/) for RS or [config/dm_calibration/](config/dm_calibration/) for DM, replacing the previous file. Keep the original export names. The example loads it at startup. Use `--check-only` or `--verbose` to see the resolved paths and control mode.
 
 ```bash
 # RS (default via config/rebotarm.yaml -> rebotarm_rs.yaml)

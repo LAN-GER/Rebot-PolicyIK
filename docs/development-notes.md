@@ -263,13 +263,13 @@ DM 位姿控制在 J3 实测角位于 `[-3°, +3°]` 时，先检查 `min(J3 实
 
 ### 动力学配置和增益
 
-示例 13 将单机齿槽标定系数直接写入 [RS 辨识 URDF](../config/rs_calibration/ReBot_Arm_RS_identified_rs_20261215_152724.urdf) 或 [DM 辨识 URDF](../config/dm_calibration/reBot-DevArm_identified.urdf) 的 `<torque_ripple>` 标签。首次写回时会在原文件旁生成 `.bak` 备份，Git 会忽略这些本机备份。下文的真机测试数据对应各次试验当时的标定参数。
+RS 与 DM 的辨识 URDF（[RS 辨识 URDF](../config/rs_calibration/ReBot_Arm_RS_identified_rs_20261215_152724.urdf) / [DM 辨识 URDF](../config/dm_calibration/reBot-DevArm_identified.urdf)）由上游动力学参数辨识仓库 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) 辨识完成后导出。示例 13 将单机齿槽标定系数直接写入该 URDF 的 `<torque_ripple>` 标签，首次写回时会在原文件旁生成 `.bak` 备份（Git 自动忽略）。下文的真机测试数据对应各次试验当时的标定参数。
 
 - **RS**　[RS 配置](../config/rebotarm_rs.yaml)统一通过 `calibration_dir: rs_calibration` 加载单一辨识 URDF（内嵌辨识质心/惯量、`<dynamics friction>` 摩擦参数与 `<torque_ripple>` 齿槽参数），并直接配置 MIT 增益与 `friction_scale`、`ki_scale`、`ripple_scale`。示例 10 默认通过 `config/rebotarm.yaml` 选择此配置，`--check-only` 会打印实际文件和解析后的模式，然后离线退出。完整的更新步骤见[快速使用](../README.md#动力学配置与辨识文件)。[RS 配置](../config/rebotarm_rs.yaml) · [辨识 URDF](../config/rs_calibration/ReBot_Arm_RS_identified_rs_20261215_152724.urdf)
 - **DM**　使用 `arm_control_mode: mit` 和 `rate: 200`，从 `calibration_dir: dm_calibration` 加载单一辨识 URDF。质心、惯量、`<dynamics friction>` 摩擦参数与 `<torque_ripple>` 齿槽参数来自该 URDF。启动时先设置 MIT 模式再使能，运行时按控制阶段叠加重力、速度、摩擦、齿槽前馈和主机侧补充阻尼。[DM 配置](../config/rebotarm_dm.yaml) · [辨识 URDF](../config/dm_calibration/reBot-DevArm_identified.urdf)
 - **增益**　RS 和 DM 的 MIT 增益均直接在各自配置的 `joints` 中设置（自定义外层包装配置仍可用 `tracking_gains.kp/kd` 覆盖）。示例 9 的柔顺增益在 `gravity_compensation` 中调整。
 
-随仓库提供的 RS 配置使用 `friction_scale: 0.45`、`ki_scale: 0.2` 和 `ripple_scale: 1.0`，`rs_tracking: auto` 读取当前辨识文件后解析为 `full_dynamic_ripple`。DM 的 `friction_scale` 按 J1–J6 为 `[0.75, 0.55, 0.85, 0.50, 0.65, 0.70]`，`ripple_scale` 为 `1.0`。[RS 配置](../config/rebotarm_rs.yaml) · [DM 配置](../config/rebotarm_dm.yaml)
+随仓库提供的 RS 配置使用 `friction_scale: [0.65, 0.30, 0.65, 0.70, 0.55, 0.40]`、`ki_scale: 0.2` 和 `ripple_scale: 1.0`，`rs_tracking: auto` 读取当前辨识文件后解析为 `full_dynamic_ripple`。DM 的 `friction_scale` 按 J1–J6 为 `[0.90, 0.65, 0.85, 0.50, 0.70, 0.75]`，`ripple_scale` 为 `1.0`。[RS 配置](../config/rebotarm_rs.yaml) · [DM 配置](../config/rebotarm_dm.yaml)
 
 RS 的 `rs_tracking: auto` 根据辨识 URDF 中的 `<torque_ripple>` 标签选择模式：纯物理辨识 URDF 使用 `full_dynamic`（`urdf_rnea` + URDF 摩擦前馈 + 外环积分），包含 `<torque_ripple>` 谐波系数时使用 `full_dynamic_ripple`（支持每轴多个 `<harmonic order="..." cos_nm="..." sin_nm="..."/>`）。本机偏置和谐波适用于辨识时的机械臂及编码器零位，可用 [13_ripple_calibrate.py](../examples/13_ripple_calibrate.py) 按单机现场快速标定并直接写回 URDF。配置同时提供 `friction_scale`（摩擦前馈缩放，支持标量或 6 轴数组）、`ki_scale`（外环积分缩放）和 `ripple_scale`（齿槽前馈缩放）；若只需使用物理参数，可显式设置 `rs_tracking: full_dynamic` 或 `ripple_scale: 0.0`。同一目录留多份 URDF、缺失 URDF 或配置缺少 `calibration_dir` 时，加载会报错。
 

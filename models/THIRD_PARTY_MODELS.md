@@ -4,9 +4,9 @@ RS 和 DM 的运动学 URDF、外观和碰撞 STL 均取自 Seeed 官方提交 `
 
 Each profile selects a kinematic URDF for forward kinematics and the Pinocchio baseline. The STL files match the pinned Seeed revision. Mesh paths are relative to the packaged URDF directory. When loading geometry with Pinocchio, pass that directory in `package_dirs`. [RS URDF](rs/b601_rs.urdf) · [DM URDF](dm/b601_dm.urdf)
 
-RS 的实测辨识模型位于 [config/rs_calibration](../config/rs_calibration/)，DM 的实测辨识模型位于 [config/dm_calibration](../config/dm_calibration/)。[上游动力学辨识参考](https://github.com/pioneer-yolo-12/rebot-dynamics-id/tree/50fda2f058c8c3f3d53c931daa6e83d718d00906/robots) · [许可证](LICENSE-rebot-dynamics-id)
+RS 的实测辨识 URDF 位于 [config/rs_calibration](../config/rs_calibration/)，DM 的实测辨识 URDF 位于 [config/dm_calibration](../config/dm_calibration/)，均由上游动力学参数辨识仓库 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) 辨识完成后导出（运行时前馈依赖 `rebot-dynamics-id`，见[许可证](LICENSE-rebot-dynamics-id)）。
 
-RS 初始配对的 `joint_dynamics.yaml` 取自参考工程提交 `986ecf0451dd8511c6681bc5d5f4d5644fb75034` 中的 `results/id_rs/calibrated/rs_joint_dynamics.yaml`。其中偏置及 126/140 阶谐波参数对应当时标定机台的电机零位。
+The calibrated RS and DM URDFs under [config/rs_calibration](../config/rs_calibration/) and [config/dm_calibration](../config/dm_calibration/) are exported from the upstream dynamics identification pipeline [hopcan/Parameter-Identification](https://github.com/hopcan/Parameter-Identification) (runtime feedforward uses `rebot-dynamics-id`; see [license](LICENSE-rebot-dynamics-id)).
 
 ## B601-RS
 
