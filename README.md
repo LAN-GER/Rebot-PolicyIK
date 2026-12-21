@@ -220,4 +220,54 @@ from rebot_policyik_sdk.controllers import RebotArmEndPose
 
 ![RS 和 DM 在四秒 XYZ 评估回合中的轨迹和位置误差](docs/assets/eval-xyz.gif)
 
+## 项目结构
+
+```text
+rebot-PolicyIK/
+├── config/                     # 机械臂选型与真机配置（均默认加载参数辨识文件）
+│   ├── rebotarm.yaml           # 默认型号选择（指向 RS 或 DM 配置）
+│   ├── rebotarm_rs.yaml        # B601-RS 250 Hz MIT 增益与动力学前馈配置
+│   ├── rebotarm_dm.yaml        # B601-DM 200 Hz MIT 增益与动力学前馈配置
+│   ├── rs_calibration/         # RS 单文件辨识 URDF（含惯量、摩擦与齿槽参数）
+│   └── dm_calibration/         # DM 单文件辨识 URDF（含惯量、摩擦与齿槽参数）
+├── examples/                   # 真机运行、标定与自动调参示例
+│   ├── 9_gravity_compensation.py   # 示例 9：MIT 重力补偿手动拖动
+│   ├── 10_policyIK_pose.py         # 示例 10：6D 位姿与笛卡尔直线（lin）控制
+│   ├── 11_tcp_6axis_sweep.py       # 示例 11：六轴 TCP 连续 C2 样条往复测试
+│   ├── 12_tcp_point_orbit.py       # 示例 12：围绕固定 TCP 定点连续摆动/圆锥轨道
+│   ├── 13_ripple_calibrate.py      # 示例 13：RS / DM 单机多谐波齿槽转矩标定
+│   ├── 14_mit_autotune.py          # 示例 14：两阶段自动 MIT 增益与摩擦调参
+│   └── policyik_xyz.py             # 自由姿态纯 XYZ 位置控制示例
+├── rebot_policyik_sdk/         # 独立可安装的真机控制 SDK（pip install -e）
+│   ├── controller.py           # 250/200 Hz 固定相位发送优先 MIT 主控循环
+│   ├── motion.py               # C2 S 曲线 / 样条规划、末端融合与碰撞安全护栏
+│   ├── motion_planner.py       # 数值 IK、直线快速通道与 OMPL RRT-Connect 避障
+│   ├── policy.py / pose_io.py  # TorchScript 策略加载、6D 残差推理与 RNEA 动力学接口
+│   ├── rs_bus.py               # RS（SocketCAN）/ DM（串口桥）MIT 通信与反馈校验
+│   ├── rs_tracking.py          # URDF 摩擦/齿槽加载、RS 跟踪与在线错相自保护
+│   ├── mit_autotune.py         # 两阶段离线物理估算与闭环寻优核心库
+│   └── actuator.py / controllers.py  # Seeed 示例 7 兼容接口封装
+├── rebot_policyik/             # 离线训练、评估与 MuJoCo 仿真包（Python 3.12）
+│   ├── train_pose.py           # 六维位姿局部 PPO 策略训练与 TorchScript 导出
+│   ├── train.py / evaluate.py  # 纯位置 XYZ PPO 策略训练、并行采样与评估
+│   ├── sim_xyz.py / sim_pose.py    # 交互式 XYZ 仿真与辨识动力学带载对比仿真
+│   ├── compare.py / live_compare.py # Pinocchio IK 与 PolicyIK 离线/实时对比
+│   └── hardware_shadow.py / sdk_shadow_plant.py # 只读真机预检与 MuJoCo 影子电机模型
+├── models/                     # RS / DM 的 URDF、MuJoCo 碰撞网格及预训练 PPO 权重
+│   ├── rs/                     # B601-RS 模型与权重（*_pose.pt、*_ppo.zip 等）
+│   ├── dm/                     # B601-DM 模型与权重（*_pose.pt、*_ppo.zip 等）
+│   └── THIRD_PARTY_MODELS.md   # 模型来源与许可说明
+├── docs/                       # 中英文开发文档、基准数据与演示动图
+│   ├── development-notes.md    # 中文开发记录、技术路线与实验结果
+│   ├── development-notes.en.md # English development notes & roadmap
+│   ├── pose-comparison.csv     # 位姿控制 24 组离线仿真基准对比数据
+│   └── assets/                 # README 使用的仿真与评估动图
+├── tests/                      # 离线单元测试与回归验证套件（硬件 SDK + 仿真）
+├── tools/                      # 离线碰撞 MJCF 构建脚本（换模/换夹爪时重建模型用）
+│   ├── build_dm_model.py       # 从 DM URDF/网格生成共享训练与规划 MJCF
+│   └── build_sdk_collision.py  # 从 RS 网格生成带夹爪包络的 SDK 独立碰撞 MJCF
+├── compare-ik.sh               # 一键启动 Pinocchio 与 PolicyIK 实时对比脚本
+└── pyproject.toml              # 仿真与训练环境依赖配置（uv 管理）
+```
+
 [开发记录与实验结果](docs/development-notes.md) · [模型来源](models/THIRD_PARTY_MODELS.md)

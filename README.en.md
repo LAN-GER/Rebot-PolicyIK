@@ -220,4 +220,54 @@ The bundled XYZ policies each run one episode with seed `10005`. Each model samp
 
 ![Tool paths and position errors in a four-second XYZ evaluation episode for RS and DM](docs/assets/eval-xyz.gif)
 
+## Repository structure
+
+```text
+rebot-PolicyIK/
+├── config/                     # Arm selector and calibrated hardware profiles
+│   ├── rebotarm.yaml           # Active arm selector (RS or DM profile)
+│   ├── rebotarm_rs.yaml        # B601-RS 250 Hz MIT gains & dynamics FF profile
+│   ├── rebotarm_dm.yaml        # B601-DM 200 Hz MIT gains & dynamics FF profile
+│   ├── rs_calibration/         # Single calibrated RS URDF (inertia, friction, ripple)
+│   └── dm_calibration/         # Single calibrated DM URDF (inertia, friction, ripple)
+├── examples/                   # Hardware demos, calibration & auto-tuning scripts
+│   ├── 9_gravity_compensation.py   # Example 9: MIT gravity-compensated hand guiding
+│   ├── 10_policyIK_pose.py         # Example 10: 6D pose & Cartesian linear (lin) control
+│   ├── 11_tcp_6axis_sweep.py       # Example 11: Six-axis continuous C2 spline TCP sweep
+│   ├── 12_tcp_point_orbit.py       # Example 12: Continuous TCP-pivot orientation & cone orbit
+│   ├── 13_ripple_calibrate.py      # Example 13: RS / DM single-unit cogging ripple calibration
+│   ├── 14_mit_autotune.py          # Example 14: Two-stage automatic MIT gain & friction tuner
+│   └── policyik_xyz.py             # Free-orientation XYZ position control example
+├── rebot_policyik_sdk/         # Standalone hardware control SDK (pip install -e)
+│   ├── controller.py           # 250/200 Hz fixed-phase, send-first MIT control loop
+│   ├── motion.py               # C2 S-curve / spline streaming, tail blending & safety guards
+│   ├── motion_planner.py       # Numerical IK, direct-edge fast path & OMPL RRT-Connect
+│   ├── policy.py / pose_io.py  # TorchScript actors, 6D refinement & RNEA dynamics interface
+│   ├── rs_bus.py               # RS (SocketCAN) / DM (serial bridge) MIT transport & checks
+│   ├── rs_tracking.py          # URDF friction/ripple loaders, RS tracking & phase guard
+│   ├── mit_autotune.py         # Two-stage offline physics estimator & closed-loop tuner
+│   └── actuator.py / controllers.py  # Seeed example 7 compatibility wrappers
+├── rebot_policyik/             # Offline training, evaluation & MuJoCo simulation (Python 3.12)
+│   ├── train_pose.py           # 6D local pose PPO training & TorchScript export
+│   ├── train.py / evaluate.py  # Position-only XYZ PPO training, parallel rollout & eval
+│   ├── sim_xyz.py / sim_pose.py    # Interactive XYZ sim & calibrated loaded-pose benchmark
+│   ├── compare.py / live_compare.py # Pinocchio IK vs PolicyIK offline/live comparison
+│   └── hardware_shadow.py / sdk_shadow_plant.py # Read-only preflight & MuJoCo shadow plant
+├── models/                     # RS / DM URDFs, collision meshes & bundled PPO weights
+│   ├── rs/                     # B601-RS models & weights (*_pose.pt, *_ppo.zip, etc.)
+│   ├── dm/                     # B601-DM models & weights (*_pose.pt, *_ppo.zip, etc.)
+│   └── THIRD_PARTY_MODELS.md   # Model provenance and licenses
+├── docs/                       # Bilingual dev notes, benchmark CSV & demo GIFs
+│   ├── development-notes.md    # Chinese development notes, roadmap & measurements
+│   ├── development-notes.en.md # English development notes, roadmap & measurements
+│   ├── pose-comparison.csv     # 24-run offline pose-control benchmark table
+│   └── assets/                 # Simulation and evaluation GIFs used in README
+├── tests/                      # Offline unit & regression test suite (SDK + simulation)
+├── tools/                      # Offline MJCF collision builders (for mesh/gripper updates)
+│   ├── build_dm_model.py       # Build shared DM training/planning MJCF from URDF/meshes
+│   └── build_sdk_collision.py  # Build standalone RS SDK collision MJCF with gripper sweep
+├── compare-ik.sh               # Launcher for live Pinocchio vs PolicyIK comparison
+└── pyproject.toml              # Training & simulation environment dependencies (uv)
+```
+
 [Development notes and experiment results](docs/development-notes.en.md) · [Model provenance](models/THIRD_PARTY_MODELS.md)
