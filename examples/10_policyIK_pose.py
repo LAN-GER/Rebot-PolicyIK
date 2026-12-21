@@ -51,9 +51,9 @@ def main(argv=None):
         if config.rs_tracking:
             print(f"RS · {config.rs_tracking} · {config.rate} Hz", flush=True)
         elif arm.policy._policy.urdf_ripple is not None:
-            print(f"{config.arm.upper()} · MIT (calibrated gravity + ripple) · {config.rate} Hz", flush=True)
+            print(f"{config.arm.upper()} · MIT (calibrated RNEA + ripple) · {config.rate} Hz", flush=True)
         else:
-            print(f"{config.arm.upper()} · MIT (calibrated gravity) · {config.rate} Hz", flush=True)
+            print(f"{config.arm.upper()} · MIT (calibrated RNEA) · {config.rate} Hz", flush=True)
         if args.check_only:
             return 0
         print_device(arm.policy)

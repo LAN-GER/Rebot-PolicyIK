@@ -416,14 +416,21 @@ SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)
 | --- | --- | --- | --- | --- | --- |
 | `v2` | 初始 MIT + 速度前馈（`kd=5.0`，CAD URDF） | `0.501` / `0.559 mm` | `0.610` / `0.635 mm` | `0.479` / `0.535 mm` | `0.066 mm` |
 | `v8` | 辨识 URDF + 200 Hz 锁相 + 主机补充阻尼 + 轻积分 | `0.294` / `0.346 mm` | `0.358` / `0.369 mm` | `0.270` / `0.339 mm` | `0.019 mm` |
-| **`v9`（定版）** | **+ 分轴 Stribeck 摩擦前馈 + J2/J3/J4 刚度提升** | **`0.244` / `0.301 mm`** | **`0.261` / `0.273 mm`** | **`0.243` / `0.303 mm`** | **`0.015 mm`** |
+| **`v9`（阶段定版）** | + 分轴 Stribeck 摩擦前馈 + J2/J3/J4 刚度提升 | `0.244` / `0.301 mm` | `0.261` / `0.273 mm` | `0.243` / `0.303 mm` | `0.015 mm` |
+| **`v3`（当前最优）** | **+ 200 Hz `urdf_rnea` + 低速 Stribeck 峰补偿 + 18 ms 阻尼 LPF + 速度自适应延迟扣除积分 + 高阻尼比增益** | **纯物理 `0.256 mm`** | **纯物理 `0.213 mm`（峰 `0.62 mm`）** | **纯物理 `0.254 mm`** | **`0.026 mm`** |
+
+6. **点到点 C2 S 曲线减速、统一 MIT 精调时序与静摩擦连续过渡**：
+   - **彻底统一 RS/DM 上层精调时序**：移除旧 `POS_VEL` 时代遗留的 `DM_POSE_RESPONSE_TIME`、`DM_POSE_SETTLE_TIME` 及 `self._dm_pose` 特判，并修复 [motion.py](../rebot_policyik_sdk/motion.py) 融合后精调一直被乘以 `POSE_BLEND_RESPONSE_FACTOR`（半速）的问题（改为仅 `traversing` 期间放缓，路径结束即恢复全速 `FINE_RESPONSE_TIME = 0.30 s`）；同时在最后 `100 ms` 且轴速 `≤ 1°/s` 时收紧融合阈值至 `1.0×`（`POSE_BLEND_FINAL_WINDOW`）。
+   - **长行程 C2 S 曲线**：[motion.py](../rebot_policyik_sdk/motion.py) 对长行程点到点 `JointSegment`（`> 8.6°`、非回零）在相同速度与加速度上限（`1.4 rad/s²`）下改用 `_scurve` C2 梯形加减速，将 DM-4340P 在 `< 8°/s` 低速黏滑区的停留时间减半（`0.50 s → 0.24 s`）。
+   - **低速静摩擦预载、阻尼降噪与 JIT 预热**：[controller.py](../rebot_policyik_sdk/controller.py) 引入速度自适应静态积分（巡航温和，低速收紧死区至 `0.02°`、提升 `DM_KI_STATIC` 与 `DM_I_LIMIT` 且到位后保持不泄放）、点到点低速被动误差导向静摩擦预载（`5.3 Hz` 低通 + `0.023°` 死区，严格 `< Fc`）与 `fine_streaming` 连续 Stribeck（退出时 `40 ms` 平滑淡出），将 `FRICTION_ACCEL_LEAD` 限定于连续扫频，将 `DM_DAMPING_VEL_LPF_TAU` 调至 `18 ms`（压低 21–25 Hz 速度量化力矩毛刺 > 65%）；[policy.py](../rebot_policyik_sdk/policy.py) 初始化时对 `pose_actor` 做空推理预热消除首次融合 `14 ms` 卡顿。
+   - **实机验证（DM `0.3 0.3 0.3`）**：耗时 `5.85 s → 4.30 s`，PPO 精调次数 `34 → 17`，交接单拍力矩跳变 `1.002 Nm → 0.193 Nm`（`-81%`），到位误差 `0.63 mm / 0.04°`；仿真 `150 g` 负载即可直接 `PPO 0` 一次到位。
 
 ### 4. 基于辨识参数的两阶段 MIT 自动调参（示例 14）
-为方便用户在替换自己机械臂的参数辨识文件后自动找到最优 MIT 参数，新增 [mit_autotune.py](../rebot_policyik_sdk/mit_autotune.py) 与 [14_mit_autotune.py](../examples/14_mit_autotune.py)：
-- **阶段 1（离线物理初值，`--offline-only`）**：用 Pinocchio `crba` 在工作空间采样计算各轴等效惯量 `I_eff = M_ii(q) + I_armature`、末端雅可比力臂 `L_i` 与辨识静摩擦 `Fc`，按带宽、抗静摩擦扰动下界及协议阻尼上限自动推导临界阻尼初值 `kp / kd`、推荐频率（RS `250 Hz` / DM `200 Hz`）与保守摩擦前馈比例。
-- **阶段 2A（真机分轴摩擦校验）**：在无碰撞安全姿态下以 `6°/s`、`20°/s` 做双向密集正弦扫动，实测 `tau - g(q)`，按 `0.75 × (Fc_实测 / Fc_模型)`（严格低于方向最小静摩擦 80%）自动给出安全 `friction_scale`，并自动告警 Stribeck 负斜率与重力/走线偏置异常。
-- **阶段 2B（真机闭环安全联动寻优）**：通过 `PolicyIK.set_mit_gains()` / `set_friction_scale()` 在不失能不断连的前提下逐轴运行低速激励（默认 RS `15°/s`、DM `22°/s`），直接基于 **16 位编码器位置残差 `q_meas - q_ref`** 做 `1.5–6 / 6–15 / 15–40 Hz` 末端位置抖动加窗 FFT 打分（摆脱 RS 测速噪声，且仅将高频力矩颤振用作硬安全护栏、不惩罚正常阻尼 `kd`）；试探 `kp` 时按 $\sqrt{k_{p,\text{new}}/k_{p,\text{old}}}$ 同步联动缩放 `kd` 保持阻尼比，并内置 **≥5% 不劣化门控**（未明显优于原配置则保留原值），最终保留注释备份 `.bak` 写回对应配置 YAML。
-- **实机验证结果**：自动调参已在 RS 与 DM 双机型真机闭环通过并写入当前配置——RS 整定为 `kp=[150, 215, 215, 125, 90, 105]`、`kd=[14, 20, 22, 5.5, 5, 4.6]`、`friction_scale=0.45`；DM 整定为 `kp=[165, 360, 325, 75, 70, 32]`、`kd=[12, 12, 12, 4.8, 2.4, 2.0]`、`friction_scale=[0.75, 0.55, 0.85, 0.50, 0.65, 0.70]`（后续真机细调见 [rebotarm_dm.yaml](../config/rebotarm_dm.yaml)）。
+为方便用户在替换自己机械臂的参数辨识文件后自动找到最优 MIT 参数（RS 与 DM 均直接落入最优平滑区间），新增 [mit_autotune.py](../rebot_policyik_sdk/mit_autotune.py) 与 [14_mit_autotune.py](../examples/14_mit_autotune.py)：
+- **阶段 1（离线物理初值，`--offline-only`）**：用 Pinocchio `crba` 在工作空间采样计算各轴等效惯量 `I_eff = M_ii(q) + I_armature`、末端雅可比力臂 `L_i` 与辨识静摩擦 `Fc`，按带宽、抗静摩擦扰动下界、40:1 减速器 Stribeck 阻尼裕度及物理阻尼比安全包络 `[min_zeta, max_zeta]`（防止重负载大臂欠阻尼共振及小惯量 4310 腕部过阻尼颤振）自动推导初始 `kp / kd`、推荐频率（RS `250 Hz` / DM `200 Hz`）与保守摩擦前馈比例。
+- **阶段 2A（真机分轴摩擦校验）**：在无碰撞安全姿态下以 `6°/s`、`20°/s` 做双向密集正弦扫动，实测 `tau - g(q)`，自动识别 Stribeck 负斜率摩擦并给出安全 `friction_scale`（常规轴低于高速动摩擦 80%，检测到强 Stribeck 时提高至贴近低速黏滑区的 `0.90` 并输出推荐 Stribeck 增益），同时告警重力/走线偏置异常。
+- **阶段 2B（真机双速闭环安全寻优）**：通过 `PolicyIK.set_mit_gains()` / `set_friction_scale()` 在不失能不断连的前提下逐轴寻优，对 J1–J3 主轴默认叠加**低速（DM `6°/s`、RS `8°/s`，直击 Stribeck 黏滑与低速齿槽）+ 中速（DM `22°/s`、RS `15°/s`）双速复合打分**（`--single-speed` 可切回单速）；在 `[min_zeta, max_zeta]` 阻尼比包络内对 `kp` 与 `kd` 做对称双向搜索，基于 **16 位编码器位置残差 `q_meas - q_ref`** 做 `1.5–6 / 6–15 / 15–40 Hz` 加窗 FFT 打分，同时对 DM-4310 小惯量电机启用 `10–35 Hz` 速度颤振护栏（RS 仍免疫测速噪声），并内置 **≥5% 不劣化门控**，最终保留注释备份 `.bak` 写回对应配置 YAML。
+- **实机验证结果**：自动调参已在 RS 与 DM 双机型真机闭环通过，并对 DM `4340P` 搜索包络收紧为 `kp_max=260, kd_max=15.0, min_zeta=0.68` 防止大臂单轴过调——当前配置 RS 为 `kp=[150, 215, 215, 125, 130, 105]`、`kd=[14, 20, 22, 5.5, 6.5, 4.6]`、`friction_scale=[0.65, 0.30, 0.65, 0.70, 0.55, 0.40]`；DM 为 `kp=[195, 230, 240, 68, 50, 52]`、`kd=[13, 14, 14.5, 4.5, 2.0, 2.2]`、`friction_scale=[0.90, 0.65, 0.85, 0.50, 0.70, 0.75]`（见 [rebotarm_rs.yaml](../config/rebotarm_rs.yaml) 与 [rebotarm_dm.yaml](../config/rebotarm_dm.yaml)）。
 
 ### 5. IK 规划、闭环鲁棒性与笛卡尔直线优化
 在完成双机型单 URDF MIT 控制与伺服 GC 冻结后，围绕 IK 规划质量、闭环鲁棒性与实用接口完成了两轮（P0 / P1）系统优化：

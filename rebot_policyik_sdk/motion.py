@@ -7,7 +7,7 @@ import mujoco
 import numpy as np
 
 from .motion_planner import EDGE_RESOLUTION, JointPlanner, ROTATION_WEIGHT, rotation_error
-from .pose_io import DM_POSE_RESPONSE_TIME, FINE_RESPONSE_TIME, POSE_STEP
+from .pose_io import FINE_RESPONSE_TIME, POSE_STEP
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, reference_step_limit
 from .workspace import workspace_excludes
 
@@ -18,11 +18,11 @@ FINE_MAX_ACCEL = np.deg2rad(30.)
 FINE_HOLD_RATIO = .70  # stop correcting inside this fraction of tolerance
 FINE_HOLD_GRACE = .20  # cap the extra time spent seeking the inner band
 FINE_REGION = .006  # metres, also applied to the weighted rotation error
-DM_POSE_SETTLE_TIME = .25  # allow the drives to finish following the final path reference
 POSE_BLEND_TIME = .25
 POSE_BLEND_ENTRY_RATIO = 1.5  # ignore small temporary tracking lag while the path is moving
 POSE_BLEND_TAIL_ENTRY_RATIO = 1.15  # near rest in the last 250 ms, persistent sag will not clear on its own
 POSE_BLEND_TAIL_WINDOW = .25
+POSE_BLEND_FINAL_WINDOW = .10  # final 100 ms at <= 1 deg/s: dynamic lag is gone, blend any >1x static sag
 POSE_BLEND_RESPONSE_FACTOR = 2.  # the drives are still closing part of the error
 POSE_BLEND_WINDOW = .40  # seconds of nominal travel at the end of the last edge
 ORIENTATION_TOLERANCE = np.deg2rad(1.)
@@ -38,15 +38,26 @@ HOME_SETTLE_TIMEOUT = 3.  # seconds holding the final zero reference
 REFERENCE_LEAD = .04  # rad; pace new references, never trip or disable on encoder lag
 QUINTIC_AMAX = 5.773502691896258  # peak |s''(u)| of 10u^3 - 15u^4 + 6u^5
 MAX_JOINT_ACCEL = 1.4  # rad/s^2 (~80 deg/s^2); keeps starts and stops smooth at high speeds
+SCURVE_MIN_TRAVEL = .15  # rad (~8.6 deg); use C2 S-curve on longer moves to avoid slow stick-slip tails
+
+
+def _segment_profile(start, target, speed, homing):
+    """Return ``(duration, scurve_ramp_or_None)`` honoring ``speed`` and ``MAX_JOINT_ACCEL``."""
+    delta = float(np.max(np.abs(target - start)))
+    if not homing and delta > SCURVE_MIN_TRAVEL:
+        t_ramp = 1.875 * speed / MAX_JOINT_ACCEL
+        if delta > speed * t_ramp:
+            duration = max(CONTROL_DT, delta / speed + t_ramp)
+            return duration, float(np.clip(t_ramp / duration, 1e-3, .5))
+    factor = 2. if homing else 1.875
+    t_vel = factor * delta / speed
+    t_acc = float(np.sqrt(QUINTIC_AMAX * delta / MAX_JOINT_ACCEL)) if delta > 0. else 0.
+    return max(CONTROL_DT, t_vel, t_acc), None
 
 
 def segment_duration(start, target, speed, homing):
     # Seeed safe_home ramps for twice the longest joint travel / max_vel.
-    delta = float(np.max(np.abs(target - start)))
-    factor = 2. if homing else 1.875
-    t_vel = factor * delta / speed
-    t_acc = float(np.sqrt(QUINTIC_AMAX * delta / MAX_JOINT_ACCEL)) if delta > 0. else 0.
-    return max(CONTROL_DT, t_vel, t_acc)
+    return _segment_profile(start, target, speed, homing)[0]
 
 
 def _axis_fractions(q, previous, step):
@@ -275,11 +286,12 @@ class JointSegment:
         self.rest_speed = HOME_REST_SPEED if parking else rest_speed
         self.parking = parking
         self.position_tolerance = home_tolerance if parking else waypoint_tolerance
-        self.duration = segment_duration(reference, self.target, speed, homing or parking)
+        self.duration, self._scurve_ramp = _segment_profile(reference, self.target, speed, homing or parking)
         self.pace = 1.
         self.applied_pace = 0.
         self.limiting_axis = None
-        self.peak_velocity = 1.875 * (self.target - self.start) / self.duration
+        peak_factor = (1. / (1. - self._scurve_ramp)) if self._scurve_ramp is not None else 1.875
+        self.peak_velocity = peak_factor * (self.target - self.start) / self.duration
         self.reference = self.start
         self.elapsed = 0.
         self.max_axis_speed = 0.
@@ -300,15 +312,22 @@ class JointSegment:
         dt *= reference_fraction(q, self.reference, self.peak_velocity * dt)
         self.applied_pace = dt / interval if interval > 0 else 0.
         self.elapsed = min(self.duration, self.elapsed + dt)
-        remaining = 1. - self.elapsed / self.duration
-        scale = remaining**3 * (10. - 15. * remaining + 6. * remaining**2)
-        self.reference = self.target + (self.start - self.target) * scale
+        if self._scurve_ramp is not None:
+            s, _, _ = _scurve(self.elapsed / self.duration, self._scurve_ramp)
+            self.reference = self.start + (self.target - self.start) * s
+        else:
+            remaining = 1. - self.elapsed / self.duration
+            scale = remaining**3 * (10. - 15. * remaining + 6. * remaining**2)
+            self.reference = self.target + (self.start - self.target) * scale
         return self.reference
 
     def derivatives(self):
         u = self.elapsed / self.duration
         rate = self.applied_pace / self.duration
         delta = self.target - self.start
+        if self._scurve_ramp is not None:
+            _, ds, d2s = _scurve(u, self._scurve_ramp)
+            return delta * (ds * rate), delta * (d2s * rate**2)
         return (delta * (30 * u**2 * (1 - u)**2 * rate),
                 delta * (60 * u * (1 - u) * (1 - 2*u) * rate**2))
 
@@ -316,6 +335,13 @@ class JointSegment:
         """Worst full-pace speed and acceleration remaining after peak speed."""
         u = self.elapsed / self.duration
         travel = np.max(np.abs(self.target - self.start))
+        if self._scurve_ramp is not None:
+            r = self._scurve_ramp
+            _, ds, _ = _scurve(u, r)
+            vc = 1. / (1. - r)
+            x = .5 if u <= 1. - .5 * r else max(0., (1. - u) / r)
+            dh = 30. * x**2 * (1. - x)**2
+            return travel * ds / self.duration, travel * (vc / r) * dh / self.duration**2
         peak = max(u, .5 + np.sqrt(3.) / 6.)
         return (travel * 30 * u**2 * (1 - u)**2 / self.duration,
                 travel * 60 * peak * (1 - peak) * (2 * peak - 1) / self.duration**2)
@@ -420,13 +446,11 @@ class PlannedMotion:
         self.fine = self.done = False
         self.ramp = _FineRamp()
         self._fine_since = self._next_policy = None
-        self._dm_pose = rotation is not None and policy.config.arm == "dm"
         self._blend_enabled = rotation is not None and pose_blend and goal is not None
         self._blend_ready_since = None
         self._blend_weight = 0.
         self.blend_updates = 0
         self.blend_lead = None
-        self._final_ref_since = None
         self._in_tolerance_since = None
         self._settling = False
         self.waypoints = list(path)
@@ -635,10 +659,12 @@ class PlannedMotion:
         # Near rest in the last 250 ms, dynamic lag has faded so a smaller persistent error
         # (> 1.15x tolerance) indicates static load sag that should blend without restarting.
         remaining = seg.duration - seg.elapsed
+        peak_speed = max(speed, float(np.max(np.abs(velocity))))
         if self.blend_updates:
             threshold = 1.
-        elif (remaining <= POSE_BLEND_TAIL_WINDOW
-              and max(speed, float(np.max(np.abs(velocity)))) <= .5 * HANDOFF_SPEED):
+        elif remaining <= POSE_BLEND_FINAL_WINDOW and peak_speed <= .25 * HANDOFF_SPEED:
+            threshold = 1.
+        elif remaining <= POSE_BLEND_TAIL_WINDOW and peak_speed <= .5 * HANDOFF_SPEED:
             threshold = POSE_BLEND_TAIL_ENTRY_RATIO
         else:
             threshold = POSE_BLEND_ENTRY_RATIO
@@ -656,7 +682,7 @@ class PlannedMotion:
                       translation, angular, goal_error, self.speed - speed, MAX_JOINT_ACCEL - accel)
 
     def _blend_gain(self, stamp, goal_error):
-        blend_time = POSE_BLEND_TIME if self._dm_pose or self.blend_updates or self.traversing else FINE_BLEND_TIME
+        blend_time = POSE_BLEND_TIME if self.blend_updates or self.traversing else FINE_BLEND_TIME
         blend = _quintic(min(1., (stamp - self._fine_since) / blend_time))
         if self.blend_updates or self.traversing:
             # Rate-limit the spatial weight even when encoder quantization changes it abruptly.
@@ -693,8 +719,8 @@ class PlannedMotion:
         bound = fine_speed * dt
         guard.guard.tcp_at(q)
         jac = guard.guard.task_jacobian(angular is not None)
-        response = DM_POSE_RESPONSE_TIME if self._dm_pose else FINE_RESPONSE_TIME
-        if self.blend_updates or self.traversing:
+        response = FINE_RESPONSE_TIME
+        if self.traversing:
             response *= POSE_BLEND_RESPONSE_FACTOR
         share = dt / response
         if angular is None:
@@ -754,8 +780,6 @@ class PlannedMotion:
         previous = policy.reference.copy()
         last_reference_sent = (self.goal is not None and self.index == len(self.waypoints) - 1
                                and self.segment.elapsed >= self.segment.duration)
-        if last_reference_sent and (self._final_ref_since is None or interval > 2 * CONTROL_DT):
-            self._final_ref_since = stamp
         if (self.fine or last_reference_sent) and self._hold_goal(
                 interval, stamp, q, velocity, position, rotation, tolerance):
             return
@@ -775,10 +799,6 @@ class PlannedMotion:
             return
         candidate = self.segment.advance(interval, stamp, q, velocity)
         guard.check_step(q, previous, candidate, velocity)
-        # The unblended route retains its original settling interval.
-        if (self._dm_pose and last_reference_sent and
-                stamp - self._final_ref_since < DM_POSE_SETTLE_TIME):
-            self.segment.done = False
         policy.reference = candidate
         # The first optional bridge slews the previous command to the
         # measured planning origin. It isn't a physical waypoint to reacquire.

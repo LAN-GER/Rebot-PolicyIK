@@ -1,18 +1,20 @@
 """B601-RS / B601-DM 两阶段辨识参数 MIT 自动调参工具。
 
 阶段 1（纯离线物理初值，`--offline-only` 可独立运行）：
-  根据辨识 URDF（+ RS 关节动力学 YAML）与电机型号规格，自动计算等效惯量 I_eff、
-  末端雅可比力臂、库仑摩擦抗扰下界与临界阻尼比，生成零风险初始 kp / kd、friction_scale 与锁相频率。
+  根据单辨识 URDF 与电机型号规格，自动计算等效惯量 I_eff、末端雅可比力臂、
+  库仑摩擦抗扰下界与临界阻尼比（含 Stribeck 阻尼裕度与阻尼比上下界保护），
+  生成零风险初始 kp / kd、friction_scale 与锁相频率。
 
 阶段 2（真机安全闭环寻优，默认连机执行）：
   2A. 分轴双向多速摩擦校验：实测每轴真实库仑/Stribeck 摩擦与重力偏置，
-      自动计算安全且贴近上限的 friction_scale，并检测走线拉扯或负载偏差；
-  2B. 分轴解耦安全坐标寻优：在无碰撞安全姿态下逐轴运行短时 C2 样条激励，
-      按多频段末端抖动（1.5–6 / 6–15 / 15–40 Hz）+ 跟踪误差 + 高频力矩颤振综合打分，
-      带实时超速/高频颤振硬护栏，寻优完成后自动备份并写回对应配置文件。
+      自动计算安全且贴近上限的 friction_scale，并检测走线拉扯、Stribeck 负斜率或负载偏差；
+  2B. 分轴解耦双速闭环寻优：在无碰撞安全姿态下逐轴运行低速（防 Stribeck 黏滑/齿槽）+
+      中速（动态刚度与共振）双速 C2 样条激励，在物理阻尼比 [min_zeta, max_zeta] 窗口内对称寻优，
+      按多频段末端抖动（1.5–6 / 6–15 / 15–40 Hz）+ 小惯量高频速度颤振护栏综合打分，
+      寻优完成后自动备份并写回对应配置文件。
 """
 
-from math import radians
+from math import radians, sqrt
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic, sleep
@@ -28,6 +30,7 @@ from rebot_policyik_sdk.mit_autotune import (
     MOTOR_SPECS,
     analyze_friction_sweep,
     check_trial_safety_sample,
+    combine_trial_metrics,
     estimate_initial_mit,
     evaluate_trial_telemetry,
     plan_kd_candidates,
@@ -199,7 +202,9 @@ def _parse_args():
     p.add_argument("--skip-friction", action="store_true", help="跳过阶段 2A 真机摩擦校验")
     p.add_argument("--skip-gains", action="store_true", help="跳过阶段 2B 真机 kp/kd 闭环寻优")
     p.add_argument("--speed-deg-s", type=float, default=None,
-                   help="阶段 2B 激励扫动速度 °/s（默认 RS=15°/s, DM=22°/s，范围 10–45）")
+                   help="阶段 2B 中速激励扫动速度 °/s（默认 RS=15°/s, DM=22°/s，范围 10–45）")
+    p.add_argument("--single-speed", action="store_true",
+                   help="阶段 2B 仅用单速激励（默认对 J1–J3 同时叠加低速 Stribeck/齿槽激励）")
     p.add_argument("--dry-run", action="store_true", help="仅运行并打印结果，不写回 YAML 文件")
     p.add_argument("--apply", action="store_true",
                    help="配合 --offline-only 时将离线估算结果写回 YAML（真机模式默认写回，除非 --dry-run）")
@@ -258,13 +263,10 @@ def _main():
     kd_cur = [float(j.kd) for j in cfg.joints]
     kp_work = [kp_cur[i] if (args.from_current or i not in selected) else est.kp[i] for i in range(6)]
     kd_work = [kd_cur[i] if (args.from_current or i not in selected) else est.kd[i] for i in range(6)]
-    if cfg.arm == "dm":
-        if isinstance(cfg.friction_scale, tuple):
-            fscale_work = list(cfg.friction_scale)
-        else:
-            fscale_work = [float(cfg.friction_scale)] * 6
+    if isinstance(cfg.friction_scale, tuple):
+        fscale_work = list(cfg.friction_scale)
     else:
-        fscale_work = float(cfg.friction_scale)
+        fscale_work = [float(cfg.friction_scale)] * 6
 
     dyn_model = pin.buildModelFromUrdf(str(cfg.gravity_urdf))
     dyn_data = dyn_model.createData()
@@ -287,7 +289,7 @@ def _main():
         nonlocal fscale_work
         if not args.skip_friction:
             print("\n=== 阶段 2A：真机分轴摩擦与阻力校验 / Stage 2A Live Friction Check ===")
-            dm_scales = list(fscale_work) if cfg.arm == "dm" else [float(fscale_work)] * 6
+            axis_scales = list(fscale_work)
             for j_idx in selected:
                 amp_rad = radians(preset["friction_amp_deg"][j_idx])
                 spec = MOTOR_SPECS[cfg.joints[j_idx].model]
@@ -317,7 +319,7 @@ def _main():
                 friction_results[j_idx] = fit
                 all_warnings.extend(fit.warnings)
                 if fit.valid:
-                    dm_scales[j_idx] = fit.recommended_scale
+                    axis_scales[j_idx] = fit.recommended_scale
                     print(
                         f"  J{j_idx + 1}: Fc_meas={fit.fc_mean:.3f} Nm (slow={fit.fc_slow:.2f}, fast={fit.fc_fast:.2f}) "
                         f"bias={fit.bias_nm:+.2f} Nm · URDF_Fc={est.joints[j_idx].fc_model:.3f} -> scale={fit.recommended_scale:.2f}"
@@ -325,19 +327,15 @@ def _main():
                 else:
                     print(f"  J{j_idx + 1}: 摩擦回归无效，保持原比例")
 
-            if cfg.arm == "dm":
-                fscale_work = dm_scales
-                policy.set_friction_scale(fscale_work)
-            else:
-                valid_scales = [friction_results[j].recommended_scale for j in selected if friction_results[j].valid and friction_results[j].recommended_scale > 0]
-                if valid_scales:
-                    fscale_work = round(min(0.45, float(np.median(valid_scales))), 2)
-                    policy.set_friction_scale(fscale_work)
+            fscale_work = axis_scales
+            policy.set_friction_scale(fscale_work)
             print(f"已应用新摩擦前馈比例 / Active friction_scale: {fscale_work}")
 
         # ---- Stage 2B: Per-Axis Closed-Loop Safe Gain Search ----
         if not args.skip_gains:
-            print(f"\n=== 阶段 2B：真机闭环 MIT 增益自动寻优 / Stage 2B Closed-Loop MIT Search ({args.speed_deg_s:.0f}°/s) ===")
+            slow_deg_s = 8.0 if cfg.arm == "rs" else 6.0
+            mode_tag = f"{args.speed_deg_s:.0f}°/s" if args.single_speed else f"J1–J3 双速 {slow_deg_s:.0f}+{args.speed_deg_s:.0f}°/s / J4–J6 {args.speed_deg_s:.0f}°/s"
+            print(f"\n=== 阶段 2B：真机闭环 MIT 增益自动寻优 / Stage 2B Closed-Loop MIT Search ({mode_tag}) ===")
             policy.set_mit_gains(kp_work, kd_work)
             sleep(0.15)
             for j_idx in selected:
@@ -345,8 +343,15 @@ def _main():
                 spec = MOTOR_SPECS[joint.model]
                 jest = est.joints[j_idx]
                 amp_rad = radians(preset["gain_amp_deg"][j_idx])
-                pts = _make_single_axis_sweep(q_anchor, j_idx, amp_rad, cycles=1)
-                spd_rad = radians(args.speed_deg_s)
+                pts_med = _make_single_axis_sweep(q_anchor, j_idx, amp_rad, cycles=1)
+                spd_med = radians(args.speed_deg_s)
+                use_dual = (not args.single_speed) and (j_idx < 3)
+                if use_dual:
+                    pts_slow = _make_single_axis_sweep(q_anchor, j_idx, radians(min(6.0, preset["gain_amp_deg"][j_idx])), cycles=1)
+                    spd_slow = radians(slow_deg_s)
+
+                def _zeta(kp_v, kd_v):
+                    return kd_v / (2.0 * sqrt(max(kp_v * jest.inertia_eff, 1e-6)))
 
                 def _eval_pair(kp_try, kd_try, baseline=None):
                     kp_trial = list(kp_work)
@@ -355,34 +360,41 @@ def _main():
                     kd_trial[j_idx] = float(kd_try)
                     policy.set_mit_gains(kp_trial, kd_trial)
                     sleep(0.10)
-                    ok, ts, qr, qm, dq, tau, abort = _record_sweep(
-                        policy, pts, speed_rad_s=spd_rad, j_idx=j_idx,
-                        effort_limit=spec.effort_limit, monitor_safety=True,
-                    )
-                    if abort or not ok:
-                        # Immediately restore safe working gains
-                        policy.set_mit_gains(kp_work, kd_work)
-                        reason = abort or "轨迹未完成"
-                        return evaluate_trial_telemetry(
-                            [], [], [], [], [], jest.lever_m, j_idx, joint.model,
+                    runs = [(pts_slow, spd_slow), (pts_med, spd_med)] if use_dual else [(pts_med, spd_med)]
+                    sub_metrics = []
+                    for pts_i, spd_i in runs:
+                        ok, ts, qr, qm, dq, tau, abort = _record_sweep(
+                            policy, pts_i, speed_rad_s=spd_i, j_idx=j_idx,
+                            effort_limit=spec.effort_limit, monitor_safety=True,
+                        )
+                        if abort or not ok:
+                            policy.set_mit_gains(kp_work, kd_work)
+                            reason = abort or "轨迹未完成"
+                            return evaluate_trial_telemetry(
+                                [], [], [], [], [], jest.lever_m, j_idx, joint.model,
+                                kp=kp_try, kd=kd_try, baseline=baseline,
+                            ), False, reason
+                        m_i = evaluate_trial_telemetry(
+                            ts, qr, qm, dq, tau, jest.lever_m, j_idx, joint.model,
                             kp=kp_try, kd=kd_try, baseline=baseline,
-                        ), False, reason
-                    m = evaluate_trial_telemetry(
-                        ts, qr, qm, dq, tau, jest.lever_m, j_idx, joint.model,
-                        kp=kp_try, kd=kd_try, baseline=baseline,
-                    )
+                        )
+                        sub_metrics.append(m_i)
+                        if not m_i.safe:
+                            policy.set_mit_gains(kp_work, kd_work)
+                            return m_i, False, m_i.safety_reason
+                    m = combine_trial_metrics(sub_metrics, weights=[0.55, 0.45]) if len(sub_metrics) == 2 else sub_metrics[0]
                     return m, m.safe, m.safety_reason
 
-                print(f"\n[J{j_idx + 1}/6 · {joint.model}] 评估当前参数 kp={kp_cur[j_idx]:.1f}, kd={kd_cur[j_idx]:.1f} 与起点 kp={kp_work[j_idx]:.1f}, kd={kd_work[j_idx]:.1f}...")
+                print(f"\n[J{j_idx + 1}/6 · {joint.model}] 评估当前参数 kp={kp_cur[j_idx]:.1f}, kd={kd_cur[j_idx]:.1f} (ζ={_zeta(kp_cur[j_idx], kd_cur[j_idx]):.2f}) 与起点 kp={kp_work[j_idx]:.1f}, kd={kd_work[j_idx]:.1f} (ζ={_zeta(kp_work[j_idx], kd_work[j_idx]):.2f})...")
                 cur_m, cur_ok, cur_why = _eval_pair(kp_cur[j_idx], kd_cur[j_idx], baseline=None)
                 if cur_ok:
-                    print(f"  cur   kp={cur_m.kp:5.1f} kd={cur_m.kd:4.1f} | tcp={cur_m.tcp_total_mm:.3f}mm (lo={cur_m.tcp_lo_mm:.3f} mid={cur_m.tcp_mid_mm:.3f} hi={cur_m.tcp_hi_mm:.3f}) err={cur_m.track_rms_deg:.2f}° cost={cur_m.cost:.3f}")
+                    print(f"  cur   kp={cur_m.kp:5.1f} kd={cur_m.kd:4.1f} ζ={_zeta(cur_m.kp, cur_m.kd):.2f} | tcp={cur_m.tcp_total_mm:.3f}mm (lo={cur_m.tcp_lo_mm:.3f} mid={cur_m.tcp_mid_mm:.3f} hi={cur_m.tcp_hi_mm:.3f}) err={cur_m.track_rms_deg:.2f}° cost={cur_m.cost:.3f}")
                 if abs(kp_work[j_idx] - kp_cur[j_idx]) < 1e-3 and abs(kd_work[j_idx] - kd_cur[j_idx]) < 1e-3:
                     base_m, base_ok, base_why = cur_m, cur_ok, cur_why
                 else:
                     base_m, base_ok, base_why = _eval_pair(kp_work[j_idx], kd_work[j_idx], baseline=cur_m if cur_ok else None)
                     if base_ok:
-                        print(f"  est   kp={base_m.kp:5.1f} kd={base_m.kd:4.1f} | tcp={base_m.tcp_total_mm:.3f}mm (lo={base_m.tcp_lo_mm:.3f} mid={base_m.tcp_mid_mm:.3f} hi={base_m.tcp_hi_mm:.3f}) err={base_m.track_rms_deg:.2f}° cost={base_m.cost:.3f}")
+                        print(f"  est   kp={base_m.kp:5.1f} kd={base_m.kd:4.1f} ζ={_zeta(base_m.kp, base_m.kd):.2f} | tcp={base_m.tcp_total_mm:.3f}mm (lo={base_m.tcp_lo_mm:.3f} mid={base_m.tcp_mid_mm:.3f} hi={base_m.tcp_hi_mm:.3f}) err={base_m.track_rms_deg:.2f}° cost={base_m.cost:.3f}")
                 if not base_ok and not cur_ok:
                     print(f"  [跳过/Skip] 基线试探失败: {base_why}")
                     all_warnings.append(f"{joint.name}: 基线试探失败 ({base_why})，保留原增益")
@@ -393,20 +405,22 @@ def _main():
                 ref_m = cur_m if (cur_ok and (not base_ok or cur_m.cost <= base_m.cost)) else base_m
                 best_m = ref_m
 
-                # Phase 1: coupled (kp, kd) search keeping damping ratio ζ invariant while probing kp
-                kp_lows, kp_highs = plan_kp_candidates(best_m.kp, joint.model)
+                # Phase 1: symmetric coupled (kp, kd) search respecting [min_zeta, max_zeta]
+                kp_lows, kp_highs = plan_kp_candidates(best_m.kp, joint.model, inertia_eff=jest.inertia_eff)
                 for kp_try in kp_lows:
-                    kd_try = scale_kd_for_kp(best_m.kd, best_m.kp, kp_try, joint.model)
+                    kd_try = scale_kd_for_kp(best_m.kd, best_m.kp, kp_try, joint.model, inertia_eff=jest.inertia_eff)
                     m, ok, why = _eval_pair(kp_try, kd_try, baseline=ref_m)
                     tag = "✓" if (ok and m.cost < best_m.cost) else ("!" if not ok else "·")
-                    print(f"  kp-   kp={kp_try:5.1f} kd={kd_try:4.1f} | tcp={m.tcp_total_mm:.3f}mm (lo={m.tcp_lo_mm:.3f} mid={m.tcp_mid_mm:.3f} hi={m.tcp_hi_mm:.3f}) err={m.track_rms_deg:.2f}° cost={m.cost:.3f} {tag} {why}")
+                    print(f"  kp-   kp={kp_try:5.1f} kd={kd_try:4.1f} ζ={_zeta(kp_try, kd_try):.2f} | tcp={m.tcp_total_mm:.3f}mm (lo={m.tcp_lo_mm:.3f} mid={m.tcp_mid_mm:.3f} hi={m.tcp_hi_mm:.3f}) err={m.track_rms_deg:.2f}° cost={m.cost:.3f} {tag} {why}")
                     if ok and m.cost < best_m.cost:
                         best_m = m
+                    elif not ok:
+                        break
                 for kp_try in kp_highs:
-                    kd_try = scale_kd_for_kp(best_m.kd, best_m.kp, kp_try, joint.model)
+                    kd_try = scale_kd_for_kp(best_m.kd, best_m.kp, kp_try, joint.model, inertia_eff=jest.inertia_eff)
                     m, ok, why = _eval_pair(kp_try, kd_try, baseline=ref_m)
                     tag = "✓" if (ok and m.cost < best_m.cost) else ("!" if not ok else "·")
-                    print(f"  kp+   kp={kp_try:5.1f} kd={kd_try:4.1f} | tcp={m.tcp_total_mm:.3f}mm (lo={m.tcp_lo_mm:.3f} mid={m.tcp_mid_mm:.3f} hi={m.tcp_hi_mm:.3f}) err={m.track_rms_deg:.2f}° cost={m.cost:.3f} {tag} {why}")
+                    print(f"  kp+   kp={kp_try:5.1f} kd={kd_try:4.1f} ζ={_zeta(kp_try, kd_try):.2f} | tcp={m.tcp_total_mm:.3f}mm (lo={m.tcp_lo_mm:.3f} mid={m.tcp_mid_mm:.3f} hi={m.tcp_hi_mm:.3f}) err={m.track_rms_deg:.2f}° cost={m.cost:.3f} {tag} {why}")
                     if not ok:
                         break  # Hit stability ceiling — do not probe higher kp
                     if m.cost < best_m.cost:
@@ -415,18 +429,18 @@ def _main():
                         break
 
                 kp_work[j_idx] = best_m.kp
-                # Phase 2: pure kd coordinate search around best kp (without tau_chatter bias)
+                # Phase 2: pure kd coordinate search inside [min_zeta, max_zeta]
                 kd_lows, kd_highs = plan_kd_candidates(best_m.kd, best_m.kp, jest.inertia_eff, joint.model)
                 for kd_try in kd_lows:
                     m, ok, why = _eval_pair(best_m.kp, kd_try, baseline=ref_m)
                     tag = "✓" if (ok and m.cost < best_m.cost) else ("!" if not ok else "·")
-                    print(f"  kd-   kp={best_m.kp:5.1f} kd={kd_try:4.1f} | tcp={m.tcp_total_mm:.3f}mm (lo={m.tcp_lo_mm:.3f} mid={m.tcp_mid_mm:.3f} hi={m.tcp_hi_mm:.3f}) err={m.track_rms_deg:.2f}° cost={m.cost:.3f} {tag} {why}")
+                    print(f"  kd-   kp={best_m.kp:5.1f} kd={kd_try:4.1f} ζ={_zeta(best_m.kp, kd_try):.2f} | tcp={m.tcp_total_mm:.3f}mm (lo={m.tcp_lo_mm:.3f} mid={m.tcp_mid_mm:.3f} hi={m.tcp_hi_mm:.3f}) err={m.track_rms_deg:.2f}° cost={m.cost:.3f} {tag} {why}")
                     if ok and m.cost < best_m.cost:
                         best_m = m
                 for kd_try in kd_highs:
                     m, ok, why = _eval_pair(best_m.kp, kd_try, baseline=ref_m)
                     tag = "✓" if (ok and m.cost < best_m.cost) else ("!" if not ok else "·")
-                    print(f"  kd+   kp={best_m.kp:5.1f} kd={kd_try:4.1f} | tcp={m.tcp_total_mm:.3f}mm (lo={m.tcp_lo_mm:.3f} mid={m.tcp_mid_mm:.3f} hi={m.tcp_hi_mm:.3f}) err={m.track_rms_deg:.2f}° cost={m.cost:.3f} {tag} {why}")
+                    print(f"  kd+   kp={best_m.kp:5.1f} kd={kd_try:4.1f} ζ={_zeta(best_m.kp, kd_try):.2f} | tcp={m.tcp_total_mm:.3f}mm (lo={m.tcp_lo_mm:.3f} mid={m.tcp_mid_mm:.3f} hi={m.tcp_hi_mm:.3f}) err={m.track_rms_deg:.2f}° cost={m.cost:.3f} {tag} {why}")
                     if not ok:
                         break  # Hit high-freq chatter ceiling — stop probing higher kd
                     if m.cost < best_m.cost:

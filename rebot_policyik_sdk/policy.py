@@ -35,6 +35,9 @@ class JointPolicy:
                         rotation_weight=ROTATION_WEIGHT, pose_step=POSE_STEP, pose_scale=POSE_SCALE)
         if any(pose_setup.get(k) != v for k, v in expected.items()):
             raise ValueError("Incompatible 6D PolicyIK pose actor metadata")
+        # Warm up TorchScript JIT outside the 200–250 Hz servo thread so first blend/fine inference never stalls.
+        with torch.inference_mode():
+            self.pose_actor(torch.zeros(1, POSE_INPUTS, dtype=torch.float32))
         self.train_low, self.train_high = six(setup["low"]), six(setup["high"])
         self.model = pin.buildModelFromUrdf(str(config.urdf))
         self.frame = config.frame
@@ -67,7 +70,7 @@ class JointPolicy:
                                            ki_scale=config.ki_scale, ripple_scale=config.ripple_scale)
             else:
                 from .rs_tracking import load_urdf_ripple
-                self.feedforward = FeedforwardCompensator(mode="urdf_gravity", urdf_path=config.gravity_urdf)
+                self.feedforward = FeedforwardCompensator(mode="urdf_rnea", urdf_path=config.gravity_urdf)
                 self.urdf_ripple = load_urdf_ripple(config.gravity_urdf, ripple_scale=config.ripple_scale)
             model = self.feedforward.model
             if model.nq != 6 or list(model.names)[1:] != JOINTS:
@@ -171,16 +174,25 @@ class JointPolicy:
         limits = self.model.effortLimit[:6]
         return np.clip(tau, -limits, limits)
 
+    def dynamic_torque(self, q, reference, velocity, acceleration):
+        """Full URDF RNEA (gravity + Coriolis + link inertia) feedforward torque (N·m)."""
+        if not self.use_gravity_feedforward or self.feedforward is None:
+            return np.zeros(6)
+        tau = six(self.feedforward.compute(six(q), six(reference), six(velocity), six(acceleration)))
+        limits = self.model.effortLimit[:6]
+        return np.clip(tau, -limits, limits)
+
     def urdf_ripple_torque(self, q_rotor):
         if self.urdf_ripple is None:
             return np.zeros(6)
         return six(self.urdf_ripple.torque(six(q_rotor)))
 
-    def urdf_friction_torque(self, velocity):
+    def urdf_friction_torque(self, velocity, *, acceleration=None, stribeck_boost=None):
         if self.feedforward is None:
             return np.zeros(6)
         from .rs_tracking import urdf_friction_torque
-        return urdf_friction_torque(self.feedforward.model, six(velocity), self.config.friction_scale)
+        return urdf_friction_torque(self.feedforward.model, six(velocity), self.config.friction_scale,
+                                    acceleration=acceleration, stribeck_boost=stribeck_boost)
 
     def gravity(self, q):
         if not self.use_gravity_feedforward:

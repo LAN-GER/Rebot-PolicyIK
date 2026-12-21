@@ -5,7 +5,6 @@ import numpy as np
 from .servo_io import CONTROL_DT
 
 FINE_RESPONSE_TIME = .30
-DM_POSE_RESPONSE_TIME = .60
 POSE_FORMAT = "policyik-pose-v1"
 POSE_INPUTS = 60
 POSE_STEP = .003125  # radians per normalized action at 30 Hz

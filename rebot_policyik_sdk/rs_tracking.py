@@ -116,8 +116,12 @@ class RipplePhaseGuard:
         return newly_muted
 
 
-def urdf_friction_torque(model, velocity, friction_scale):
-    """Smooth Stribeck-free Coulomb + viscous friction feedforward from URDF <dynamics> tags."""
+FRICTION_ACCEL_LEAD = .025  # s; smoothly pre-loads Coulomb breakaway friction across reversals
+STRIBECK_VEL = .12  # rad/s (~6.9 deg/s); transition speed of DM 40:1 gearbox Stribeck hump
+
+
+def urdf_friction_torque(model, velocity, friction_scale, *, acceleration=None, stribeck_boost=None):
+    """Smooth Coulomb + optional Stribeck + viscous friction feedforward from URDF <dynamics> tags."""
     scale = np.asarray(friction_scale, dtype=float)
     if not np.any(scale > 0.):
         return np.zeros(6)
@@ -126,8 +130,12 @@ def urdf_friction_torque(model, velocity, friction_scale):
     if not (np.any(fc > 0.) or np.any(fv > 0.)):
         return np.zeros(6)
     v = np.asarray(velocity, dtype=float)
+    v_eff = v if acceleration is None else (v + FRICTION_ACCEL_LEAD * np.asarray(acceleration, dtype=float))
+    if stribeck_boost is not None:
+        boost = np.asarray(stribeck_boost, dtype=float)
+        fc = fc * (1. + boost * np.exp(-(v / STRIBECK_VEL) ** 2))
     # Smooth tanh transition (0.04 rad/s ≈ 2.3 deg/s) pre-loads slow-speed friction cleanly.
-    return scale * (fc * np.tanh(v / .04) + fv * v)
+    return scale * (fc * np.tanh(v_eff / .04) + fv * v)
 
 
 def resolve_tracking_mode(urdf_path, requested):

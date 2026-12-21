@@ -14,7 +14,7 @@ from rebot_policyik_sdk.kinematics import joint_to_pose
 
 
 class DMHardware(unittest.TestCase):
-    def test_pose_waits_for_residual_motion_but_accepts_direct_arrival(self):
+    def test_pose_enters_fine_without_pos_vel_delay_and_accepts_direct_arrival(self):
         from rebot_policyik_sdk.motion import PlannedMotion
         arm = PolicyIK(config_path="rebotarm_dm.yaml")
         p = arm._policy
@@ -26,19 +26,20 @@ class DMHardware(unittest.TestCase):
             motion = PlannedMotion(arm._geometry, p, [q, q], .2, goal, rot)
             motion.segment.elapsed = motion.segment.duration
             with patch.object(p, "advance", side_effect=AssertionError("pose must use the 6D actor")):
-                for tick in range(38):
-                    pos = goal if arrives and tick >= 12 else xyz
+                for tick in range(25):
+                    pos = goal if arrives else xyz
                     motion.advance(.01, tick * .01, q, np.zeros(6), pos, rot, .001, interpolate_fine=True)
-                    if tick < 25 or arrives:
+                    if arrives:
                         self.assertFalse(motion.fine)
                         np.testing.assert_array_equal(p.reference, q)
                     for _ in range(2):
                         motion.stream_fine(.005, q, np.zeros(6))
-                    if tick == 33 and arrives:
+                    if tick == 20 and arrives:
                         self.assertTrue(motion.done)
             self.assertEqual(motion.done, arrives)
             self.assertEqual(motion.policy_evaluations > 0, not arrives)
             if not arrives:
+                self.assertTrue(motion.fine)
                 self.assertGreater(p.fk(p.reference)[0][2], xyz[2])
 
     def test_cross_arm_actor_rejected_before_connect(self):
@@ -420,5 +421,42 @@ class DMHardware(unittest.TestCase):
         age[0] = 0.004
         stamp2, _, _ = bus.feedback()
         self.assertGreaterEqual(stamp2, stamp1)
+
+    def test_dm_rnea_friction_lead_and_lpf_host_damping(self):
+        arm = PolicyIK(config_path="rebotarm_dm.yaml")
+        p = arm._policy
+        q = np.deg2rad([10., -45., -60., 15., -20., 30.])
+        v = np.deg2rad([20., -30., 25., 10., -15., 20.])
+        a = np.array([0.8, -1.0, 1.2, 0.5, -0.5, 0.5])
+        # RNEA matches gravity at rest and adds inertia + Coriolis when accelerating.
+        g = p.gravity(q)
+        np.testing.assert_allclose(p.dynamic_torque(q, q, np.zeros(6), np.zeros(6)), g, atol=1e-9)
+        dyn = p.dynamic_torque(q, q, v, a)
+        self.assertGreater(float(np.max(np.abs(dyn - g))), 0.2)
+        # Reversal friction lead pre-loads breakaway torque at v=0, a!=0 and stays 0 at rest.
+        np.testing.assert_allclose(p.urdf_friction_torque(np.zeros(6), acceleration=np.zeros(6)), np.zeros(6), atol=1e-12)
+        preload = p.urdf_friction_torque(np.zeros(6), acceleration=np.array([1.0, -1.0, 1.0, 0., 0., 0.]))
+        self.assertGreater(preload[0], 0.5)
+        self.assertLess(preload[1], -0.1)
+        self.assertGreater(preload[2], 0.5)
+        # Stribeck boost raises low-speed (3 deg/s) J3 friction FF more than high-speed (30 deg/s).
+        from rebot_policyik_sdk.controller import DM_DAMPING_VEL_LPF_TAU, DM_STRIBECK_BOOST
+        lo = p.urdf_friction_torque(np.full(6, np.deg2rad(3.)), stribeck_boost=DM_STRIBECK_BOOST)
+        hi = p.urdf_friction_torque(np.full(6, np.deg2rad(30.)), stribeck_boost=DM_STRIBECK_BOOST)
+        base_lo = p.urdf_friction_torque(np.full(6, np.deg2rad(3.)))
+        self.assertGreater(lo[2] - base_lo[2], 0.15)
+        self.assertGreater(lo[2], hi[2] * 0.95)
+        # Host-side extra damping LPF smooths 100 Hz alternating velocity quantization chatter.
+        send_period = 1. / arm.hardware_config.rate
+        alpha = 1. - np.exp(-send_period / DM_DAMPING_VEL_LPF_TAU)
+        lpf = np.zeros(6)
+        raw_amp = 0.03
+        peaks = []
+        for tick in range(40):
+            raw = np.full(6, raw_amp if (tick // 2) % 2 == 0 else -raw_amp)
+            lpf = lpf + alpha * (raw - lpf)
+            if tick >= 10:
+                peaks.append(abs(float(lpf[0])))
+        self.assertLess(max(peaks), raw_amp * 0.92)
 
 

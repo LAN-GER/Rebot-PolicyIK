@@ -24,9 +24,19 @@ from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, DEFAULT_J2_ZERO_DEG, DEFAUL
 PATH_FEEDBACK_DT = .01  # 100 Hz feedback during paths, refinement and homing
 GUIDE_DT = .01  # 100 Hz feedback and gravity update during hand guiding
 GUIDE_HOME_SETTLE = .5  # seconds to hold home after guided minimum-jerk return
-DM_KI = np.array([25., 25., 25., 12., 8., 6.])  # gentle static-friction clearing integral for DM MIT
-DM_I_LIMIT = np.array([1.2, .8, 1.2, .35, .20, .15])
-DM_I_DEADBAND = .00175  # ~0.10 deg deadband around reference
+DM_KI = np.array([25., 25., 25., 12., 8., 6.])  # cruise-speed integral for DM MIT
+DM_KI_STATIC = np.array([140., 190., 175., 55., 38., 32.])  # low-speed/arrival integral (~1.4 s tau) to clear 40:1 stiction
+DM_I_LIMIT = np.array([2.0, 1.5, 1.8, .50, .30, .25])
+DM_I_DEADBAND = .00175  # ~0.10 deg deadband while cruising
+DM_I_STATIC_DEADBAND = .00035  # ~0.02 deg deadband near rest (sub-0.3 mm TCP)
+DM_I_LOW_SPEED = .25  # rad/s (~14 deg/s); Gaussian blend from cruise to static integral
+DM_FEEDBACK_DELAY = .007  # s; prevents DM integral from winding up on 7 ms serial transport lag
+DM_STRIBECK_BOOST = np.array([.25, .20, .28, 0., 0., 0.])  # cancels 40:1 DM-4340P low-speed Stribeck hump
+DM_STICTION_ERR_GAIN = 6.0  # 1/s; passive error-direction Coulomb pre-load as v_ref -> 0 on PlannedMotion
+DM_STICTION_ERR_LPF_TAU = .03  # s (~5.3 Hz LPF); smooths low-speed stiction assist without buzz
+DM_STICTION_ERR_DEADBAND = .0004  # ~0.023 deg; zero extra stiffness inside target deadband
+DM_DAMPING_VEL_LPF_TAU = .018  # s (~8.8 Hz LPF); cuts 21-25 Hz DM vel quantization chatter >65% while keeping 95% 3 Hz damping
+SEND_SPIN_WINDOW = .00025  # s; hybrid sleep + short spin cuts Linux futex send-period jitter < 20 us
 DM_FOLDED_J3_LIMIT = np.deg2rad(3.)
 DM_FOLD_CLEAR_J3 = np.deg2rad(-.5)
 DM_FOLDED_J3_HOLD = np.deg2rad(-1.)
@@ -237,6 +247,9 @@ class PolicyIK:
         self._request = Lock()
         self._xyz = None
         self._motor_velocity = None
+        self._dm_vel_lpf = None
+        self._dm_err_lpf = np.zeros(6)
+        self._dm_fric_hold = np.zeros(6)
         self._dm_integral = np.zeros(6)
         self._move_trace = None
         self._guide_origin = None
@@ -267,6 +280,9 @@ class PolicyIK:
                 if self._policy.urdf_ripple is not None:
                     self._policy.urdf_ripple.ripple_guard.reset()
                 self._dm_integral.fill(0.)
+                self._dm_err_lpf.fill(0.)
+                self._dm_fric_hold.fill(0.)
+                self._dm_vel_lpf = None
                 self._session += 1
                 self._geometry.set_hand_guiding(self._start_for_guiding)
                 self._guide_origin = None
@@ -335,6 +351,9 @@ class PolicyIK:
         self._axis_stamps = np.full(6, stamp)
         self._velocity = np.zeros(6)
         self._motor_velocity = None
+        self._dm_vel_lpf = None
+        self._dm_err_lpf.fill(0.)
+        self._dm_fric_hold.fill(0.)
         self._dm_integral.fill(0.)
 
     def _select_folded_hold(self, q):
@@ -1094,19 +1113,26 @@ class PolicyIK:
             elif self.hardware_config.arm == "dm" and self._ready and elapsed > 0:
                 if self._geometry.hand_guiding or self._hold_reason is not None:
                     self._dm_integral.fill(0.)
+                    self._dm_err_lpf.fill(0.)
+                    self._dm_fric_hold.fill(0.)
+                    self._dm_vel_lpf = None
                 else:
                     dt_i = min(elapsed, .05)
                     active = self._goal is not None or self._home is not None
                     if active:
                         velocity, _ = self._tracking_derivatives()
-                        error = self._policy.reference - q
-                        residual = np.sign(error) * np.maximum(np.abs(error) - DM_I_DEADBAND, 0.)
+                        # Smoothly tighten deadband & integral near rest (where friction FF fades to 0
+                        # and serial lag v*7ms vanishes) while keeping cruise sweeps gentle and smooth.
+                        slow = np.exp(-(velocity / DM_I_LOW_SPEED) ** 2)
+                        ki_eff = DM_KI + slow * (DM_KI_STATIC - DM_KI)
+                        deadband = DM_I_DEADBAND + slow * (DM_I_STATIC_DEADBAND - DM_I_DEADBAND)
+                        error = (self._policy.reference - velocity * DM_FEEDBACK_DELAY) - q
+                        residual = np.sign(error) * np.maximum(np.abs(error) - deadband, 0.)
                         reversing = (velocity * self._dm_integral) < 0.
                         self._dm_integral *= np.exp(-dt_i * np.where(reversing, 8., 0.))
-                        self._dm_integral += (DM_KI * self.hardware_config.ki_scale) * residual * dt_i
+                        self._dm_integral += (ki_eff * self.hardware_config.ki_scale) * residual * dt_i
                         np.clip(self._dm_integral, -DM_I_LIMIT, DM_I_LIMIT, out=self._dm_integral)
-                    else:
-                        self._dm_integral *= np.exp(-dt_i * 4.)
+                    # Hold settled integral while stationary after arrival so the arm does not sag.
             if (self._ready and not self._geometry.hand_guiding and elapsed > 0
                     and (self._goal is not None or self._home is not None)):
                 self._update_ripple_guard(q, elapsed)
@@ -1253,7 +1279,9 @@ class PolicyIK:
 
     def _send_tick(self, last_send, send_period, read_due, epoch):
         now = monotonic()
-        self._try_advance(min(now - last_send, send_period), now, sending=True)
+        raw_dt = max(0., now - last_send)
+        step_dt = send_period if (.75 * send_period <= raw_dt <= 1.25 * send_period) else min(raw_dt, send_period)
+        self._try_advance(step_dt, now, sending=True)
         if self._hold_epoch == epoch:  # Entering hold already sent its verified reference.
             friction = damping = None
             tracking = not self._geometry.hand_guiding and self._hold_reason is None
@@ -1278,22 +1306,56 @@ class PolicyIK:
                 tau = self._gravity
                 if tracking:
                     if smooth_ff:
-                        friction = self._policy.urdf_friction_torque(velocity)
+                        # 200 Hz smooth RNEA (gravity + Coriolis + link inertia) on reference derivatives
+                        # eliminates 100 Hz gravity staircases and unloads inertial lag from the MIT spring.
+                        tau = self._policy.dynamic_torque(
+                            self._policy.reference, self._policy.reference, velocity, acceleration)
+                        # Only apply reversal accel lead on continuous cyclic sweeps; during PlannedMotion
+                        # deceleration into a stop (a < 0), accel lead prematurely cuts friction FF.
+                        fric_acc = acceleration if isinstance(motion, ContinuousTrajectoryMotion) else None
+                        stribeck = DM_STRIBECK_BOOST if self.hardware_config.arm == "dm" else None
+                        v_fric = velocity
+                        if self.hardware_config.arm == "dm" and isinstance(motion, PlannedMotion):
+                            err = (self._policy.reference - velocity * DM_FEEDBACK_DELAY) - self._previous_q
+                            alpha_e = 1. - np.exp(-send_period / DM_STICTION_ERR_LPF_TAU)
+                            self._dm_err_lpf = self._dm_err_lpf + alpha_e * (err - self._dm_err_lpf)
+                            e_db = np.sign(self._dm_err_lpf) * np.maximum(
+                                np.abs(self._dm_err_lpf) - DM_STICTION_ERR_DEADBAND, 0.)
+                            slow = np.exp(-(velocity / DM_I_LOW_SPEED) ** 2)
+                            v_fric = velocity + slow * DM_STICTION_ERR_GAIN * e_db
+                        else:
+                            self._dm_err_lpf.fill(0.)
+                        friction = self._policy.urdf_friction_torque(
+                            v_fric, acceleration=fric_acc, stribeck_boost=stribeck)
+                        self._dm_fric_hold = friction.copy() if self.hardware_config.arm == "dm" else np.zeros(6)
                         tau = tau + friction
+                    else:
+                        self._dm_err_lpf.fill(0.)
+                        if self.hardware_config.arm == "dm" and np.any(self._dm_fric_hold):
+                            # Smoothly fade out residual stiction FF over ~40 ms instead of dropping in 1 tick.
+                            self._dm_fric_hold *= np.exp(-send_period / .04)
+                            self._dm_fric_hold[np.abs(self._dm_fric_hold) < 1e-3] = 0.
+                            friction = self._dm_fric_hold
+                            tau = tau + friction
                     limits = self._policy.model.effortLimit[:6]
                     if self._policy.urdf_ripple is not None:
                         age = np.clip(now - self._axis_stamps, 0., .02) if smooth_ff else 0.
                         q_rotor = self._previous_q + velocity * age
                         tau = tau + self._policy.urdf_ripple_torque(q_rotor)
                     # Damiao MIT firmware clamps wire kd to 5.0 Nm*s/rad; apply any configured kd > 5.0
-                    # as small zero-lag host-side viscous damping plus gentle bounded static-friction integral.
+                    # as 200 Hz low-pass smoothed host-side viscous damping plus gentle static-friction integral.
                     if self.hardware_config.arm == "dm":
                         tau = tau + self._dm_integral
                         if self._motor_velocity is not None:
+                            if self._dm_vel_lpf is None:
+                                self._dm_vel_lpf = self._motor_velocity.copy()
+                            else:
+                                alpha = 1. - np.exp(-send_period / DM_DAMPING_VEL_LPF_TAU)
+                                self._dm_vel_lpf = self._dm_vel_lpf + alpha * (self._motor_velocity - self._dm_vel_lpf)
                             kd_extra = np.maximum(0., np.array([j.kd for j in self.hardware_config.joints]) - 5.0)
                             if np.any(kd_extra > 0.):
                                 v_ref = velocity if smooth_ff else np.zeros(6)
-                                damping = np.clip(kd_extra * (v_ref - self._motor_velocity), -4.0, 4.0)
+                                damping = np.clip(kd_extra * (v_ref - self._dm_vel_lpf), -4.0, 4.0)
                                 tau = tau + damping
                     tau = np.clip(tau, -limits, limits)
                 self._bus.send(self._policy.reference, tau, self._stamp,
@@ -1367,7 +1429,11 @@ class PolicyIK:
                 if next_send <= now:
                     next_send = now
                 else:
-                    self._stop.wait(next_send - now)
+                    remaining = next_send - now
+                    if remaining > SEND_SPIN_WINDOW + 1e-4:
+                        self._stop.wait(remaining - SEND_SPIN_WINDOW)
+                    while not self._stop.is_set() and monotonic() < next_send:
+                        pass
         except Exception as exc:
             with self._changed:
                 self._fault, self._running = str(exc) or type(exc).__name__, False
@@ -1446,6 +1512,9 @@ class PolicyIK:
         self._check_stationary_step(self._policy.reference, hold)
         if self._policy.tracking is not None:
             self._policy.tracking.integral.fill(0.)
+        self._dm_integral.fill(0.)
+        self._dm_err_lpf.fill(0.)
+        self._dm_fric_hold.fill(0.)
         self._policy.reference = hold
 
     def _check_stationary_step(self, previous, target):

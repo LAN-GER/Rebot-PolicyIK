@@ -12,10 +12,12 @@ from rebot_policyik_sdk.mit_autotune import (
     MOTOR_SPECS,
     analyze_friction_sweep,
     check_trial_safety_sample,
+    combine_trial_metrics,
     estimate_initial_mit,
     evaluate_trial_telemetry,
     plan_kd_candidates,
     plan_kp_candidates,
+    scale_kd_for_kp,
     update_profile_yaml,
 )
 
@@ -62,8 +64,9 @@ class MITAutoTuneTests(unittest.TestCase):
         fit_j3 = analyze_friction_sweep(t, q, dq, tau_j3, grav, fc_model=1.39, joint_index=2, effort_limit=27.0)
         self.assertTrue(fit_j3.valid)
         self.assertGreater(fit_j3.stribeck_drop_nm, 0.12)
+        self.assertGreater(fit_j3.recommended_stribeck_boost, 0.05)
         self.assertTrue(any("Stribeck" in w for w in fit_j3.warnings))
-        self.assertGreaterEqual(fit_j3.recommended_scale, 0.75)
+        self.assertGreaterEqual(fit_j3.recommended_scale, 0.85)
         self.assertLessEqual(fit_j3.recommended_scale, 0.90)
 
     def test_evaluate_trial_telemetry_prefers_smooth_and_rejects_buzz(self):
@@ -119,6 +122,47 @@ class MITAutoTuneTests(unittest.TestCase):
             for v in d_lows + d_highs:
                 self.assertGreaterEqual(v, spec.kd_min)
                 self.assertLessEqual(v, kd_cap)
+
+        # Damping-ratio envelope guards: heavy DM J2 (I=0.49) stays within kp<=260 and min_zeta,
+        # and light DM-4310 J5 (I=0.0185) cannot probe overdamped kd=3.5 that causes 16.7 Hz chatter.
+        _, j2_highs = plan_kp_candidates(210.0, "4340P", inertia_eff=0.4937)
+        self.assertTrue(all(kp_try <= 260.0 for kp_try in j2_highs))
+        for kp_try in j2_highs:
+            kd_max_safe = min(MOTOR_SPECS["4340P"].kd_max,
+                              MOTOR_SPECS["4340P"].wire_kd_max + MOTOR_SPECS["4340P"].host_kd_extra_max)
+            zeta_max = kd_max_safe / (2.0 * np.sqrt(kp_try * 0.4937))
+            self.assertGreaterEqual(zeta_max, MOTOR_SPECS["4340P"].min_zeta - 0.02)
+        _, j5_kd_highs = plan_kd_candidates(2.0, 65.0, 0.0185, "4310")
+        for kd_try in j5_kd_highs:
+            self.assertLessEqual(kd_try, 3.2)
+        kd_scaled = scale_kd_for_kp(2.0, 65.0, 75.0, "4310", inertia_eff=0.0185)
+        self.assertLessEqual(kd_scaled, 3.3)
+
+    def test_dm_4310_velocity_buzz_guard_and_dual_speed_combine(self):
+        t = np.linspace(0.0, 4.0, 400)
+        q_ref = np.deg2rad(15.0) * np.sin(2.0 * np.pi * 0.25 * t)
+        dq_ref = np.gradient(q_ref, t[1] - t[0])
+        q_meas = q_ref - np.deg2rad(0.15)
+        tau = np.full_like(t, 0.1)
+        base = evaluate_trial_telemetry(t, q_ref, q_meas, dq_ref, tau, 0.18, 4, "4310", kp=75, kd=1.8)
+        self.assertTrue(base.safe)
+        # Inject 16.7 Hz overdamped 4310 velocity chatter (±8 deg/s): must fail safety on 4310.
+        dq_chatter = dq_ref + np.deg2rad(8.0) * np.sin(2.0 * np.pi * 16.7 * t)
+        bad = evaluate_trial_telemetry(t, q_ref, q_meas, dq_chatter, tau, 0.18, 4, "4310",
+                                       kp=75, kd=3.5, baseline=base)
+        self.assertFalse(bad.safe)
+        self.assertIn("速度颤振", bad.safety_reason)
+        # Same noisy dq on RS rs-06 must stay immune (position-only scoring).
+        rs_base = evaluate_trial_telemetry(t, q_ref, q_meas, dq_ref, tau, 0.35, 0, "rs-06", kp=150, kd=14.0)
+        rs_noisy = evaluate_trial_telemetry(t, q_ref, q_meas, dq_chatter, tau, 0.35, 0, "rs-06",
+                                            kp=150, kd=14.0, baseline=rs_base)
+        self.assertTrue(rs_noisy.safe)
+        # Dual-speed combine merges costs by weight and propagates unsafe flag.
+        merged_ok = combine_trial_metrics([base, rs_base], weights=[0.55, 0.45])
+        self.assertTrue(merged_ok.safe)
+        self.assertAlmostEqual(merged_ok.cost, 0.55 * base.cost + 0.45 * rs_base.cost, places=6)
+        merged_bad = combine_trial_metrics([base, bad], weights=[0.55, 0.45])
+        self.assertFalse(merged_bad.safe)
 
     def test_update_profile_yaml_preserves_comments_and_reloads(self):
         cfg_dir = DEFAULT_CONFIG.parent
