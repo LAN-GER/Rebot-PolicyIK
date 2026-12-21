@@ -88,6 +88,10 @@ The DM viewer shows convex pieces derived from the original collision meshes. Fi
 
 Training starts from collision-free forward kinematics pairs sampled in MuJoCo. PPO uses a local linear approximation with randomized tracking delay, response and low-speed friction. Each update collects 32 steps across 128 environments. The reward balances pose error, lateral deviation, speed and first and second action differences. Outputs include `pose_ppo.pth`, a TorchScript actor and `metrics.json`. The score counts 1024 sampled tasks that meet both 1 mm and 1° at step 48. This local evaluation omits full contact dynamics and does not measure hardware success.
 
+The animation shows 48 steps of local evaluation with the bundled checkpoints and a response time of 0.30 s for both arms. Each dot represents one task, with position error on the horizontal axis and orientation error on the vertical axis. White dots meet both limits of 1 mm and 1°. The count appears above each plot.
+
+![At step 48 of local 6D evaluation, RS meets both limits in 977 of 1024 tasks and DM in 972](assets/eval-pose.gif)
+
 Load a custom actor with `PolicyIK(config_path="rebotarm_dm.yaml", pose_actor_path="runs/pose-dm/b601_dm_pose.pt")`. The SDK checks the arm and model format before connecting. Use `--verbose` in example 10 for the count and policy type. `diagnostics["refinement_policy"]` is `pose_ppo` or `xyz_ppo` when used and absent on direct arrival.
 
 ## Position training
@@ -157,6 +161,10 @@ Run in a graphical desktop terminal. A green marker indicates the goal and a red
 ```
 
 Enter absolute base-frame XYZ in metres, for example `0.48 -0.04 0.38`, followed by `0.46 0.03 0.36` after arrival. Simulation continues holding between inputs. Enter `q` to park the selected model and close the window.
+
+The replay shows RS and DM side by side. After the first goal, both arms move to `0.32 0.30 0.56` and then `0.38 -0.28 0.24` before parking. In the GIF, a red dot marks the goal and a white line traces the tool path.
+
+![RS and DM reaching three XYZ goals in MuJoCo and returning to park](assets/sim-xyz.gif)
 
 Candidate endpoints come from the MuJoCo TCP Jacobian and are ranked by joint travel and limit margin. RRT-Connect searches joint space and shortcuts valid segments. Edges use at most 0.5° joint-space spacing and 0.75 mm padding per collision geometry. Checks respect MJCF collision filters and exclusions. Physical obstacles must be modelled to participate. [OMPL state and motion validation](https://ompl.kavrakilab.org/stateValidation.html)
 
@@ -295,8 +303,13 @@ Run these commands from the checkout in a separate process without connecting an
 ```bash
 .venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_rs.yaml --xyz 0.3 0.3 0.3
 .venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_rs.yaml --payload-kg 0.1
+.venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_dm.yaml --payload-kg 0.1
 .venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_dm.yaml
 ```
+
+Each arm carries a simulated 100 g load and moves to `0.3 0.3 0.3` while holding its initial orientation. The left controller waits until the path ends to refine the pose. The right can start during deceleration. In this run, both DM controllers reached the goal in 3.35 s without refinement.
+
+![Staged and blended pose control on RS and DM with a simulated load](assets/sim-pose.gif)
 
 `sim_pose` and `sdk_shadow_plant.Plant` with a hardware profile share a MuJoCo plant. It retains the MJCF collision shapes and actuator torque limits and imports masses, centres of mass, inertia tensors, joint friction, damping and cogging harmonics from the single identified URDF in `calibration_dir`. The fixed RS gripper contributes its mass once. Loads use simulated joint angles and velocities independently of controller feedforward scales. Physics steps are at most 1 ms. Training and the SDK path collision model are unchanged.
 
@@ -478,6 +491,10 @@ uv run --frozen python -m rebot_policyik.train \
   --steps 16384 --render --out runs/rs-visual
 ```
 
+The replay shows four parallel environments as training resumes from the RS checkpoint, then the DM checkpoint. Each panel reports its own tool position error.
+
+![Four parallel PPO environments for RS and DM](assets/train-xyz.gif)
+
 Omit `--resume` to start from random weights. Use `--tensorboard` for headless curves.
 
 Both visualization modes write to `tensorboard/` inside the run directory. In another terminal run the following command.
@@ -495,6 +512,10 @@ Evaluation uses the checkpoint's task and deterministic actions. Use held-out se
 ```bash
 uv run --frozen python -m rebot_policyik.evaluate runs/multigoal-demo/policy.zip --episodes 100 --seed 10000
 ```
+
+The bundled XYZ policies each run one episode with seed `10005`. Each model samples its own goal. The log plot shows position error in millimetres for RS in white and DM in red. Values below 0.001 mm sit on the bottom line.
+
+![Tool paths and position errors in a four-second XYZ evaluation episode for RS and DM](assets/eval-xyz.gif)
 
 To reproduce a fixed-goal run, point to its saved checkpoint.
 
@@ -551,6 +572,10 @@ In a desktop terminal, type base-frame XYZ in metres. The left arm uses a local 
 ./compare-ik.sh --interactive
 ```
 
+The replay shows RS first, then DM. The plot tracks tool position error in millimetres on a logarithmic scale. White follows Pinocchio on the left and red follows RRT-Connect + PolicyIK on the right.
+
+![Pinocchio and PolicyIK paths and tool errors on RS and DM](assets/compare-ik.gif)
+
 Both sides use the same MuJoCo plant, servo limits, gains, torque limits and gravity compensation. The baseline solves once per goal from the measured pose. `ik_failed`, `timeout` and `contact` distinguish solver failure, motion timeout and physical contact in the JSON report.
 
 For consecutive goals, the hybrid controller allows up to 30 simulated seconds per goal. Both sides need 7 consecutive samples within 1 mm. Select `--controller policy` for the standalone policy and its 15 s sequence horizon. Reports include planned segments, handoff error and refinement steps.
@@ -570,6 +595,10 @@ The preflight reads six axes at 30 Hz. On RS it reads mechPos register 0x7019. T
 ```bash
 .venv/bin/python -m rebot_policyik.hardware_shadow --output runs/my-first-shadow.json
 ```
+
+This offline preflight replay uses recorded RS encoder data. The red line shows simulated tool displacement along the base Z axis toward a 5 mm lift.
+
+![Simulated RS displacement and tool error during the 5 mm lift](assets/shadow-lift.gif)
 
 The report stores 120 frames in `live_shadow`. `tolerated_zero_readings` records readings inside the selected zero allowance. `outside_joint_details` identifies out-of-range joints and angles. Failed checks return exit code 2. Replay models a tolerated negative zero reading as a constant encoder offset applied to both feedback and joint references.
 

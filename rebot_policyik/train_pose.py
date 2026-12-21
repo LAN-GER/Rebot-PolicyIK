@@ -16,7 +16,7 @@ from torch import nn
 
 from rebot_policyik_sdk.hardware_config import load_config
 from rebot_policyik_sdk.motion_planner import ROTATION_WEIGHT, rotation_error
-from rebot_policyik_sdk.pose_io import (DM_POSE_RESPONSE_TIME, FINE_RESPONSE_TIME, POSE_FORMAT,
+from rebot_policyik_sdk.pose_io import (FINE_RESPONSE_TIME, POSE_FORMAT,
                                        POSE_INPUTS, POSE_SCALE, POSE_STEP)
 from rebot_policyik_sdk.servo_io import CONTROL_DT, FINE_SPEED_DEG_S
 
@@ -87,8 +87,7 @@ def sample_poses(arm, n, seed):
         raise RuntimeError("Insufficient contact-free training poses")
     u, s, vt = np.linalg.svd(np.array(jacobians))
     samples = (u, s, vt, np.array(errors) / POSE_SCALE, np.array(steps) / POSE_STEP)
-    response_time = DM_POSE_RESPONSE_TIME if arm == "dm" else FINE_RESPONSE_TIME
-    return tuple(torch.tensor(x, dtype=torch.float32) for x in samples), CONTROL_DT / response_time
+    return tuple(torch.tensor(x, dtype=torch.float32) for x in samples), CONTROL_DT / FINE_RESPONSE_TIME
 
 
 def observation(u, s, vt, error, velocity, previous):
@@ -251,7 +250,7 @@ def main():
             raise ValueError("Incompatible pose checkpoint")
         actor.load_state_dict(checkpoint["actor"])
     else:
-        warmup(actor, data[0], .06 if args.arm == "dm" else .11)
+        warmup(actor, data[0], data[1])
     before = evaluate(actor, test)
     print("Before PPO", before, flush=True)
     critic, opt, count = ppo(actor, data, args.updates, checkpoint)

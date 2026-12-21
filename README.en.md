@@ -19,6 +19,10 @@ uv sync --frozen --python 3.12
 
 The simulator starts with RS by default. In the terminal that opened the window, enter `0.48 -0.04 0.38` and press Enter. These are absolute base-frame XYZ coordinates in metres. Enter another goal after arrival, or type `q` to park the simulated arm and quit.
 
+The replay shows RS and DM side by side. After the first goal, both arms move to `0.32 0.30 0.56` and then `0.38 -0.28 0.24` before parking. In the GIF, a red dot marks the goal and a white line traces the tool path.
+
+![RS and DM reaching three XYZ goals in MuJoCo and returning to park](docs/assets/sim-xyz.gif)
+
 **To switch arms**, set `hardware_yaml` to `rebotarm_rs.yaml` or `rebotarm_dm.yaml` and restart the command. Simulation, training and the hardware examples all use this selector. For a single run, pass `--config rebotarm_dm.yaml`. [Arm selector](config/rebotarm.yaml)
 
 ## Compare the controllers live
@@ -29,6 +33,10 @@ The simulator starts with RS by default. In the terminal that opened the window,
 
 Enter an XYZ goal in the terminal. The left arm uses Pinocchio position IK and the right arm uses RRT-Connect + PolicyIK. Enter successive goals to compare paths and endpoint errors. The comparison requires Pinocchio for Python 3.12. If it is installed in another compatible environment, set `PINOCCHIO_SITE` to the site-packages directory containing `pinocchio/`.
 
+The replay shows RS first, then DM. The plot tracks tool position error in millimetres on a logarithmic scale. White follows Pinocchio on the left and red follows RRT-Connect + PolicyIK on the right.
+
+![Pinocchio and PolicyIK paths and tool errors on RS and DM](docs/assets/compare-ik.gif)
+
 ## Use the hardware SDK
 
 Install the SDK from the repository root. RS defaults to SocketCAN on `can0`. DM defaults to a serial bridge on `/dev/ttyACM0`. Check the arm profile and channel, and allow clearance for motion and parking. Both RS and DM have been validated on physical hardware in calibrated MIT mode. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
@@ -37,6 +45,10 @@ Install the SDK from the repository root. RS defaults to SocketCAN on `can0`. DM
 python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
 ```
+
+This offline preflight replay uses recorded RS encoder data. The red line shows simulated tool displacement along the base Z axis toward a 5 mm lift.
+
+![Simulated RS displacement and tool error during the 5 mm lift](docs/assets/shadow-lift.gif)
 
 The read-only preflight samples all six encoders and rehearses a 5 mm lift on simulated motors. The hardware example starts when the check passes.
 
@@ -67,11 +79,16 @@ Sample `--details` output
 已到位，保持位置 / Holding · 6.81 s · 误差 0.30 mm / 0.02° · PPO 48（融合 11）
 ```
 
-[Compare staged and blended control offline](docs/development-notes.en.md#identified-mujoco-simulation) with the identified URDF and a simulated 100 g payload on RS.
+[Compare staged and blended control offline](docs/development-notes.en.md#identified-mujoco-simulation) with the identified URDF and a simulated 100 g payload on each arm.
 
 ```bash
 .venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_rs.yaml --payload-kg 0.1
+.venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_dm.yaml --payload-kg 0.1
 ```
+
+Each arm carries a simulated 100 g load and moves to `0.3 0.3 0.3` while holding its initial orientation. The left controller waits until the path ends to refine the pose. The right can start during deceleration. In this run, both DM controllers reached the goal in 3.35 s without refinement.
+
+![Staged and blended pose control on RS and DM with a simulated load](docs/assets/sim-pose.gif)
 
 ### Dynamics profiles and calibration files
 
@@ -179,6 +196,10 @@ from rebot_policyik_sdk.controllers import RebotArmEndPose
   --resume models/rs/b601_rs_pose_ppo.pth --updates 20 --out runs/pose-rs-next
 ```
 
+The animation follows 48 evaluation steps of the local model with the bundled checkpoints. Each dot represents one task, with position error on the horizontal axis and orientation error on the vertical axis. White dots meet both limits of 1 mm and 1°. The count appears above each plot.
+
+![At step 48 of local 6D evaluation, RS meets both limits in 977 of 1024 tasks and DM in 972](docs/assets/eval-pose.gif)
+
 **Position only**　Resume the RS XYZ policy with four parallel environments in one window, then evaluate the checkpoint produced by that run.
 
 ```bash
@@ -189,6 +210,14 @@ from rebot_policyik_sdk.controllers import RebotArmEndPose
   --config rebotarm_rs.yaml --episodes 32 --tolerance 0.001
 ```
 
+The replay shows four parallel environments as training resumes from the RS checkpoint, then the DM checkpoint. Each panel reports its own tool position error.
+
+![Four parallel PPO environments for RS and DM](docs/assets/train-xyz.gif)
+
 For DM, use `rebotarm_dm.yaml` and `models/dm/b601_dm_ppo.zip`, and update the run paths in both commands. Omit `--resume` to train from scratch.
+
+The bundled XYZ policies each run one episode with seed `10005`. Each model samples its own goal. The log plot shows position error in millimetres for RS in white and DM in red. Values below 0.001 mm sit on the bottom line.
+
+![Tool paths and position errors in a four-second XYZ evaluation episode for RS and DM](docs/assets/eval-xyz.gif)
 
 [Development notes and experiment results](docs/development-notes.en.md) · [Model provenance](models/THIRD_PARTY_MODELS.md)

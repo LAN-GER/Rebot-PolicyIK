@@ -88,6 +88,10 @@ DM 预览显示由官方碰撞网格生成的凸分片，手指覆盖整个开�
 
 训练用 MuJoCo 采样无接触的关节姿态对并用正运动学数据预训练，再在局部线性近似下用 PPO 训练。每次更新含 128 个并行环境的 32 步，随机化跟踪延迟、响应和低速摩擦。奖励兼顾位置、姿态、轨迹偏移、速度以及相邻动作的一阶和二阶差分。训练输出 `pose_ppo.pth`、TorchScript 模型和 `metrics.json`。评估统计 1024 组独立初始任务在第 48 步同时达到 1 mm 和 1° 的数量，未模拟完整接触动力学，也不等同于真机到位率。
 
+动图使用随附权重，按 RS 和 DM 统一的 0.30 秒响应时间回放局部模型的 48 步评估。每个点代表一组任务，横轴是位置误差，纵轴是姿态误差。白点同时满足 1 mm 和 1° 两项容差，右上角显示达标数量。
+
+![六维局部评估第 48 步，RS 有 977 组达标，DM 有 972 组达标，各 1024 组](assets/eval-pose.gif)
+
 用 `PolicyIK(config_path="rebotarm_dm.yaml", pose_actor_path="runs/pose-dm/b601_dm_pose.pt")` 指定新权重。型号、格式及输入输出不兼容时会在连接前拒绝加载。示例 10 用 `--verbose` 查看精调次数和策略名称，或读取 `diagnostics["refinement_policy"]`。执行位姿精调时值为 `pose_ppo`，自由姿态精调时为 `xyz_ppo`，没有推理时不设此项。
 
 ## 纯位置策略训练
@@ -157,6 +161,10 @@ uv run --frozen python -m rebot_policyik.sim_xyz
 ```
 
 在同一个终端输入基座系绝对 `X Y Z`，单位为米。例如先输入 `0.48 -0.04 0.38` 并回车，看到“已到位”后再输入 `0.46 0.03 0.36`。等待输入期间仿真继续运行并保持位置。输入 `q` 并回车，模拟机械臂到达所选型号的停放位后关闭窗口。
+
+下图并排回放 RS 和 DM 的仿真。到达第一个目标后，两款机械臂依次移向 `0.32 0.30 0.56` 和 `0.38 -0.28 0.24`，最后回到停放位。动图中红点表示目标，白线记录末端轨迹。
+
+![RS 和 DM 在 MuJoCo 中依次到达三个 XYZ 目标并回到停放位](assets/sim-xyz.gif)
 
 每次输入目标后，程序先用 MuJoCo 的 TCP 雅可比求解多组候选关节姿态，按关节行程和限位余量选取终点。RRT-Connect 在六轴关节空间搜索完整路径，再删去可安全直连的中间路点。规划器用当前夹爪开度、机械臂碰撞网格和地面检查路径，沿边采样的关节空间步长不超过 0.5°，每个碰撞几何体增加 0.75 mm 余量。检测范围遵循 MJCF 的碰撞过滤和排除对。场景之外的实物需要先建模。[OMPL 状态与路径检查](https://ompl.kavrakilab.org/stateValidation.html)
 
@@ -295,8 +303,13 @@ RS 全动力学跟踪在 **250 Hz 固定相位 MIT 发送循环**中运行（路
 ```bash
 .venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_rs.yaml --xyz 0.3 0.3 0.3
 .venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_rs.yaml --payload-kg 0.1
+.venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_dm.yaml --payload-kg 0.1
 .venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_dm.yaml
 ```
+
+两款机械臂各带 100 g 仿真负载，保持初始姿态移向 `0.3 0.3 0.3`。左侧在路径结束后按需精调，右侧允许在减速时开始精调。本次 DM 两侧都直接到位，均耗时 3.35 秒。
+
+![RS 和 DM 带载位姿控制的分阶段与连续融合对比](assets/sim-pose.gif)
 
 `sim_pose` 和带硬件配置的 `sdk_shadow_plant.Plant` 使用同一动力学模型。MuJoCo 保留原有碰撞几何和电机力矩限制，六轴质量、质心、惯量、关节摩擦、阻尼与多谐波齿槽力矩均直接来自 `calibration_dir` 下的单一辨识 URDF。RS 夹爪固定在仿真原有开度，已计入腕部的质量不会重复叠加。模型按实际仿真角度和速度计算负载，独立于控制器的前馈比例。物理步长不超过 1 毫秒。训练环境和 SDK 路径碰撞模型保持原样。
 
@@ -491,6 +504,10 @@ uv run --frozen python -m rebot_policyik.train \
   --steps 16384 --render --out runs/rs-visual
 ```
 
+下图依次展示 RS 和 DM 从各自权重续训时的四个并行环境。每格显示该环境的末端位置误差。
+
+![RS 和 DM 的四环境并行 PPO 采样](assets/train-xyz.gif)
+
 要观察从零开始的学习过程，可以去掉 `--resume` 和后面的权重路径。只查看曲线时，把 `--render` 换成 `--tensorboard`，训练就能以无窗口模式运行。
 
 两种模式都会将指标写入本次输出目录的 `tensorboard/`。在项目根目录的另一终端启动一次 TensorBoard，即可在浏览器里切换不同训练记录。
@@ -508,6 +525,10 @@ uv run --frozen tensorboard --logdir runs --host 127.0.0.1 --port 6006 --reload_
 ```bash
 uv run --frozen python -m rebot_policyik.evaluate runs/multigoal-demo/policy.zip --episodes 100 --seed 10000
 ```
+
+下图用随附的 XYZ 权重各评估一个回合（随机种子 `10005`）。两款机械臂分别采样目标。下方曲线按对数刻度显示位置误差（mm），白线为 RS，红线为 DM，低于 0.001 mm 的值画在底线上。
+
+![RS 和 DM 在四秒 XYZ 评估回合中的轨迹和位置误差](assets/eval-xyz.gif)
 
 复现固定目标示例（已生成的示例权重位于 `runs/fixed-demo/policy.zip`）。
 
@@ -564,6 +585,10 @@ uv run --frozen python -m rebot_policyik.evaluate runs/rs/policy.zip \
 ./compare-ik.sh --interactive
 ```
 
+动图先展示 RS，再展示 DM。下方曲线按对数刻度显示末端位置误差（mm），白线对应左侧的 Pinocchio，红线对应右侧的 RRT-Connect + PolicyIK。
+
+![RS 和 DM 的两种 IK 轨迹与末端误差对比](assets/compare-ik.gif)
+
 Seeed 每个目标从当前实测仿真关节角求解一次，再用求出的关节角驱动伺服。两侧使用同一 MuJoCo 模型、关节增量上限、PD 增益、力矩上限和重力前馈，每个物理子步检查接触。两边关节范围取策略范围、所选 URDF 与 MuJoCo 限位的交集，PolicyIK 的观测沿用训练时的归一化。终端的 `ik_failed` 表示对比求解器未收敛，`timeout` 表示仿真运动超时，`contact` 会列出发生接触的部件。报告把求解残差与 MuJoCo 中实际夹爪误差分开记录。
 
 以下命令复现连续目标测试，混合控制每个目标最多 30 秒，两侧要求误差连续 7 个控制采样点在 1 mm 以内。加 `--controller policy` 可复测原纯策略及其 15 秒连续目标时限。报告包含规划段数、直连检查结果、首次交接误差及实际采用的 PolicyIK 精调步数。去掉 `--headless` 可实时观看。
@@ -583,6 +608,10 @@ Seeed 每个目标从当前实测仿真关节角求解一次，再用求出的�
 ```bash
 .venv/bin/python -m rebot_policyik.hardware_shadow --output runs/my-first-shadow.json
 ```
+
+下图使用已有的 RS 编码器记录离线回放预检。红线表示模拟末端沿基座 Z 轴的位移，目标为上移 5 mm。
+
+![RS 模拟上移 5 mm 的位移曲线与末端误差](assets/shadow-lift.gif)
 
 报告的 `live_shadow` 保存 120 组原始实测位置和正运动学坐标。程序逐帧使用实机 SDK 的反馈检查，`tolerated_zero_readings` 记录零位容差覆盖的帧数和最低读数。若有反馈超限，`outside_joint_details` 给出关节号、超限帧数和角度范围，程序跳过运动回放并以状态码 2 退出。仿真将末帧容差内的微小负读数建模为固定编码器偏差，模型从合法角度启动，并将同一偏差用于模拟反馈与关节位置目标的坐标换算。
 

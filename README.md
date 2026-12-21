@@ -19,6 +19,10 @@ uv sync --frozen --python 3.12
 
 默认加载 RS。在启动窗口的终端里输入 `0.48 -0.04 0.38` 并回车，这三个数是基座系的绝对 XYZ，单位为米。到位后可以继续输入下一组坐标。输入 `q`，模拟机械臂回到停放位后退出。
 
+下图并排回放 RS 和 DM 的仿真。到达第一个目标后，两款机械臂依次移向 `0.32 0.30 0.56` 和 `0.38 -0.28 0.24`，最后回到停放位。动图中红点表示目标，白线记录末端轨迹。
+
+![RS 和 DM 在 MuJoCo 中依次到达三个 XYZ 目标并回到停放位](docs/assets/sim-xyz.gif)
+
 **切换机械臂**时，编辑根目录下的 [config/rebotarm.yaml](config/rebotarm.yaml)，把 `hardware_yaml` 设为 `rebotarm_rs.yaml` 或 `rebotarm_dm.yaml`，然后重启程序。仿真、训练和真机示例共用这个选项。单次运行也可用 `--config rebotarm_dm.yaml` 指定型号。
 
 ## 实时对比两种 IK
@@ -29,6 +33,10 @@ uv sync --frozen --python 3.12
 
 在终端输入一个 XYZ，窗口左侧使用 Pinocchio 纯位置 IK，右侧使用 RRT-Connect + PolicyIK。连续输入目标可以观察两条路径和末端误差。此命令需要 Python 3.12 可导入的 Pinocchio。若已装在另一个兼容环境，可将 `PINOCCHIO_SITE` 指向包含 `pinocchio/` 的 site-packages 目录。
 
+动图先展示 RS，再展示 DM。下方曲线按对数刻度显示末端位置误差（mm），白线对应左侧的 Pinocchio，红线对应右侧的 RRT-Connect + PolicyIK。
+
+![RS 和 DM 的两种 IK 轨迹与末端误差对比](docs/assets/compare-ik.gif)
+
 ## 在真机上使用
 
 从仓库根目录安装 SDK。RS 默认使用 SocketCAN 的 `can0`，DM 默认使用串口 `/dev/ttyACM0`。连接前核对型号与通道，并为运动和回零留出净空。RS 与 DM 均已完成真机 MIT 控制与连续轨迹实测验证。[RS 配置](config/rebotarm_rs.yaml) · [DM 配置](config/rebotarm_dm.yaml)
@@ -37,6 +45,10 @@ uv sync --frozen --python 3.12
 python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
 ```
+
+下图使用已有的 RS 编码器记录离线回放预检。红线表示模拟末端沿基座 Z 轴的位移，目标为上移 5 mm。
+
+![RS 模拟上移 5 mm 的位移曲线与末端误差](docs/assets/shadow-lift.gif)
 
 先运行只读预检。它采集六轴编码器，在模拟电机上预演上移 5 mm。检查通过后，下列命令会启动真机示例。
 
@@ -67,11 +79,16 @@ python3.10 -m venv .venv-hardware
 已到位，保持位置 / Holding · 6.81 s · 误差 0.30 mm / 0.02° · PPO 48（融合 11）
 ```
 
-无需连接机械臂即可用辨识 URDF [对比分阶段精调和连续融合](docs/development-notes.md#使用辨识参数的-mujoco-仿真)。以下命令给 RS 末端附加 100 g 仿真负载。
+无需连接机械臂即可用辨识 URDF [对比分阶段精调和连续融合](docs/development-notes.md#使用辨识参数的-mujoco-仿真)。以下命令分别给 RS 和 DM 末端附加 100 g 仿真负载。
 
 ```bash
 .venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_rs.yaml --payload-kg 0.1
+.venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_dm.yaml --payload-kg 0.1
 ```
+
+两款机械臂各带 100 g 仿真负载，保持初始姿态移向 `0.3 0.3 0.3`。左侧在路径结束后按需精调，右侧允许在减速时开始精调。本次 DM 两侧都直接到位，均耗时 3.35 秒。
+
+![RS 和 DM 带载位姿控制的分阶段与连续融合对比](docs/assets/sim-pose.gif)
 
 ### 动力学配置与辨识文件
 
@@ -179,6 +196,10 @@ from rebot_policyik_sdk.controllers import RebotArmEndPose
   --resume models/rs/b601_rs_pose_ppo.pth --updates 20 --out runs/pose-rs-next
 ```
 
+动图用随附权重回放局部模型的 48 步评估。每个点代表一组任务，横轴是位置误差，纵轴是姿态误差。白点同时满足 1 mm 和 1° 两项容差，右上角显示达标数量。
+
+![六维局部评估第 48 步，RS 有 977 组达标，DM 有 972 组达标，各 1024 组](docs/assets/eval-pose.gif)
+
 **纯位置 XYZ**　以下命令用 RS 权重续训，在一个窗口查看四个并行环境，再评估本次生成的策略。
 
 ```bash
@@ -189,6 +210,14 @@ from rebot_policyik_sdk.controllers import RebotArmEndPose
   --config rebotarm_rs.yaml --episodes 32 --tolerance 0.001
 ```
 
+下图依次展示 RS 和 DM 从各自权重续训时的四个并行环境。每格显示该环境的末端位置误差。
+
+![RS 和 DM 的四环境并行 PPO 采样](docs/assets/train-xyz.gif)
+
 训练 DM 时，将配置换为 `rebotarm_dm.yaml`、权重换为 `models/dm/b601_dm_ppo.zip`，并为训练和评估指定对应输出路径。从零训练可省略 `--resume`。
+
+下图用随附的 XYZ 权重各评估一个回合（随机种子 `10005`）。两款机械臂分别采样目标。下方曲线按对数刻度显示位置误差（mm），白线为 RS，红线为 DM，低于 0.001 mm 的值画在底线上。
+
+![RS 和 DM 在四秒 XYZ 评估回合中的轨迹和位置误差](docs/assets/eval-xyz.gif)
 
 [开发记录与实验结果](docs/development-notes.md) · [模型来源](models/THIRD_PARTY_MODELS.md)
