@@ -525,8 +525,6 @@ class PolicyIK:
             self._policy.config = self.hardware_config
             if self._policy.tracking is not None:
                 self._policy.tracking.friction_scale = parsed
-            if self._policy.feedforward is not None and isinstance(parsed, float):
-                self._policy.feedforward.friction_scale = parsed
 
     def _follow_measured(self, stamp, q):
         duration = self.hardware_config.gravity_compensation.transition_s

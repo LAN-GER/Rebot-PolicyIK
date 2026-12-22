@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from rebot_policyik_sdk import PolicyIK, __version__
 from rebot_policyik_sdk.cli import quiet_planner, run_cli
+from rebot_policyik_sdk.dynamics import CalibratedDynamics
 from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
 from rebot_policyik_sdk.policy import JOINTS
 from rebot_policyik_sdk.servo_io import DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
@@ -20,11 +21,8 @@ from motorbridge import Mode
 
 def _calibrated_model(xml, config, payload_kg):
     """Use MJCF contact geometry and the six rigid-body inertias of the identified URDF."""
-    from rebot_dynamics_id import FeedforwardCompensator
-
     rs = config.arm == "rs"
-    dynamics = FeedforwardCompensator(mode="urdf_rnea" if rs else "urdf_gravity",
-                                      urdf_path=config.gravity_urdf)
+    dynamics = CalibratedDynamics(config.gravity_urdf)
     rigid = dynamics.model
     spec = mujoco.MjSpec.from_file(str(xml))
     if rs:
@@ -80,7 +78,7 @@ def _calibrated_model(xml, config, payload_kg):
         payload.mass[0] = payload_kg
         payload.ipos[:] = tcp.pos
         payload.inertia[:] = .4 * payload_kg * .02**2
-    model.dof_armature[:] = dynamics.armature
+    model.dof_armature[:] = rigid.armature
     model.dof_damping[:] = rigid.damping
     model.dof_frictionloss[:] = rigid.friction
     mujoco.mj_setConst(model, mujoco.MjData(model))

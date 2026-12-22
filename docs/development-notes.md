@@ -201,7 +201,7 @@ uv run --frozen python -m rebot_policyik.sim_xyz
 
 移动和正常回零均在关节空间规划。执行每段时检查实测构型、上一参考、新参考和按测得速度外推一个控制周期的路径。模型包含底座、连杆、夹爪和基座坐标系地面，按仿真 MJCF 的碰撞过滤与装配排除对工作。SDK 用空载手指全开合行程的凸包处理独立控制的夹爪。外部障碍、工件和加装工具需现场留净空。路径沿边按至多 0.5° 的关节空间距离采样，每个碰撞几何体增加 0.75 mm 余量；真机定位误差由编码器估计。
 
-真机 SDK 0.6.0 自带六轴配置、运动学和动力学 URDF、碰撞模型及 PPO 权重。MotorBridge 提供 RS SocketCAN 和 DM 串口电机驱动，Pinocchio 计算正运动学和重力补偿。可在本仓库根目录用独立的 Python 3.10 环境安装。
+真机 SDK 0.6.0 自带六轴配置、运动学和动力学 URDF、碰撞模型及 PPO 权重。MotorBridge 提供 RS SocketCAN 和 DM 串口电机驱动，Pinocchio 计算正运动学、重力补偿和逆动力学前馈。可在本仓库根目录用独立的 Python 3.10 环境安装。
 
 ```bash
 python3.10 -m venv .venv-hardware
@@ -269,11 +269,13 @@ RS 与 DM 的辨识 URDF（[RS 辨识 URDF](../config/rs_calibration/ReBot_Arm_R
 - **DM**　使用 `arm_control_mode: mit` 和 `rate: 200`，从 `calibration_dir: dm_calibration` 加载单一辨识 URDF。质心、惯量、`<dynamics friction>` 摩擦参数与 `<torque_ripple>` 齿槽参数来自该 URDF。启动时先设置 MIT 模式再使能，运行时按控制阶段叠加重力、速度、摩擦、齿槽前馈和主机侧补充阻尼。[DM 配置](../config/rebotarm_dm.yaml) · [辨识 URDF](../config/dm_calibration/reBot-DevArm_identified.urdf)
 - **增益**　RS 和 DM 的 MIT 增益均直接在各自配置的 `joints` 中设置（自定义外层包装配置仍可用 `tracking_gains.kp/kd` 覆盖）。示例 9 的柔顺增益在 `gravity_compensation` 中调整。
 
-随仓库提供的 RS 配置使用 `friction_scale: [0.65, 0.30, 0.65, 0.70, 0.55, 0.40]`、`ki_scale: 0.2` 和 `ripple_scale: 1.0`，`rs_tracking: auto` 读取当前辨识文件后解析为 `full_dynamic_ripple`。DM 的 `friction_scale` 按 J1–J6 为 `[0.90, 0.65, 0.85, 0.50, 0.70, 0.75]`，`ripple_scale` 为 `1.0`。[RS 配置](../config/rebotarm_rs.yaml) · [DM 配置](../config/rebotarm_dm.yaml)
+随仓库提供的 RS 配置使用 `friction_scale: [0.65, 0.30, 0.65, 0.70, 0.55, 0.40]`、`ki_scale: 0.2` 和 `ripple_scale: 1.0`，`rs_tracking: auto` 读取当前辨识文件后解析为 `full_dynamic_ripple`。DM 的 `friction_scale` 按 J1–J6 为 `[0.90, 0.60, 0.90, 0.50, 0.65, 0.75]`，`ripple_scale` 为 `1.0`。[RS 配置](../config/rebotarm_rs.yaml) · [DM 配置](../config/rebotarm_dm.yaml)
 
-RS 的 `rs_tracking: auto` 根据辨识 URDF 中的 `<torque_ripple>` 标签选择模式：纯物理辨识 URDF 使用 `full_dynamic`（`urdf_rnea` + URDF 摩擦前馈 + 外环积分），包含 `<torque_ripple>` 谐波系数时使用 `full_dynamic_ripple`（支持每轴多个 `<harmonic order="..." cos_nm="..." sin_nm="..."/>`）。本机偏置和谐波适用于辨识时的机械臂及编码器零位，可用 [13_ripple_calibrate.py](../examples/13_ripple_calibrate.py) 按单机现场快速标定并直接写回 URDF。配置同时提供 `friction_scale`（摩擦前馈缩放，支持标量或 6 轴数组）、`ki_scale`（外环积分缩放）和 `ripple_scale`（齿槽前馈缩放）；若只需使用物理参数，可显式设置 `rs_tracking: full_dynamic` 或 `ripple_scale: 0.0`。同一目录留多份 URDF、缺失 URDF 或配置缺少 `calibration_dir` 时，加载会报错。
+两款机械臂共用 [dynamics.py](../rebot_policyik_sdk/dynamics.py)。手动拖动时，`pin.computeGeneralizedGravity` 根据实测关节角计算重力力矩。平滑跟踪时，`pin.rnea` 用参考角度、速度和加速度一次计算刚体力矩。若重力补偿使用实测角度，则保留参考轨迹的惯性和速度项，用 `g(q_meas) + (RNEA(q_ref, v_ref, a_ref) - g(q_ref))` 替换重力项。摩擦、齿槽和积分补偿由 SDK 单独计算。
 
-RS 全动力学跟踪在 **250 Hz 固定相位 MIT 发送循环**中运行（路径阶段上层反馈为 100 Hz，反馈新鲜时发送拍优先于反馈读取执行）：重力、惯量与摩擦前馈基于连续轨迹参考 `q_ref`、`v_ref`、`a_ref` 计算，**高阶齿槽前馈则单独按每轴实测角 + 平滑参考速度的时间外推 `q_rotor = q_meas + v_ref * clip(now - axis_stamps, 0, 0.02)` 锁相计算**；外环积分按反馈周期更新，带死区、低速门控与换向快速泄放。DM 在 **200 Hz 固定相位、发送拍优先 MIT 循环**（与 100 Hz 路径反馈严格 2:1 锁相）中发送位置参考、平滑样条速度前馈、MIT 增益以及 URDF 辨识重力、分轴 `tanh(v / 0.04)` 摩擦前馈与 `<torque_ripple>` 齿槽前馈，并对配置中超过达妙协议硬件上限（`5.0 Nm·s/rad`）的阻尼叠加主机侧零延迟粘性阻尼及轻量限幅积分 `DM_KI`。[DM 配置](../config/rebotarm_dm.yaml) · [DM 辨识目录](../config/dm_calibration/)
+RS 的 `rs_tracking: auto` 根据辨识 URDF 中的 `<torque_ripple>` 标签选择模式：纯物理辨识 URDF 使用 `full_dynamic`（Pinocchio RNEA + URDF 摩擦前馈 + 外环积分），包含 `<torque_ripple>` 谐波系数时使用 `full_dynamic_ripple`（支持每轴多个 `<harmonic order="..." cos_nm="..." sin_nm="..."/>`）。本机偏置和谐波适用于辨识时的机械臂及编码器零位，可用 [13_ripple_calibrate.py](../examples/13_ripple_calibrate.py) 按单机现场快速标定并直接写回 URDF。配置同时提供 `friction_scale`（摩擦前馈缩放，支持标量或 6 轴数组）、`ki_scale`（外环积分缩放）和 `ripple_scale`（齿槽前馈缩放）；若只需使用物理参数，可显式设置 `rs_tracking: full_dynamic` 或 `ripple_scale: 0.0`。同一目录留多份 URDF、缺失 URDF 或配置缺少 `calibration_dir` 时，加载会报错。
+
+RS 全动力学跟踪在 **250 Hz 固定相位 MIT 发送循环**中运行（路径阶段上层反馈为 100 Hz，反馈新鲜时发送拍优先于反馈读取执行）：重力、惯量与摩擦前馈基于连续轨迹参考 `q_ref`、`v_ref`、`a_ref` 计算，**高阶齿槽前馈则单独按每轴实测角 + 平滑参考速度的时间外推 `q_rotor = q_meas + v_ref * clip(now - axis_stamps, 0, 0.02)` 锁相计算**；外环积分按反馈周期更新，带死区、低速门控与换向快速泄放。DM 在 **200 Hz 固定相位、发送拍优先 MIT 循环**（与 100 Hz 路径反馈严格 2:1 锁相）中发送位置参考、平滑样条速度前馈、MIT 增益以及 RNEA 刚体力矩、分轴 `tanh(v / 0.04)` 摩擦前馈与 `<torque_ripple>` 齿槽前馈，并对配置中超过达妙协议硬件上限（`5.0 Nm·s/rad`）的阻尼叠加主机侧零延迟粘性阻尼及轻量限幅积分 `DM_KI`。[DM 配置](../config/rebotarm_dm.yaml) · [DM 辨识目录](../config/dm_calibration/)
 
 ### 在真机上输入末端位姿
 
@@ -315,13 +317,41 @@ RS 全动力学跟踪在 **250 Hz 固定相位 MIT 发送循环**中运行（路
 
 `--payload-kg` 在 TCP 附加球形惯量（半径 20 mm），控制器不预知这部分质量，也不增加碰撞几何。每行 JSON 的 `reference_restarts` 统计基础轨迹结束后六轴速度指令同时归零又重新非零的次数。另有仿真关节速度峰值、速度指令与前馈力矩最大单拍变化、到位时间及误差。时间从轨迹开始计算。仿真采用固定周期和理想反馈，未复现实际总线抖动、编码器量化、齿隙或温漂。
 
+#### Pinocchio 前馈验证
+
+以 [`0d6402e`](https://github.com/LAN-GER/Rebot-PolicyIK/commit/0d6402e592d55881baca26aa227691b9e505582d) 为基线，使用相同的辨识 URDF 和随附 PPO 权重，对照 SDK 直接调用 Pinocchio 前后的结果。测试使用 Pinocchio 3.9.0 和 MuJoCo 3.8.1，全程离线。
+
+**力矩对照**　用随机种子 `91000` 为每款机械臂生成 1000 组关节状态，分别检查重力、参考轨迹和混合状态下的力矩。六轴最大绝对差为 RS `1.11 × 10⁻¹⁶ N·m`、DM `2.22 × 10⁻¹⁶ N·m`。
+
+**闭环仿真**　从停放位保持初始姿态移向 `0.3 0.3 0.3` m。每种负载分别运行分阶段和融合控制。下表列出两种模式中较大的到位误差。替换前后，全部 12 组的到位时间、误差、重启次数及其他指标在仿真报告精度下均一致。[逐项对照 CSV](pinocchio-comparison.csv)
+
+| 型号 | 负载 (g) | 分阶段 (s) | 融合 (s) | 最大位置误差 (mm) | 最大姿态误差 (°) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RS | 0 | 3.780 | 3.712 | 0.2363 | 0.0290 |
+| RS | 100 | 3.920 | 3.772 | 0.2171 | 0.0420 |
+| RS | 150 | 3.992 | 3.880 | 0.2632 | 0.0465 |
+| DM | 0 | 3.350 | 3.350 | 0.2279 | 0.0652 |
+| DM | 100 | 3.350 | 3.350 | 0.9438 | 0.1680 |
+| DM | 250 | 3.870 | 3.780 | 0.7304 | 0.1908 |
+
+复跑当前实现时，在仓库根目录执行以下命令。每个负载输出两行 JSON，先分阶段、后融合。
+
+```bash
+for kg in 0 0.10 0.15; do
+  .venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_rs.yaml --payload-kg "$kg"
+done
+for kg in 0 0.10 0.25; do
+  .venv-hardware/bin/python -m rebot_policyik.sim_pose --config rebotarm_dm.yaml --payload-kg "$kg"
+done
+```
+
 #### RS 和 DM 位姿连续融合
 
-示例 10 即使只输入 XYZ，也保持输入时的姿态。RS 和 DM 的 `move_to_pose` 默认在最后一段减速的最后 400 毫秒内尝试融合。实测与规划位姿都须进入 6 mm 局部范围，旋转误差按 0.1 m/rad 换算。路径没有因跟踪滞后降速，规划与实测轴速均不超过 4°/s，实测角与当前参考及末路点的偏差均不超过 2°。在这些条件下，位置或姿态跟踪残差超过相应容差的 1.5 倍并持续至少一个 30 Hz 周期，才尝试首次修正。已在目标容差内时不启动融合。
+示例 10 即使只输入 XYZ，也保持输入时的姿态。RS 和 DM 的 `move_to_pose` 默认在最后一段减速的最后 400 毫秒内尝试融合。实测与规划位姿都须进入 6 mm 局部范围，旋转误差按 0.1 m/rad 换算。路径没有因跟踪滞后降速，规划与实测轴速均不超过 4°/s，实测角与当前参考及末路点的偏差均不超过 2°。首次修正要求位置或姿态跟踪残差持续超过阈值至少一个 30 Hz 周期。通常阈值为容差的 1.5 倍。最后 250 毫秒内，峰值轴速不超过 2°/s 时降至 1.15 倍。最后 100 毫秒内，峰值轴速不超过 1°/s 时降至 1 倍。已在目标容差内时不启动融合。
 
-控制器用未叠加修正的当前规划位姿加上末路点与目标之间的偏差，得到随轨迹移动的目标。六维 PPO 只修正实测位姿相对该目标的残差。修正权重从 6 mm 到 1 mm 按五次函数增大，并限制每拍变化和前 250 毫秒的增幅。考虑到机械臂仍在跟随轨迹，融合时 RS 按 0.6 秒、DM 按 1.2 秒响应时间限制新增修正。路径与修正的位置、速度、加速度同时叠加，修正只使用路径剩余的速度和加速度额度。每拍检查合成参考的提前量、局部范围、限位、碰撞和速度外推。路径结束时沿用未完成的曲线、PPO 历史和推理时钟，跳过固定等待。
+控制器用未叠加修正的当前规划位姿加上末路点与目标之间的偏差，得到随轨迹移动的目标。六维 PPO 只修正实测位姿相对该目标的残差。修正权重从 6 mm 到 1 mm 按五次函数增大，并限制每拍变化和前 250 毫秒的增幅。考虑到机械臂仍在跟随轨迹，路径执行期间，RS 和 DM 均按 0.6 秒响应时间限制新增修正。路径与修正的位置、速度、加速度同时叠加，修正只使用路径剩余的速度和加速度额度。每拍检查合成参考的提前量、局部范围、限位、碰撞和速度外推。路径结束时沿用未完成的曲线、PPO 历史和推理时钟，跳过固定等待。
 
-未触发融合时，DM 在最后路点保留 250 毫秒跟随时间，期间进入容差就直接判稳。仍需精调时采用 250 毫秒渐入和 600 毫秒响应时间。RS 和自由姿态 XYZ 任务保持 150 毫秒渐入和 300 毫秒响应时间。回零和连续样条不参与融合。示例 10 加 `--no-pose-blend` 或在 SDK 中设置 `PolicyIK(..., pose_blend=False)` 可关闭提前融合。
+未触发融合且路径结束后仍需精调时，RS 和 DM 均采用 150 毫秒渐入和 300 毫秒响应时间。回零和连续样条不参与融合。示例 10 加 `--no-pose-blend` 或在 SDK 中设置 `PolicyIK(..., pose_blend=False)` 可关闭提前融合。
 
 示例 10 用 `--verbose` 查看轨迹结束前实际加入的修正次数 `blend_updates` 和首次加入时的名义剩余时间 `blend_lead_ms`。总推理次数 `policy_evaluations` 包含融合期间的推理。诊断阶段 `blend` 表示轨迹和修正同时执行。
 
@@ -357,7 +387,7 @@ SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)
 | 常规位姿 / IK 控制 | **MIT 模式**（250 Hz 固定相位 + 发送拍优先） | **MIT 模式**（200 Hz 固定相位 + 发送拍优先，与 100 Hz 反馈 2:1 锁相） |
 | 规划与连续轨迹 | RRT-Connect 避碰规划 + `ContinuousTrajectoryMotion`（C2 样条流） | 同左 |
 | 末端精调（PolicyIK） | 30 Hz XYZ PPO / 6D PPO + **250 Hz 五次曲线叠加与前馈**（`stream_fine`） | 同左（200 Hz `stream_fine`） |
-| 动力学与前馈 | 辨识 URDF RNEA 动力学 + `<dynamics friction>` / 积分整形 + **多谐波 `<torque_ripple>` 转子角锁相前馈** | 辨识 URDF 重力 + **分轴 `<dynamics friction>` 摩擦前馈** + `<torque_ripple>` + 主机侧超 5.0 阻尼 + 轻积分 |
+| 动力学与前馈 | 辨识 URDF RNEA 动力学 + `<dynamics friction>` / 积分整形 + **多谐波 `<torque_ripple>` 转子角锁相前馈** | 辨识 URDF RNEA 动力学 + **分轴 `<dynamics friction>` 摩擦前馈** + `<torque_ripple>` + 主机侧超 5.0 阻尼 + 轻积分 |
 | 手动拖动（示例 9） | MIT 会话，纯重力补偿 + 低阻尼跟随（对齐 Seeed 体验） | 同左（统一 MIT 会话，直接加载 `config/dm_calibration/`） |
 | 示例 10 回零 | 45°/s 上限，目标为六轴 `0°`，逐轴 ±2° 判稳 | 45°/s 上限，目标为 `[0, -1, -1, 0, 0, 0]°`，逐轴 ±5° 判稳 |
 
@@ -443,7 +473,7 @@ SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)
 - **阶段 1（离线物理初值，`--offline-only`）**：用 Pinocchio `crba` 在工作空间采样计算各轴等效惯量 `I_eff = M_ii(q) + I_armature`、末端雅可比力臂 `L_i` 与辨识静摩擦 `Fc`，按带宽、抗静摩擦扰动下界、40:1 减速器 Stribeck 阻尼裕度及物理阻尼比安全包络 `[min_zeta, max_zeta]`（防止重负载大臂欠阻尼共振及小惯量 4310 腕部过阻尼颤振）自动推导初始 `kp / kd`、推荐频率（RS `250 Hz` / DM `200 Hz`）与保守摩擦前馈比例。
 - **阶段 2A（真机分轴摩擦校验）**：在无碰撞安全姿态下以 `6°/s`、`20°/s` 做双向密集正弦扫动，实测 `tau - g(q)`，自动识别 Stribeck 负斜率摩擦并给出安全 `friction_scale`（常规轴低于高速动摩擦 80%，检测到强 Stribeck 时提高至贴近低速黏滑区的 `0.90` 并输出推荐 Stribeck 增益），同时告警重力/走线偏置异常。
 - **阶段 2B（真机双速闭环安全寻优）**：通过 `PolicyIK.set_mit_gains()` / `set_friction_scale()` 在不失能不断连的前提下逐轴寻优，对 J1–J3 主轴默认叠加**低速（DM `6°/s`、RS `8°/s`，直击 Stribeck 黏滑与低速齿槽）+ 中速（DM `22°/s`、RS `15°/s`）双速复合打分**（`--single-speed` 可切回单速）；在 `[min_zeta, max_zeta]` 阻尼比包络内对 `kp` 与 `kd` 做对称双向搜索，基于 **16 位编码器位置残差 `q_meas - q_ref`** 做 `1.5–6 / 6–15 / 15–40 Hz` 加窗 FFT 打分，同时对 DM-4310 小惯量电机启用 `10–35 Hz` 速度颤振护栏（RS 仍免疫测速噪声），并内置 **≥5% 不劣化门控**，最终保留注释备份 `.bak` 写回对应配置 YAML。
-- **实机验证结果**：自动调参已在 RS 与 DM 双机型真机闭环通过，并对 DM `4340P` 搜索包络收紧为 `kp_max=260, kd_max=15.0, min_zeta=0.68` 防止大臂单轴过调——当前配置 RS 为 `kp=[150, 215, 215, 125, 130, 105]`、`kd=[14, 20, 22, 5.5, 6.5, 4.6]`、`friction_scale=[0.65, 0.30, 0.65, 0.70, 0.55, 0.40]`；DM 为 `kp=[195, 230, 240, 68, 50, 52]`、`kd=[13, 14, 14.5, 4.5, 2.0, 2.2]`、`friction_scale=[0.90, 0.65, 0.85, 0.50, 0.70, 0.75]`（见 [rebotarm_rs.yaml](../config/rebotarm_rs.yaml) 与 [rebotarm_dm.yaml](../config/rebotarm_dm.yaml)）。
+- **实机验证结果**：自动调参已在 RS 与 DM 双机型真机闭环通过，并对 DM `4340P` 搜索包络收紧为 `kp_max=260, kd_max=15.0, min_zeta=0.68` 防止大臂单轴过调——当次测试中 RS 为 `kp=[150, 215, 215, 125, 130, 105]`、`kd=[14, 20, 22, 5.5, 6.5, 4.6]`、`friction_scale=[0.65, 0.30, 0.65, 0.70, 0.55, 0.40]`；DM 为 `kp=[195, 230, 240, 68, 50, 52]`、`kd=[13, 14, 14.5, 4.5, 2.0, 2.2]`、`friction_scale=[0.90, 0.65, 0.85, 0.50, 0.70, 0.75]`（见 [rebotarm_rs.yaml](../config/rebotarm_rs.yaml) 与 [rebotarm_dm.yaml](../config/rebotarm_dm.yaml)）。
 
 ### 5. IK 规划、闭环鲁棒性与笛卡尔直线优化
 在完成双机型单 URDF MIT 控制与伺服 GC 冻结后，围绕 IK 规划质量、闭环鲁棒性与实用接口完成了两轮（P0 / P1）系统优化：

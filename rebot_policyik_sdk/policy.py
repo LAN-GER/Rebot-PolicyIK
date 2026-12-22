@@ -4,19 +4,13 @@ import numpy as np
 import pinocchio as pin
 import torch
 
+from .dynamics import CalibratedDynamics
 from .weights import load_actor
 from .hardware_config import JOINTS, load_config
 from .motion_planner import ROTATION_WEIGHT
 from .pose_io import POSE_FORMAT, POSE_INPUTS, POSE_SCALE, POSE_STEP, pose_observation
 from .servo_io import (APPROACH_TOLERANCE, CONTROL_DT, J2_ZERO_TOLERANCES_DEG, J3_ZERO_TOLERANCES_DEG,
-                       DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG, observation, reference_step_limit)
-
-
-def six(values):
-    a = np.asarray(values, dtype=float)
-    if a.shape != (6,) or not np.isfinite(a).all():
-        raise ValueError("Expected six finite arm joint values")
-    return a.copy()
+                       DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG, observation, reference_step_limit, six)
 
 
 class JointPolicy:
@@ -55,26 +49,16 @@ class JointPolicy:
         self.urdf_ripple = None
         self.use_gravity_feedforward = use_gravity_feedforward
         if use_gravity_feedforward:
-            try:
-                from rebot_dynamics_id import FeedforwardCompensator
-            except ModuleNotFoundError as exc:
-                if exc.name != "rebot_dynamics_id":
-                    raise
-                raise ImportError("Calibrated dynamics feedforward requires rebot-dynamics-id") from exc
-
+            self.feedforward = CalibratedDynamics(config.gravity_urdf)
             if config.rs_tracking:
                 from .rs_tracking import RSTracking
-                self.feedforward = FeedforwardCompensator(mode="urdf_rnea", urdf_path=config.gravity_urdf)
                 self.tracking = RSTracking(self.feedforward, config.gravity_urdf, config.rs_tracking,
                                            friction_scale=config.friction_scale,
                                            ki_scale=config.ki_scale, ripple_scale=config.ripple_scale)
             else:
                 from .rs_tracking import load_urdf_ripple
-                self.feedforward = FeedforwardCompensator(mode="urdf_rnea", urdf_path=config.gravity_urdf)
                 self.urdf_ripple = load_urdf_ripple(config.gravity_urdf, ripple_scale=config.ripple_scale)
             model = self.feedforward.model
-            if model.nq != 6 or list(model.names)[1:] != JOINTS:
-                raise ValueError("Gravity URDF must have six scalar joints in J1–J6 order")
             # Both built-in arms use the same joint names but have opposing axis signs.
             axes = pin.computeJointJacobians(model, self.feedforward.data, pin.neutral(model))
             sdk_axes = pin.computeJointJacobians(self.model, self.data, pin.neutral(self.model))
@@ -178,7 +162,7 @@ class JointPolicy:
         """Full URDF RNEA (gravity + Coriolis + link inertia) feedforward torque (N·m)."""
         if not self.use_gravity_feedforward or self.feedforward is None:
             return np.zeros(6)
-        tau = six(self.feedforward.compute(six(q), six(reference), six(velocity), six(acceleration)))
+        tau = six(self.feedforward.compute(q, reference, velocity, acceleration))
         limits = self.model.effortLimit[:6]
         return np.clip(tau, -limits, limits)
 
@@ -197,8 +181,7 @@ class JointPolicy:
     def gravity(self, q):
         if not self.use_gravity_feedforward:
             return np.zeros(6)
-        q = six(q)
-        gravity = six(self.feedforward.compute(q_meas=q))
+        gravity = six(self.feedforward.gravity(q))
         if np.any(np.abs(gravity) > self.model.effortLimit[:6]):
             raise ValueError("Gravity feedforward exceeds the URDF torque limit")
         return gravity

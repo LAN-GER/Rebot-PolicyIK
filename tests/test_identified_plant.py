@@ -18,7 +18,6 @@ class IdentifiedPlant(unittest.TestCase):
             with self.subTest(arm=name):
                 cfg = load_config(f"rebotarm_{name}.yaml")
                 plant = Plant(np.zeros(6), np.zeros(6), cfg.rate, cfg)
-                dynamics = plant.dynamics
                 rigid = pin.buildModelFromUrdf(str(cfg.gravity_urdf))
                 data = rigid.createData()
                 self.assertEqual(plant.model.nv, 6)
@@ -28,7 +27,7 @@ class IdentifiedPlant(unittest.TestCase):
                     mujoco.mj_forward(plant.model, plant.data)
                     inertia = np.empty((6, 6))
                     mujoco.mj_fullM(plant.model, inertia, plant.data.qM)
-                    expected = pin.crba(rigid, data, q) + np.diag(dynamics.armature)
+                    expected = pin.crba(rigid, data, q)
                     np.testing.assert_allclose(inertia, expected, atol=1e-10)
                     np.testing.assert_allclose(plant.data.qfrc_bias,
                                                pin.computeGeneralizedGravity(rigid, data, q), atol=1e-10)

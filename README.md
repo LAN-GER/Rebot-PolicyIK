@@ -6,6 +6,8 @@ Rebot-PolicyIK 为 reBot B601-RS 和 B601-DM 提供六轴逆运动学控制。�
 
 **版本**　训练与仿真 0.1.0 · 真机 SDK 0.6.0
 
+**动力学前馈**　RS 和 DM 直接用 Pinocchio 计算重力和逆动力学力矩，SDK 安装时无需下载辨识工具。更换实现后，[12 组 MuJoCo 对照仿真](docs/development-notes.md#pinocchio-前馈验证)的各项报告指标均与原实现一致。
+
 **位姿控制更新**　RS 和 DM 现在分别使用独立的六维 PPO 权重。末端接近目标时，控制器可在路径减速期间开始修正，减少停下后再次起动的情况。[与上一版的对比及 24 组仿真结果](docs/development-notes.md#位姿控制改动对比)
 
 ## 在仿真中输入第一个目标
@@ -50,7 +52,7 @@ python3.10 -m venv .venv-hardware
 
 ### 动力学配置与辨识文件
 
-本工程已统一为**全参数辨识版本**，所有真机配置（[RS 配置](config/rebotarm_rs.yaml) 与 [DM 配置](config/rebotarm_dm.yaml)）均默认通过 `calibration_dir` 加载辨识动力学文件，安装 SDK 时会自动安装 `rebot-dynamics-id` 前馈依赖。上游动力学参数辨识参考 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification)，直接使用其辨识完成后导出的 URDF 即可。
+[RS](config/rebotarm_rs.yaml) 和 [DM](config/rebotarm_dm.yaml) 都通过 `calibration_dir` 加载辨识后的 URDF。SDK 直接调用 [Pinocchio](rebot_policyik_sdk/dynamics.py) 计算重力补偿和运动中的逆动力学前馈（RNEA），再按控制阶段叠加摩擦和齿槽转矩补偿。辨识工具只在离线生成 URDF 时使用。
 
 1. 使用 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) 完成本机动力学参数辨识，停止当前控制程序；
 2. 将 **RS** 或 **DM** 导出的**单个辨识 URDF 文件**（辨识惯量、质心与 `<dynamics friction>` 摩擦参数均内嵌于 URDF 中）分别放入 [config/rs_calibration/](config/rs_calibration/) 或 [config/dm_calibration/](config/dm_calibration/)，替换上一份（保留导出文件名即可，模型网格、MJCF 和辨识报告无需复制）；
@@ -157,7 +159,9 @@ RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scal
 .venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml
 ```
 
-DM 的六轴 IK、保持、手动拖动与回零统一使用 **MIT 模式**（[DM 配置](config/rebotarm_dm.yaml) 设置 `arm_control_mode: mit`、`rate: 200` 与 `calibration_dir: dm_calibration`），与 100 Hz 路径反馈严格 `2:1` 锁相并启用发送拍优先；直接加载 [config/dm_calibration/reBot-DevArm_identified.urdf](config/dm_calibration/reBot-DevArm_identified.urdf) 中的辨识重力、分轴 `<dynamics friction>` 摩擦前馈（`friction_scale`）与 `<torque_ripple>` 齿槽前馈，并在运行中自动叠加样条速度前馈、主机侧补充阻尼（突破达妙协议 `kd ≤ 5.0` 上限）及轻量限幅积分。[DM 配置](config/rebotarm_dm.yaml) · [DM 辨识目录](config/dm_calibration/) · [开发文档](docs/development-notes.md#动力学配置和增益)
+DM 的六轴 IK、保持、手动拖动与回零统一使用 **MIT 模式**。`arm_control_mode: mit`、`rate: 200` 与 `calibration_dir: dm_calibration` 由型号配置指定。200 Hz 发送循环与 100 Hz 路径反馈严格按 2:1 锁相，优先发送指令。
+
+运动时，SDK 直接用 [DM 辨识 URDF](config/dm_calibration/reBot-DevArm_identified.urdf) 计算 RNEA 刚体力矩，并按控制阶段叠加分轴摩擦前馈（`friction_scale`）、齿槽前馈（`<torque_ripple>`）、样条速度前馈和限幅积分。配置的 `kd` 超过达妙协议上限 5.0 时，主机侧补足阻尼。[DM 配置](config/rebotarm_dm.yaml) · [DM 辨识目录](config/dm_calibration/) · [开发文档](docs/development-notes.md#动力学配置和增益)
 
 DM 配置允许 J2、J3 的零位反馈分别达到 +2° 和 +3°，两轴的位置指令上限为 0°。位姿控制退出时，DM 的停放目标为 `home_deg: [0, -1, -1, 0, 0, 0]`，逐轴判稳容差为 `home_tolerance_deg: 5.0`，单位均为度。RS 的停放目标为六轴 0°，逐轴判稳容差为 ±2°。
 
@@ -252,7 +256,8 @@ rebot-PolicyIK/
 │   ├── controller.py           # 250/200 Hz 固定相位发送优先 MIT 主控循环
 │   ├── motion.py               # C2 S 曲线 / 样条规划、末端融合与碰撞安全护栏
 │   ├── motion_planner.py       # 数值 IK、直线快速通道与 OMPL RRT-Connect 避障
-│   ├── policy.py / pose_io.py  # TorchScript 策略加载、6D 残差推理与 RNEA 动力学接口
+│   ├── policy.py / pose_io.py  # TorchScript 策略加载与 6D 残差推理
+│   ├── dynamics.py             # RS / DM 共享的 Pinocchio 重力补偿和 RNEA 前馈
 │   ├── rs_bus.py               # RS（SocketCAN）/ DM（串口桥）MIT 通信与反馈校验
 │   ├── rs_tracking.py          # URDF 摩擦/齿槽加载、RS 跟踪与在线错相自保护
 │   ├── mit_autotune.py         # 两阶段离线物理估算与闭环寻优核心库
@@ -270,6 +275,7 @@ rebot-PolicyIK/
 ├── docs/                       # 中英文开发文档、基准数据与演示动图
 │   ├── development-notes.md    # 中文开发记录、技术路线与实验结果
 │   ├── development-notes.en.md # English development notes & roadmap
+│   ├── pinocchio-comparison.csv # Pinocchio 前馈替换前后的 12 组仿真对照
 │   ├── pose-comparison.csv     # 位姿控制 24 组离线仿真基准对比数据
 │   └── assets/                 # README 使用的仿真与评估动图
 ├── tests/                      # 离线单元测试与回归验证套件（硬件 SDK + 仿真）

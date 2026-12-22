@@ -1,6 +1,5 @@
 """Inspect example 9's MIT packets and shutdown with in-memory motors."""
 
-from importlib.util import find_spec
 from itertools import product
 from pathlib import Path
 from runpy import run_path
@@ -46,10 +45,36 @@ def wait_for(condition):
         sleep(.005)
 
 
-class HandGuiding(unittest.TestCase):
-    @unittest.skipUnless(find_spec("rebot_dynamics_id"), "requires the dynamics extra")
+class Feedforward(unittest.TestCase):
+    def test_both_arms_use_calibrated_gravity_and_reference_dynamics(self):
+        for name, sign in (("rs", 1), ("dm", -1)):
+            with self.subTest(arm=name):
+                policy = PolicyIK(config_path=f"rebotarm_{name}.yaml")._policy
+                model = pin.buildModelFromUrdf(str(policy.config.gravity_urdf))
+                data = model.createData()
+                ref = sign * np.array([.4, .8, .7, -.2, .1, -.3])
+                q = ref + [.012, -.004, .002, .007, -.005, -.01]
+                vel = np.array([.11, .2, -.12, -.06, .03, .16])
+                acc = np.array([.3, -.5, -.1, .1, -.3, .05])
+                # Independently assemble M(q_ref) a_ref + C(q_ref, v_ref) v_ref.
+                motion = pin.crba(model, data, ref) @ acc
+                motion += pin.computeCoriolisMatrix(model, data, ref, vel) @ vel
+                for posture in (ref, q):
+                    gravity = pin.computeGeneralizedGravity(model, data, posture).copy()
+                    np.testing.assert_allclose(policy.gravity(posture), gravity, atol=1e-12)
+                    np.testing.assert_allclose(policy.dynamic_torque(posture, ref, vel, acc),
+                                               gravity + motion, atol=1e-12)
+
+    def test_invalid_joint_vectors_are_rejected_before_rnea(self):
+        policy = PolicyIK(config_path="rebotarm_dm.yaml")._policy
+        q = np.zeros(6)
+        for bad in (np.zeros(5), np.full(6, np.nan), np.full(6, np.inf)):
+            with self.assertRaises(ValueError):
+                policy.gravity(bad)
+            with self.assertRaises(ValueError):
+                policy.dynamic_torque(q, q, bad, q)
+
     def test_rs_dynamic_torque_matches_reference_controller(self):
-        from rebot_dynamics_id import FeedforwardCompensator
         from rebot_policyik_sdk.rs_tracking import (
             INTEGRAL_DEADBAND, INTEGRAL_DECAY_RATE, INTEGRAL_GATE_SPEED, KI, load_urdf_ripple, urdf_friction_torque,
         )
@@ -61,8 +86,12 @@ class HandGuiding(unittest.TestCase):
         ref = q + [.012, -.004, .002, .007, -.005, -.01]
         vel = np.array([.11, .2, -.12, -.06, .03, .16])
         acc = np.array([.3, -.5, -.1, .1, -.3, .05])
-        comp = FeedforwardCompensator(mode="urdf_rnea", urdf_path=cfg.gravity_urdf)
-        expected = comp.compute(q, ref, vel, acc) + urdf_friction_torque(comp.model, vel, cfg.friction_scale)
+        model = pin.buildModelFromUrdf(str(cfg.gravity_urdf))
+        data = model.createData()
+        expected = pin.rnea(model, data, ref, vel, acc).copy()
+        expected -= pin.computeGeneralizedGravity(model, data, ref)
+        expected += pin.computeGeneralizedGravity(model, data, q)
+        expected += urdf_friction_torque(model, vel, cfg.friction_scale)
         ripple = load_urdf_ripple(cfg.gravity_urdf, ripple_scale=cfg.ripple_scale)
         self.assertIsNotNone(ripple)
         expected_ref = expected + ripple.torque(ref)
@@ -77,7 +106,8 @@ class HandGuiding(unittest.TestCase):
         policy.tracking.update_integral(q, ref, np.zeros(6), .03)
         np.testing.assert_allclose(policy.tracking.integral, integral * np.exp(-.03 * INTEGRAL_DECAY_RATE))
 
-    @unittest.skipUnless(find_spec("rebot_dynamics_id"), "requires the dynamics extra")
+
+class HandGuiding(unittest.TestCase):
     @patch("rebot_policyik_sdk.rs_bus.Controller")
     def test_rs_tracking_sends_calibrated_hold_and_moving_velocity(self, driver):
         from rebot_policyik_sdk.actuator import RebotArm

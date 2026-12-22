@@ -15,6 +15,13 @@ J2_ZERO_TOLERANCES_DEG = (ZERO_FEEDBACK_TOLERANCE_DEG, 0.10, 0.125, DEFAULT_J2_Z
 J3_ZERO_TOLERANCES_DEG = (ZERO_FEEDBACK_TOLERANCE_DEG, 0.10, 0.125, DEFAULT_J3_ZERO_DEG)
 
 
+def six(values):
+    a = np.asarray(values, dtype=float)
+    if a.shape != (6,) or not np.isfinite(a).all():
+        raise ValueError("Expected six finite arm joint values")
+    return a.copy()
+
+
 def add_zero_tolerance_arguments(parser):
     for joint, default, choices in ((2, DEFAULT_J2_ZERO_DEG, J2_ZERO_TOLERANCES_DEG),
                                     (3, DEFAULT_J3_ZERO_DEG, J3_ZERO_TOLERANCES_DEG)):

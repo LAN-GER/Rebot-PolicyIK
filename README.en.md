@@ -6,6 +6,8 @@ Rebot-PolicyIK provides six-axis inverse kinematics for the reBot B601-RS and B6
 
 **Versions**　Training and simulation 0.1.0 · Hardware SDK 0.6.0
 
+**Dynamics feedforward**　RS and DM now use Pinocchio directly for gravity and inverse dynamics. SDK installation no longer downloads the identification tools. All reported metrics matched the previous implementation in [12 MuJoCo comparisons](docs/development-notes.en.md#pinocchio-feedforward-validation).
+
 **Pose control update**　RS and DM can now apply 6D PPO corrections during final deceleration to reduce stop-and-restart motion. [Changes since the previous revision and 24 simulation runs](docs/development-notes.en.md#pose-control-comparison)
 
 ## Quick start in simulation
@@ -50,7 +52,7 @@ python3.10 -m venv .venv-hardware
 
 ### Dynamics profiles and calibration files
 
-Both hardware profiles load their calibration through `calibration_dir`, using calibrated URDFs exported by the upstream [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) repository. The SDK installs `rebot-dynamics-id` as a runtime feedforward dependency. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
+Both hardware profiles load their calibration through `calibration_dir`, using calibrated URDFs exported by the upstream [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) repository. The SDK calls [Pinocchio](rebot_policyik_sdk/dynamics.py) directly for gravity compensation and inverse dynamics (RNEA). It adds friction and cogging compensation according to the control stage. Identification tools are only needed to produce the URDF offline. [RS profile](config/rebotarm_rs.yaml) · [DM profile](config/rebotarm_dm.yaml)
 
 1. Run dynamics identification with [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) and stop any active controller.
 2. Place the **single exported calibrated URDF** (with identified inertial properties and `<dynamics friction>` embedded) into [config/rs_calibration/](config/rs_calibration/) for RS or [config/dm_calibration/](config/dm_calibration/) for DM, replacing the previous file (keep the original export name; meshes, MJCFs, and reports do not need to be copied).
@@ -157,7 +159,7 @@ Each arm carries a simulated 100 g load and moves to `0.3 0.3 0.3` while holding
 .venv-hardware/bin/python examples/10_policyIK_pose.py --config rebotarm_dm.yaml
 ```
 
-DM uses **MIT mode** uniformly for six-axis IK, holding, hand guiding, and homing ([rebotarm_dm.yaml](config/rebotarm_dm.yaml) sets `arm_control_mode: mit`, `rate: 200` locked 2:1 to 100 Hz path feedback with send-first scheduling, and `calibration_dir: dm_calibration`). It loads [config/dm_calibration/reBot-DevArm_identified.urdf](config/dm_calibration/reBot-DevArm_identified.urdf) directly for calibrated gravity, per-axis `<dynamics friction>` Stribeck feedforward (`friction_scale`), and `<torque_ripple>` cogging feedforward, alongside spline velocity feedforward, host-side extra damping above Damiao's `5.0 Nm·s/rad` wire cap, and a gentle bounded integral term. [DM profile](config/rebotarm_dm.yaml) · [DM calibration directory](config/dm_calibration/) · [Development notes](docs/development-notes.en.md#dynamics-profiles-and-gains)
+DM uses **MIT mode** uniformly for six-axis IK, holding, hand guiding, and homing ([rebotarm_dm.yaml](config/rebotarm_dm.yaml) sets `arm_control_mode: mit`, `rate: 200` locked 2:1 to 100 Hz path feedback with send-first scheduling, and `calibration_dir: dm_calibration`). It loads [config/dm_calibration/reBot-DevArm_identified.urdf](config/dm_calibration/reBot-DevArm_identified.urdf) directly for rigid-body inverse dynamics (RNEA), per-axis `<dynamics friction>` Stribeck feedforward (`friction_scale`), and `<torque_ripple>` cogging feedforward, alongside spline velocity feedforward, host-side extra damping above Damiao's `5.0 Nm·s/rad` wire cap, and a gentle bounded integral term. [DM profile](config/rebotarm_dm.yaml) · [DM calibration directory](config/dm_calibration/) · [Development notes](docs/development-notes.en.md#dynamics-profiles-and-gains)
 
 The DM profile accepts zero-position readings up to +2° for J2 and +3° for J3. Both joints have a 0° position command ceiling. On exit from pose control, DM targets `home_deg: [0, -1, -1, 0, 0, 0]` with a per-joint settling tolerance of `home_tolerance_deg: 5.0`, in degrees. RS targets six zeros with a ±2° tolerance per joint.
 
@@ -252,7 +254,8 @@ rebot-PolicyIK/
 │   ├── controller.py           # 250/200 Hz fixed-phase, send-first MIT control loop
 │   ├── motion.py               # C2 S-curve / spline streaming, tail blending & safety guards
 │   ├── motion_planner.py       # Numerical IK, direct-edge fast path & OMPL RRT-Connect
-│   ├── policy.py / pose_io.py  # TorchScript actors, 6D refinement & RNEA dynamics interface
+│   ├── policy.py / pose_io.py  # TorchScript actors and 6D refinement
+│   ├── dynamics.py             # Pinocchio gravity and RNEA feedforward for RS and DM
 │   ├── rs_bus.py               # RS (SocketCAN) / DM (serial bridge) MIT transport & checks
 │   ├── rs_tracking.py          # URDF friction/ripple loaders, RS tracking & phase guard
 │   ├── mit_autotune.py         # Two-stage offline physics estimator & closed-loop tuner
@@ -270,6 +273,7 @@ rebot-PolicyIK/
 ├── docs/                       # Bilingual dev notes, benchmark CSV & demo GIFs
 │   ├── development-notes.md    # Chinese development notes, roadmap & measurements
 │   ├── development-notes.en.md # English development notes, roadmap & measurements
+│   ├── pinocchio-comparison.csv # 12 simulation comparisons for the Pinocchio migration
 │   ├── pose-comparison.csv     # 24-run offline pose-control benchmark table
 │   └── assets/                 # Simulation and evaluation GIFs used in README
 ├── tests/                      # Offline unit & regression test suite (SDK + simulation)
