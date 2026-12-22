@@ -1,10 +1,21 @@
 # Rebot-PolicyIK
 
+![PolicyIK inverse kinematics for the B601-RS and B601-DM, showing six joints and the end-effector path to the target](docs/assets/policyik-cover.png)
+
+<p align="center">
+  <img src="https://img.shields.io/badge/PolicyIK-v0.1.0-E43824.svg" alt="PolicyIK training and simulation v0.1.0" />
+  <img src="https://img.shields.io/badge/MuJoCo-3.8.1-teal.svg" alt="MuJoCo 3.8.1" />
+  <img src="https://img.shields.io/badge/Python-3.12%20%2F%203.10-blue.svg" alt="Python 3.12 / 3.10" title="Python 3.12 for training and simulation, Python 3.10 for the hardware SDK examples" />
+  <img src="https://img.shields.io/badge/SDK-v0.6.0-brightgreen.svg" alt="Hardware SDK v0.6.0" />
+  <br />
+  <img src="https://img.shields.io/badge/Platform-Linux%20x86--64-orange.svg" alt="Linux x86-64" />
+</p>
+
+<p align="center"><strong>MuJoCo Simulation · RRT-Connect · 6D PolicyIK · MIT Control · Auto Calibration</strong></p>
+
 [简体中文](README.md) · English
 
 Rebot-PolicyIK provides six-axis inverse kinematics for the reBot B601-RS and B601-DM. Give it a target position or pose in the base frame. RRT-Connect plans a collision-checked path for the whole arm, then PolicyIK uses joint feedback to refine the endpoint. Each arm comes with separate PPO policies for free-orientation XYZ and full pose control.
-
-**Versions**　Training and simulation 0.1.0 · Hardware SDK 0.6.0
 
 **Dynamics feedforward**　RS and DM now use Pinocchio directly for gravity and inverse dynamics. SDK installation no longer downloads the identification tools. All reported metrics matched the previous implementation in [12 MuJoCo comparisons](docs/development-notes.en.md#pinocchio-feedforward-validation).
 

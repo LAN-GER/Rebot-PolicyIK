@@ -1,10 +1,21 @@
 # Rebot-PolicyIK
 
+![B601-RS 和 B601-DM 的 PolicyIK 逆运动学示意图，展示六个关节和末端到达目标的轨迹](docs/assets/policyik-cover.png)
+
+<p align="center">
+  <img src="https://img.shields.io/badge/PolicyIK-v0.1.0-E43824.svg" alt="PolicyIK 训练与仿真 v0.1.0" />
+  <img src="https://img.shields.io/badge/MuJoCo-3.8.1-teal.svg" alt="MuJoCo 3.8.1" />
+  <img src="https://img.shields.io/badge/Python-3.12%20%2F%203.10-blue.svg" alt="Python 3.12 / 3.10" title="训练与仿真使用 Python 3.12，真机 SDK 示例使用 Python 3.10" />
+  <img src="https://img.shields.io/badge/SDK-v0.6.0-brightgreen.svg" alt="真机 SDK v0.6.0" />
+  <br />
+  <img src="https://img.shields.io/badge/Platform-Linux%20x86--64-orange.svg" alt="Linux x86-64" />
+</p>
+
+<p align="center"><strong>MuJoCo 仿真 · RRT-Connect · 6D PolicyIK · MIT 控制 · 自动标定</strong></p>
+
 简体中文 · [English](README.en.md)
 
 Rebot-PolicyIK 为 reBot B601-RS 和 B601-DM 提供六轴逆运动学控制。输入基座系目标位置或位姿，RRT-Connect 为整条机械臂规划避碰路径，PolicyIK 在目标附近根据关节反馈精调。仓库附带两款机械臂各自的 PPO 权重，可以直接在 MuJoCo 中试用。
-
-**版本**　训练与仿真 0.1.0 · 真机 SDK 0.6.0
 
 **动力学前馈**　RS 和 DM 直接用 Pinocchio 计算重力和逆动力学力矩，SDK 安装时无需下载辨识工具。更换实现后，[12 组 MuJoCo 对照仿真](docs/development-notes.md#pinocchio-前馈验证)的各项报告指标均与原实现一致。
 
