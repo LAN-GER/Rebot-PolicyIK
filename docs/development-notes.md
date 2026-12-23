@@ -263,17 +263,17 @@ DM 位姿控制在 J3 实测角位于 `[-3°, +3°]` 时，先检查 `min(J3 实
 
 ### 动力学配置和增益
 
-RS 与 DM 的辨识 URDF（[RS 辨识 URDF](../config/rs_calibration/ReBot_Arm_RS_identified_rs_20261215_152724.urdf) / [DM 辨识 URDF](../config/dm_calibration/reBot-DevArm_identified.urdf)）由上游动力学参数辨识仓库 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) 辨识完成后导出。示例 13 将单机齿槽标定系数直接写入该 URDF 的 `<torque_ripple>` 标签，首次写回时会在原文件旁生成 `.bak` 备份（Git 自动忽略）。下文的真机测试数据对应各次试验当时的标定参数。
+RS 与 DM 的辨识 URDF（[RS 辨识 URDF](../config/rs_calibration/ReBot_Arm_RS_identified.urdf) / [DM 辨识 URDF](../config/dm_calibration/reBot-DevArm_identified.urdf)）由上游动力学参数辨识仓库 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) 辨识完成后导出。示例 13 将单机齿槽标定系数直接写入该 URDF 的 `<torque_ripple>` 标签，首次写回时会在原文件旁生成 `.bak` 备份（Git 自动忽略）。下文的真机测试数据对应各次试验当时的标定参数。
 
-- **RS**　[RS 配置](../config/rebotarm_rs.yaml)统一通过 `calibration_dir: rs_calibration` 加载单一辨识 URDF（内嵌辨识质心/惯量、`<dynamics friction>` 摩擦参数与 `<torque_ripple>` 齿槽参数），并直接配置 MIT 增益与 `friction_scale`、`ki_scale`、`ripple_scale`。示例 10 默认通过 `config/rebotarm.yaml` 选择此配置，`--check-only` 会打印实际文件和解析后的模式，然后离线退出。完整的更新步骤见[快速使用](../README.md#动力学配置与辨识文件)。[RS 配置](../config/rebotarm_rs.yaml) · [辨识 URDF](../config/rs_calibration/ReBot_Arm_RS_identified_rs_20261215_152724.urdf)
+- **RS**　[RS 配置](../config/rebotarm_rs.yaml)统一通过 `calibration_dir: rs_calibration` 加载单一辨识 URDF（内嵌辨识质心/惯量、`<dynamics friction>` 摩擦参数与 `<torque_ripple>` 齿槽参数），并直接配置 MIT 增益与 `friction_scale`、`ki_scale`、`ripple_scale`。示例 10 默认通过 `config/rebotarm.yaml` 选择此配置，`--check-only` 会打印实际文件和解析后的模式，然后离线退出。完整的更新步骤见[快速使用](../README.md#动力学配置与辨识文件)。[RS 配置](../config/rebotarm_rs.yaml) · [辨识 URDF](../config/rs_calibration/ReBot_Arm_RS_identified.urdf)
 - **DM**　使用 `arm_control_mode: mit` 和 `rate: 200`，从 `calibration_dir: dm_calibration` 加载单一辨识 URDF。质心、惯量、`<dynamics friction>` 摩擦参数与 `<torque_ripple>` 齿槽参数来自该 URDF。启动时先设置 MIT 模式再使能，运行时按控制阶段叠加重力、速度、摩擦、齿槽前馈和主机侧补充阻尼。[DM 配置](../config/rebotarm_dm.yaml) · [辨识 URDF](../config/dm_calibration/reBot-DevArm_identified.urdf)
 - **增益**　RS 和 DM 的 MIT 增益均直接在各自配置的 `joints` 中设置（自定义外层包装配置仍可用 `tracking_gains.kp/kd` 覆盖）。示例 9 的柔顺增益在 `gravity_compensation` 中调整。
 
-随仓库提供的 RS 配置使用 `friction_scale: [0.65, 0.30, 0.65, 0.70, 0.55, 0.40]`、`ki_scale: 0.2` 和 `ripple_scale: 1.0`，`rs_tracking: auto` 读取当前辨识文件后解析为 `full_dynamic_ripple`。DM 的 `friction_scale` 按 J1–J6 为 `[0.90, 0.60, 0.90, 0.50, 0.65, 0.75]`，`ripple_scale` 为 `1.0`。[RS 配置](../config/rebotarm_rs.yaml) · [DM 配置](../config/rebotarm_dm.yaml)
+随仓库提供的 RS 配置使用 `friction_scale: [0.40, 0.50, 0.70, 0.70, 0.50, 0.40]`、`ki_scale: 0.2` 和 `ripple_scale: [0.80, 1.0, 0.75, 0.95, 1.0, 1.0]`，`rs_tracking: auto` 读取当前辨识文件后解析为 `full_dynamic_ripple`。DM 的 `friction_scale` 按 J1–J6 为 `[0.90, 0.60, 0.90, 0.50, 0.65, 0.75]`，`ripple_scale` 为 `1.0`。[RS 配置](../config/rebotarm_rs.yaml) · [DM 配置](../config/rebotarm_dm.yaml)
 
 两款机械臂共用 [dynamics.py](../rebot_policyik_sdk/dynamics.py)。手动拖动时，`pin.computeGeneralizedGravity` 根据实测关节角计算重力力矩。平滑跟踪时，`pin.rnea` 用参考角度、速度和加速度一次计算刚体力矩。若重力补偿使用实测角度，则保留参考轨迹的惯性和速度项，用 `g(q_meas) + (RNEA(q_ref, v_ref, a_ref) - g(q_ref))` 替换重力项。摩擦、齿槽和积分补偿由 SDK 单独计算。
 
-RS 的 `rs_tracking: auto` 根据辨识 URDF 中的 `<torque_ripple>` 标签选择模式：纯物理辨识 URDF 使用 `full_dynamic`（Pinocchio RNEA + URDF 摩擦前馈 + 外环积分），包含 `<torque_ripple>` 谐波系数时使用 `full_dynamic_ripple`（支持每轴多个 `<harmonic order="..." cos_nm="..." sin_nm="..."/>`）。本机偏置和谐波适用于辨识时的机械臂及编码器零位，可用 [13_ripple_calibrate.py](../examples/13_ripple_calibrate.py) 按单机现场快速标定并直接写回 URDF。配置同时提供 `friction_scale`（摩擦前馈缩放，支持标量或 6 轴数组）、`ki_scale`（外环积分缩放）和 `ripple_scale`（齿槽前馈缩放）；若只需使用物理参数，可显式设置 `rs_tracking: full_dynamic` 或 `ripple_scale: 0.0`。同一目录留多份 URDF、缺失 URDF 或配置缺少 `calibration_dir` 时，加载会报错。
+RS 的 `rs_tracking: auto` 根据辨识 URDF 中的 `<torque_ripple>` 标签选择模式：纯物理辨识 URDF 使用 `full_dynamic`（Pinocchio RNEA + URDF 摩擦前馈 + 外环积分），包含 `<torque_ripple>` 谐波系数时使用 `full_dynamic_ripple`（支持每轴多个 `<harmonic order="..." cos_nm="..." sin_nm="..."/>`）。本机偏置和谐波适用于辨识时的机械臂及编码器零位，可用 [13_ripple_calibrate.py](../examples/13_ripple_calibrate.py) 按单机现场快速标定并直接写回 URDF。配置同时提供 `friction_scale`（摩擦前馈缩放，支持标量或 6 轴数组）、`ki_scale`（外环积分缩放）和 `ripple_scale`（齿槽前馈缩放，支持标量或 6 轴数组）；若只需使用物理参数，可显式设置 `rs_tracking: full_dynamic` 或 `ripple_scale: 0.0`。同一目录留多份 URDF、缺失 URDF 或配置缺少 `calibration_dir` 时，加载会报错。
 
 RS 全动力学跟踪在 **250 Hz 固定相位 MIT 发送循环**中运行（路径阶段上层反馈为 100 Hz，反馈新鲜时发送拍优先于反馈读取执行）：重力、惯量与摩擦前馈基于连续轨迹参考 `q_ref`、`v_ref`、`a_ref` 计算，**高阶齿槽前馈则单独按每轴实测角 + 平滑参考速度的时间外推 `q_rotor = q_meas + v_ref * clip(now - axis_stamps, 0, 0.02)` 锁相计算**；外环积分按反馈周期更新，带死区、低速门控与换向快速泄放。DM 在 **200 Hz 固定相位、发送拍优先 MIT 循环**（与 100 Hz 路径反馈严格 2:1 锁相）中发送位置参考、平滑样条速度前馈、MIT 增益以及 RNEA 刚体力矩、分轴 `tanh(v / 0.04)` 摩擦前馈与 `<torque_ripple>` 齿槽前馈，并对配置中超过达妙协议硬件上限（`5.0 Nm·s/rad`）的阻尼叠加主机侧零延迟粘性阻尼及轻量限幅积分 `DM_KI`。[DM 配置](../config/rebotarm_dm.yaml) · [DM 辨识目录](../config/dm_calibration/)
 
@@ -421,7 +421,7 @@ SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)
 #### 阶段 4：单机多谐波齿槽脉动标定与前馈（`full_dynamic_ripple`）
 - **现象与根因**：对 `15°/s` 遥测做空间阶次扫描，定位到低速微抖主要由电机+行星减速器磁齿槽主导——**RS-06（J1–J3，9:1 × 14 极对）为 `k=126` 及其倍频 `k=252`**，**RS-00（J4–J6，10:1）为 `k=140 / 240 / 280`**。
 - **改进**：
-  1. 编写单机标定工具 [13_ripple_calibrate.py](../examples/13_ripple_calibrate.py)：在安全无碰撞基准姿态 `[0, 45°, 60°, 0, 0, 0]°` 下对指定关节执行 `6°/s` 双向慢速扫动，自动完成多谐波联合最小二乘回归与正反向相位一致性校验，备份原文件并直接写入单一辨识 URDF（[ReBot_Arm_RS_identified_rs_20261215_152724.urdf](../config/rs_calibration/ReBot_Arm_RS_identified_rs_20261215_152724.urdf)）的 `<torque_ripple>` 标签；
+  1. 编写单机标定工具 [13_ripple_calibrate.py](../examples/13_ripple_calibrate.py)：在安全无碰撞基准姿态 `[0, 45°, 60°, 0, 0, 0]°` 下对指定关节执行 `6°/s` 双向慢速扫动，自动完成多谐波联合最小二乘回归与正反向相位一致性校验，备份原文件并直接写入单一辨识 URDF（[ReBot_Arm_RS_identified.urdf](../config/rs_calibration/ReBot_Arm_RS_identified.urdf)）的 `<torque_ripple>` 标签；
   2. [rs_tracking.py](../rebot_policyik_sdk/rs_tracking.py) 统一通过 `load_urdf_ripple` 加载多谐波 `<harmonic>` 叠加，将各轴齿槽速度脉动压低 **70%–90%**。
 
 #### 阶段 5：转子角外推锁相前馈与负载工况微调
@@ -467,6 +467,11 @@ SDK 接口为 `arm.move_to_pose(x, y, z, roll=0., pitch=0., yaw=0., timeout=15.)
    - **长行程 C2 S 曲线**：[motion.py](../rebot_policyik_sdk/motion.py) 对长行程点到点 `JointSegment`（`> 8.6°`、非回零）在相同速度与加速度上限（`1.4 rad/s²`）下改用 `_scurve` C2 梯形加减速，将 DM-4340P 在 `< 8°/s` 低速黏滑区的停留时间减半（`0.50 s → 0.24 s`）。
    - **低速静摩擦预载、阻尼降噪与 JIT 预热**：[controller.py](../rebot_policyik_sdk/controller.py) 引入速度自适应静态积分（巡航温和，低速收紧死区至 `0.02°`、提升 `DM_KI_STATIC` 与 `DM_I_LIMIT` 且到位后保持不泄放）、点到点低速被动误差导向静摩擦预载（`5.3 Hz` 低通 + `0.023°` 死区，严格 `< Fc`）与 `fine_streaming` 连续 Stribeck（退出时 `40 ms` 平滑淡出），将 `FRICTION_ACCEL_LEAD` 限定于连续扫频，将 `DM_DAMPING_VEL_LPF_TAU` 调至 `18 ms`（压低 21–25 Hz 速度量化力矩毛刺 > 65%）；[policy.py](../rebot_policyik_sdk/policy.py) 初始化时对 `pose_actor` 做空推理预热消除首次融合 `14 ms` 卡顿。
    - **实机验证（DM `0.3 0.3 0.3`）**：耗时 `5.85 s → 4.30 s`，PPO 精调次数 `34 → 17`，交接单拍力矩跳变 `1.002 Nm → 0.193 Nm`（`-81%`），到位误差 `0.63 mm / 0.04°`；仿真 `150 g` 负载即可直接 `PPO 0` 一次到位。
+7. **笛卡尔直线（`lin`）与实时发送循环平顺性修复（RS / DM 通用）**：
+   - **有界时间结余步进消除调度追尾顿挫**：[controller.py](../rebot_policyik_sdk/controller.py) `_send_tick` 在保持单拍步长严格 `≤ send_period`（满足 `speed / rate` 步长约束）的前提下，引入最多 `2 × send_period` 的调度时间结余并保留固定相位节拍，消除主机 6–10 ms 调度抖动丢弃轨迹时间导致的六轴同步追尾刹车冲击。
+   - **无台阶直线起轨与高精度节点 IK**：[motion_planner.py](../rebot_policyik_sdk/motion_planner.py) 将 `linear_pose_trajectory` 逐点 IK 容差收紧至 `1e-7`（兜底 `1.2e-4`）；[motion.py](../rebot_policyik_sdk/motion.py) 与 [controller.py](../rebot_policyik_sdk/controller.py) 改为碰撞校验通过后直接从保持参考位 `reference` 规划 `uniform` 匀速直线（兜底采用前段三次平滑渐隐），消除首点硬替换导致的 `2.9–4.1 mm` 样条起步振铃（参考直线偏差压至 `0.005 mm`，起步加加速度降 **72%–79%**，中段末端保持 `1.00×` 严格匀速）。
+   - **DM 起步摩擦与 RS 连续换向优化**：[controller.py](../rebot_policyik_sdk/controller.py) 将 `DM_STICTION_ERR_GAIN` 限定在末端精调阶段（`not motion.traversing`），消除 DM 起步低速反向摩擦跳变（`2.03 Nm`）；RS 在 `ContinuousTrajectoryMotion` 下同步启用 `FRICTION_ACCEL_LEAD` 换向摩擦超前补偿；[hardware_config.py](../rebot_policyik_sdk/hardware_config.py) 与 [rs_tracking.py](../rebot_policyik_sdk/rs_tracking.py) 支持分轴 `ripple_scale` 6 轴数组。
+   - **连续演示锚点与 RS 新辨识 URDF**：[11_tcp_6axis_sweep.py](../examples/11_tcp_6axis_sweep.py)（默认中心调整为 `[0.3, 0.0, 0.4] m`、`RPY [0, 0, 0]°`）与 [12_tcp_point_orbit.py](../examples/12_tcp_point_orbit.py) 均改为以 `FK(q_center)` 锚定连续样条，消除静态重力偏置引起的首尾台阶；RS 替换为最新上游辨识导出的 [ReBot_Arm_RS_identified.urdf](../config/rs_calibration/ReBot_Arm_RS_identified.urdf) 并完成示例 13/14 现场标定。
 
 ### 4. 基于辨识参数的两阶段 MIT 自动调参（示例 14）
 为方便用户在替换自己机械臂的参数辨识文件后自动找到最优 MIT 参数（RS 与 DM 均直接落入最优平滑区间），新增 [mit_autotune.py](../rebot_policyik_sdk/mit_autotune.py) 与 [14_mit_autotune.py](../examples/14_mit_autotune.py)：

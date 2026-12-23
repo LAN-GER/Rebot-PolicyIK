@@ -253,7 +253,11 @@ class JointPlanner:
             u = i / steps
             xyz_i = start_xyz + u * (goal_xyz - start_xyz)
             rot_i = _interpolate_rotation(start_rot, rot_vec, u)
-            q_i = self.solve_ik(q_prev, xyz_i, rot_i, max_iters=60, tol=0.00012)
+            # Tight knot tolerance (1e-7) eliminates knot-to-knot IK stopping noise that
+            # CubicSpline would otherwise differentiate into 10-15 Hz acceleration/RNEA jitter.
+            q_i = self.solve_ik(q_prev, xyz_i, rot_i, max_iters=60, tol=1e-7)
+            if q_i is None:
+                q_i = self.solve_ik(q_prev, xyz_i, rot_i, max_iters=60, tol=0.00012)
             if q_i is None:
                 return None, target_rot, f"Cartesian linear IK failed at {100. * u:.0f}% ({i}/{steps})"
             if float(np.max(np.abs(q_i - q_prev))) > max_joint_step:

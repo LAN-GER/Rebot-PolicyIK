@@ -251,6 +251,7 @@ class PolicyIK:
         self._dm_err_lpf = np.zeros(6)
         self._dm_fric_hold = np.zeros(6)
         self._dm_integral = np.zeros(6)
+        self._send_debt = 0.
         self._move_trace = None
         self._guide_origin = None
         self._guide_blend = 0.
@@ -283,6 +284,7 @@ class PolicyIK:
                 self._dm_err_lpf.fill(0.)
                 self._dm_fric_hold.fill(0.)
                 self._dm_vel_lpf = None
+                self._send_debt = 0.
                 self._session += 1
                 self._geometry.set_hand_guiding(self._start_for_guiding)
                 self._guide_origin = None
@@ -649,22 +651,30 @@ class PolicyIK:
                 measured = self._previous_q.copy()
                 reference = self._policy.reference.copy()
             knots, endpoint, resolved_rotation = self._geometry.plan_linear(
-                measured, goal, tolerance, rotation, step_m=step_m, step_rad=step_rad)
+                measured, goal, tolerance, rotation, reference=reference,
+                step_m=step_m, step_rad=step_rad, parameterization="uniform")
             join_reference = None
             spline_knots = knots
             if not np.array_equal(reference, knots[0]) and len(knots) >= 2:
-                joined = np.vstack([reference, knots[1:]])
-                if self._geometry.verify_spline(joined):
+                # Smoothly taper any residual static sag over the leading knots instead of
+                # slamming a single-step discontinuity into knot 0 (which rings C2 splines).
+                joined = knots.copy()
+                n_blend = min(len(knots), max(6, len(knots) // 4))
+                fade = (1. - np.linspace(0., 1., n_blend)) ** 3
+                joined[:n_blend] = joined[:n_blend] + fade[:, None] * (reference - knots[0])
+                if self._geometry.verify_spline(joined, parameterization="uniform"):
                     join_reference = reference
                     spline_knots = joined
             if not refine:
                 exec_knots = (spline_knots if join_reference is not None
                               else (knots if np.max(np.abs(knots[0] - reference)) <= 1e-6
                                     else np.vstack([reference, knots])))
-                if exec_knots is not spline_knots and not self._geometry.verify_spline(exec_knots):
+                if (exec_knots is not spline_knots
+                        and not self._geometry.verify_spline(exec_knots, parameterization="uniform")):
                     raise MotionRejected("Linear spline start bridge violates joint limits or collision model")
                 motion = ContinuousTrajectoryMotion(
-                    self._geometry, self._policy, exec_knots, use_speed, goal, resolved_rotation)
+                    self._geometry, self._policy, exec_knots, use_speed, goal, resolved_rotation,
+                    parameterization="uniform")
                 with self._changed:
                     self._check_can_move()
                     if self._session != session:
@@ -737,6 +747,8 @@ class PolicyIK:
                         raise MotionRejected(self._hold_reason or "规划期间进入保持")
                     if monotonic() >= deadline:
                         return False
+                    if attempt == 0 and np.max(np.abs(self._previous_q - measured)) > .04:
+                        raise MotionRejected("Measured pose changed during planning")
                     self._hold_reason = self._hold_notice = None
                     self._motion = self._install_path(
                         path, use_speed, goal, join_reference=join_reference,
@@ -1149,10 +1161,10 @@ class PolicyIK:
 
     def _update_ripple_guard(self, q, elapsed):
         tracking = self._policy.tracking
-        if tracking is not None and tracking.urdf_ripple is not None and tracking.ripple_scale > 0.:
+        if tracking is not None and tracking.urdf_ripple is not None and np.any(np.asarray(tracking.ripple_scale) > 0.):
             guard = tracking.ripple_guard
             unscaled = tracking.ripple_torque(q)
-        elif self._policy.urdf_ripple is not None and self._policy.urdf_ripple.ripple_scale > 0.:
+        elif self._policy.urdf_ripple is not None and np.any(np.asarray(self._policy.urdf_ripple.ripple_scale) > 0.):
             guard = self._policy.urdf_ripple.ripple_guard
             unscaled = self._policy.urdf_ripple.unscaled_torque(q)
         else:
@@ -1278,7 +1290,15 @@ class PolicyIK:
     def _send_tick(self, last_send, send_period, read_due, epoch):
         now = monotonic()
         raw_dt = max(0., now - last_send)
-        step_dt = send_period if (.75 * send_period <= raw_dt <= 1.25 * send_period) else min(raw_dt, send_period)
+        # Keep every single-tick step <= send_period (preserving speed/rate bounds) while
+        # carrying up to 2*send_period of OS/CAN stall deficit to catch-up ticks.
+        if self._goal is None and self._home is None:
+            self._send_debt = 0.
+            step_dt = min(raw_dt, send_period)
+        else:
+            total_dt = raw_dt + self._send_debt
+            step_dt = min(total_dt, send_period)
+            self._send_debt = min(max(0., total_dt - step_dt), 2. * send_period)
         self._try_advance(step_dt, now, sending=True)
         if self._hold_epoch == epoch:  # Entering hold already sent its verified reference.
             friction = damping = None
@@ -1296,9 +1316,10 @@ class PolicyIK:
                 # shifts k=126/240 ripple feedforward out of phase.
                 age = np.clip(now - self._axis_stamps, 0., .02) if smooth_ff else 0.
                 q_rotor = self._previous_q + velocity * age
-                friction = self._policy.tracking.friction_torque(velocity)
+                fric_acc = acceleration if isinstance(motion, ContinuousTrajectoryMotion) else None
+                friction = self._policy.tracking.friction_torque(velocity, acceleration=fric_acc)
                 tau = self._policy.tracking_torque(q_ff, self._policy.reference, velocity, acceleration,
-                                                   ripple_q=q_rotor)
+                                                   ripple_q=q_rotor, friction_acceleration=fric_acc)
                 self._bus.send(self._policy.reference, tau, self._stamp, velocity=vel_ff)
             elif self._guide_origin is None:
                 tau = self._gravity
@@ -1313,7 +1334,8 @@ class PolicyIK:
                         fric_acc = acceleration if isinstance(motion, ContinuousTrajectoryMotion) else None
                         stribeck = DM_STRIBECK_BOOST if self.hardware_config.arm == "dm" else None
                         v_fric = velocity
-                        if self.hardware_config.arm == "dm" and isinstance(motion, PlannedMotion):
+                        if (self.hardware_config.arm == "dm"
+                                and isinstance(motion, PlannedMotion) and not motion.traversing):
                             err = (self._policy.reference - velocity * DM_FEEDBACK_DELAY) - self._previous_q
                             alpha_e = 1. - np.exp(-send_period / DM_STICTION_ERR_LPF_TAU)
                             self._dm_err_lpf = self._dm_err_lpf + alpha_e * (err - self._dm_err_lpf)
@@ -1424,9 +1446,9 @@ class PolicyIK:
                             next_read = tick + step_dt
                 next_send += send_period
                 now = monotonic()
-                if next_send <= now:
+                if next_send < now - 2. * send_period:
                     next_send = now
-                else:
+                elif next_send > now:
                     remaining = next_send - now
                     if remaining > SEND_SPIN_WINDOW + 1e-4:
                         self._stop.wait(remaining - SEND_SPIN_WINDOW)

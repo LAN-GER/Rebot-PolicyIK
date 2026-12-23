@@ -218,7 +218,8 @@ class HardwareGeometry:
         return None
 
     def plan_linear(self, measured, goal, tolerance, rotation=None, *,
-                    step_m=0.005, step_rad=np.deg2rad(2.0)):
+                    reference=None, step_m=0.005, step_rad=np.deg2rad(2.0),
+                    parameterization="uniform"):
         """Plan a collision-verified Cartesian straight-line trajectory in SE(3)."""
         with self.plan_lock:
             planner = self.planner
@@ -230,11 +231,22 @@ class HardwareGeometry:
                 raise MotionRejected("Starting pose violates the collision model")
             if workspace_excludes(self, goal, tolerance):
                 raise MotionRejected("Target outside joint-limited workspace")
+            if reference is not None:
+                ref = np.asarray(reference, dtype=float)
+                if (not np.array_equal(ref, start)
+                        and np.all(ref >= self.command_low) and np.all(ref <= self.command_high)
+                        and float(np.max(np.abs(ref - start))) <= .04
+                        and planner.valid(ref) and planner.edge_valid(start, ref)):
+                    knots_ref, rot_ref, _ = planner.linear_pose_trajectory(
+                        ref, goal, rotation, step_m=step_m, step_rad=step_rad)
+                    if (knots_ref is not None
+                            and self._verify_spline_locked(planner, knots_ref, parameterization=parameterization)):
+                        return knots_ref, knots_ref[-1].copy(), rot_ref
             knots, target_rot, reason = planner.linear_pose_trajectory(
                 start, goal, rotation, step_m=step_m, step_rad=step_rad)
             if knots is None:
                 raise MotionRejected(reason or "Cartesian linear path rejected")
-            if not self._verify_spline_locked(planner, knots, parameterization="uniform"):
+            if not self._verify_spline_locked(planner, knots, parameterization=parameterization):
                 raise MotionRejected("Linear spline interior violates joint limits or collision model")
             return knots, knots[-1].copy(), target_rot
 
@@ -1005,7 +1017,7 @@ class JointTrajectorySegment:
 class ContinuousTrajectoryMotion:
     """Stream a collision-verified continuous joint spline inside PolicyIK's servo loop."""
 
-    def __init__(self, geometry, policy, knots, speed, goal, rotation=None):
+    def __init__(self, geometry, policy, knots, speed, goal, rotation=None, *, parameterization="uniform"):
         self.geometry, self.policy, self.speed = geometry, policy, speed
         self.goal = goal
         self.rotation = rotation
@@ -1015,7 +1027,7 @@ class ContinuousTrajectoryMotion:
         self.has_start_bridge = False
         self.waypoints = [np.asarray(knots[0], dtype=float), np.asarray(knots[-1], dtype=float)]
         self.index = 0
-        self.segment = JointTrajectorySegment(knots, speed)
+        self.segment = JointTrajectorySegment(knots, speed, parameterization=parameterization)
         self.timeout = 1.5 * self.segment.duration + 5.
 
     @property

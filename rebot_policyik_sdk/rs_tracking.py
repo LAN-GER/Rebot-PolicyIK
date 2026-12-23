@@ -154,7 +154,7 @@ class RSTracking:
         self.compensator = compensator
         self.friction_scale = friction_scale
         self.ki = KI * float(ki_scale)
-        self.ripple_scale = float(ripple_scale)
+        self.ripple_scale = ripple_scale if isinstance(ripple_scale, (tuple, list, np.ndarray)) else float(ripple_scale)
         self.urdf_ripple = None
         self.ripple_guard = RipplePhaseGuard()
         if mode == "full_dynamic_ripple":
@@ -174,15 +174,18 @@ class RSTracking:
         self.integral += self.ki * gate * residual * dt
         np.clip(self.integral, -I_LIMIT, I_LIMIT, out=self.integral)
 
-    def friction_torque(self, velocity):
-        return urdf_friction_torque(self.compensator.model, velocity, self.friction_scale)
+    def friction_torque(self, velocity, *, acceleration=None):
+        return urdf_friction_torque(
+            self.compensator.model, velocity, self.friction_scale, acceleration=acceleration)
 
-    def torque(self, q, reference, velocity, acceleration, *, ripple_q=None):
+    def torque(self, q, reference, velocity, acceleration, *, ripple_q=None, friction_acceleration=None):
         tau = self.compensator.compute(q, reference, velocity, acceleration)
-        tau = tau + self.friction_torque(velocity)
-        if self.urdf_ripple is not None and self.ripple_scale > 0.:
-            q_rip = reference if ripple_q is None else ripple_q
-            tau = tau + (self.ripple_scale * self.ripple_guard.scale) * self.ripple_torque(q_rip)
+        tau = tau + self.friction_torque(velocity, acceleration=friction_acceleration)
+        if self.urdf_ripple is not None:
+            rscale = np.asarray(self.ripple_scale, dtype=float)
+            if np.any(rscale > 0.):
+                q_rip = reference if ripple_q is None else ripple_q
+                tau = tau + (rscale * self.ripple_guard.scale) * self.ripple_torque(q_rip)
         return tau + self.integral
 
     def ripple_torque(self, q_rip):
@@ -198,7 +201,7 @@ class UrdfRipple:
     def __init__(self, offsets, harmonics, *, ripple_scale=1.):
         self.offsets = np.asarray(offsets, dtype=float)
         self.harmonics = harmonics  # list of (orders_6, cos_6, sin_6) arrays
-        self.ripple_scale = float(ripple_scale)
+        self.ripple_scale = ripple_scale if isinstance(ripple_scale, (tuple, list, np.ndarray)) else float(ripple_scale)
         self.ripple_guard = RipplePhaseGuard()
 
     def unscaled_torque(self, q):
@@ -209,9 +212,10 @@ class UrdfRipple:
         return ripple
 
     def torque(self, q):
-        if self.ripple_scale <= 0.:
+        rscale = np.asarray(self.ripple_scale, dtype=float)
+        if not np.any(rscale > 0.):
             return np.zeros(6)
-        return (self.ripple_scale * self.ripple_guard.scale) * self.unscaled_torque(q)
+        return (rscale * self.ripple_guard.scale) * self.unscaled_torque(q)
 
 
 def load_urdf_ripple(urdf_path, *, ripple_scale=1.):

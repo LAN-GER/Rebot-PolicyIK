@@ -1,5 +1,5 @@
 """围绕指定 TCP 中心做 X/Y/Z/Roll/Pitch/Yaw 六轴连续平滑往复运动（C2 样条流式执行），用于观察跟踪与稳定效果。
-Continuously sweep TCP back and forth along X, Y, Z, Roll, Pitch, Yaw around (0.3, 0, 0.5) using C2 splines.
+Continuously sweep TCP back and forth along X, Y, Z, Roll, Pitch, Yaw around (0.3, 0, 0.4) using C2 splines.
 """
 
 import csv
@@ -157,10 +157,10 @@ def main(argv=None):
     parser = CommandParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", default=DEFAULT_CONFIG,
                         help="机械臂配置 / Arm profile YAML (default: rebotarm_rs.yaml)")
-    parser.add_argument("--center", nargs=3, type=float, default=[0.3, 0.0, 0.5], metavar=("X", "Y", "Z"),
-                        help="TCP 中心坐标 (m) / Center XYZ in metres (default: 0.3 0 0.5)")
-    parser.add_argument("--center-rpy-deg", nargs=3, type=float, default=[0.0, -15.0, 0.0], metavar=("R", "P", "Y"),
-                        help="中心姿态 (度) / Center RPY in degrees (default: 0 -15 0)")
+    parser.add_argument("--center", nargs=3, type=float, default=[0.3, 0.0, 0.4], metavar=("X", "Y", "Z"),
+                        help="TCP 中心坐标 (m) / Center XYZ in metres (default: 0.3 0 0.4)")
+    parser.add_argument("--center-rpy-deg", nargs=3, type=float, default=[0.0, 0.0, 0.0], metavar=("R", "P", "Y"),
+                        help="中心姿态 (度) / Center RPY in degrees (default: 0 0 0)")
     parser.add_argument("--pos-amp", type=float, default=0.10, metavar="M",
                         help="X/Y/Z 单边行程 (m) / Translation amplitude per axis (default: 0.10)")
     parser.add_argument("--roll-amp-deg", type=float, default=50.0, metavar="DEG",
@@ -293,10 +293,13 @@ def main(argv=None):
                 if not reached:
                     return 1
 
-                # Pre-solve all continuous per-axis splines from the exact settled center reference.
+                # Pre-solve all continuous per-axis splines anchored at FK(q_center) so static
+                # MIT gravity offset between q_center and center_xyz never injects a Z step at k=0/-1.
                 q_center = policy._policy.reference.copy()
+                ref_xyz, ref_rot, _ = policy._policy.fk(q_center)
+                ref_rpy = tuple(float(v) for v in pin.rpy.matrixToRpy(ref_rot))
                 trajs = _build_axis_trajectories(
-                    policy._policy, policy._geometry, q_center, center_xyz, center_rpy,
+                    policy._policy, policy._geometry, q_center, tuple(float(v) for v in ref_xyz), ref_rpy,
                     args.pos_amp, rot_amps, args.axes, repeats=args.repeats_per_axis,
                 )
 

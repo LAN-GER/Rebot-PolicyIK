@@ -50,7 +50,7 @@ class HardwareConfig:
     home_tolerance_deg: float = 2.
     friction_scale: float | tuple[float, ...] = .5
     ki_scale: float = 1.
-    ripple_scale: float = 1.
+    ripple_scale: float | tuple[float, ...] = 1.
     j3_positive_zero_tolerance_deg: float = 0.
 
     @property
@@ -213,9 +213,16 @@ def load_config(path=DEFAULT_CONFIG):
         raise ValueError("ki_scale must be a finite number in [0, 2]")
     if ripple_scale is None:
         ripple_scale = 1.
-    if type(ripple_scale) not in (int, float) or not isfinite(ripple_scale) or not 0. <= ripple_scale <= 1.:
-        raise ValueError("ripple_scale must be a finite number in [0, 1]")
+    if type(ripple_scale) in (int, float):
+        if not isfinite(ripple_scale) or not 0. <= ripple_scale <= 1.:
+            raise ValueError("ripple_scale must be a finite number in [0, 1]")
+        ripple_scale = float(ripple_scale)
+    elif (isinstance(ripple_scale, list) and len(ripple_scale) == len(JOINTS)
+          and all(type(v) in (int, float) and isfinite(v) and 0. <= v <= 1. for v in ripple_scale)):
+        ripple_scale = tuple(float(v) for v in ripple_scale)
+    else:
+        raise ValueError("ripple_scale must be a finite number or six numbers in [0, 1]")
     return HardwareConfig(arm, raw["channel"], rate, urdf, raw["end_effector_frame"], motors, home,
                           gravity_urdf, dynamics_yaml, guide, rs_tracking, mode, j2_zero, home_tol,
-                          friction_scale, float(ki_scale), float(ripple_scale),
+                          friction_scale, float(ki_scale), ripple_scale,
                           j3_positive_zero_tolerance_deg=float(j3_zero))

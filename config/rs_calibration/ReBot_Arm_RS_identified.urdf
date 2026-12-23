@@ -40,9 +40,9 @@
   </link>
   <link name="link1">
     <inertial>
-      <origin xyz="0.00010826 0.00001653 0.03306487" rpy="0 0 0" />
-      <mass value="0.44300533" />
-      <inertia ixx="0.00073866" ixy="-0.00000000" ixz="-0.00000000" iyy="0.00073866" iyz="-0.00000000" izz="0.00020000" />
+      <origin xyz="0.00009442 0.00001442 0.03306118" rpy="0 0 0" />
+      <mass value="0.44300375" />
+      <inertia ixx="0.00072241" ixy="-0.00000000" ixz="-0.00000000" iyy="0.00072241" iyz="-0.00000000" izz="0.00020000" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -60,9 +60,9 @@
   </link>
   <link name="link2">
     <inertial>
-      <origin xyz="-0.05238991 -0.01693758 -0.02710484" rpy="0 0 0" />
-      <mass value="1.99679823" />
-      <inertia ixx="0.00049341" ixy="-0.00246845" ixz="-0.00465457" iyy="0.09506293" iyz="-0.00012145" izz="0.09489835" />
+      <origin xyz="-0.07875967 0.01042025 -0.05772910" rpy="0 0 0" />
+      <mass value="2.02015633" />
+      <inertia ixx="0.10090007" ixy="0.12313498" ixz="-0.09506642" iyy="0.27812372" iyz="0.04871070" izz="0.30360929" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -101,9 +101,9 @@
   </link>
   <link name="link3">
     <inertial>
-      <origin xyz="0.10149424 -0.03492217 -0.02388534" rpy="0 0 0" />
-      <mass value="1.43189024" />
-      <inertia ixx="0.00553601" ixy="0.00195605" ixz="0.00048404" iyy="0.00126946" iyz="-0.00124394" izz="0.00598994" />
+      <origin xyz="0.04515196 -0.01641382 -0.09034595" rpy="0 0 0" />
+      <mass value="0.85075353" />
+      <inertia ixx="0.00118201" ixy="-0.00121921" ixz="-0.00042225" iyy="0.08551177" iyz="0.00035399" izz="0.08488983" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -156,9 +156,9 @@
   </link>
   <link name="link4">
     <inertial>
-      <origin xyz="0.05539243 -0.00661523 -0.02642770" rpy="0 0 0" />
-      <mass value="0.57208628" />
-      <inertia ixx="0.00020007" ixy="0.00000004" ixz="0.00000015" iyy="0.00020038" iyz="-0.00000002" izz="0.00020031" />
+      <origin xyz="0.03885178 -0.03415613 -0.07428829" rpy="0 0 0" />
+      <mass value="0.99205427" />
+      <inertia ixx="0.00020067" ixy="0.00000013" ixz="0.00000029" iyy="0.00020070" iyz="-0.00000025" izz="0.00020027" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -183,9 +183,9 @@
   </link>
   <link name="link5">
     <inertial>
-      <origin xyz="0.06521272 -0.00044461 0.00970754" rpy="0 0 0" />
-      <mass value="0.50797615" />
-      <inertia ixx="0.00544543" ixy="0.00482339" ixz="0.00324778" iyy="0.00828309" iyz="-0.00243017" izz="0.01025578" />
+      <origin xyz="0.05712319 -0.00692934 0.04509391" rpy="0 0 0" />
+      <mass value="0.54053390" />
+      <inertia ixx="0.00459918" ixy="0.00256937" ixz="-0.00068668" iyy="0.00210138" iyz="0.00109697" izz="0.00591403" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -217,9 +217,9 @@
   </link>
   <link name="link6">
     <inertial>
-      <origin xyz="-0.00545857 0.00051243 0.01621672" rpy="0 0 0" />
-      <mass value="0.67921946" />
-      <inertia ixx="0.00258518" ixy="-0.00077592" ixz="-0.00205397" iyy="0.00430852" iyz="-0.00078850" izz="0.00251908" />
+      <origin xyz="-0.00376405 0.00351007 0.01797412" rpy="0 0 0" />
+      <mass value="0.73809583" />
+      <inertia ixx="0.00020003" ixy="0.00000000" ixz="0.00000001" iyy="0.00020003" iyz="-0.00000001" izz="0.00020000" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -310,10 +310,10 @@
     <child link="link1" />
     <axis xyz="0 0 -1" />
     <limit lower="-2.8" upper="2.8" effort="36" velocity="50" />
-    <dynamics damping="0.000000" friction="0.720285" />
+    <dynamics damping="0.000000" friction="0.842026" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="126" cos_nm="-0.567200" sin_nm="-0.172447" />
-      <harmonic order="252" cos_nm="-0.011373" sin_nm="-0.057497" />
+      <harmonic order="126" cos_nm="0.735656" sin_nm="-0.262584" />
+      <harmonic order="252" cos_nm="0.027360" sin_nm="-0.048264" />
     </torque_ripple>
   </joint>
   <joint name="joint2" type="revolute">
@@ -322,9 +322,9 @@
     <child link="link2" />
     <axis xyz="0 0 1" />
     <limit lower="0" upper="3.14" effort="36" velocity="50" />
-    <dynamics damping="0.000000" friction="0.338040" />
+    <dynamics damping="0.000000" friction="0.231757" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="126" cos_nm="-0.210528" sin_nm="0.384765" />
+      <harmonic order="126" cos_nm="-0.201416" sin_nm="-0.411898" />
     </torque_ripple>
   </joint>
   <joint name="joint3" type="revolute">
@@ -333,9 +333,9 @@
     <child link="link3" />
     <axis xyz="0 0 -1" />
     <limit lower="0" upper="3.14" effort="36" velocity="50" />
-    <dynamics damping="0.000000" friction="0.399975" />
+    <dynamics damping="0.000000" friction="0.262252" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="126" cos_nm="0.142256" sin_nm="0.696265" />
+      <harmonic order="126" cos_nm="0.091801" sin_nm="0.928748" />
     </torque_ripple>
   </joint>
   <joint name="joint4" type="revolute">
@@ -344,9 +344,10 @@
     <child link="link4" />
     <axis xyz="0 0 -1" />
     <limit lower="-1.8" upper="1.57" effort="14" velocity="40" />
-    <dynamics damping="0.000000" friction="0.170059" />
+    <dynamics damping="0.000000" friction="0.141079" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="240" cos_nm="-0.057565" sin_nm="0.049450" />
+      <harmonic order="240" cos_nm="0.022697" sin_nm="0.068965" />
+      <harmonic order="140" cos_nm="0.008121" sin_nm="-0.071887" />
     </torque_ripple>
   </joint>
   <joint name="joint5" type="revolute">
@@ -355,9 +356,10 @@
     <child link="link5" />
     <axis xyz="0 0 -1" />
     <limit lower="-1.57" upper="1.57" effort="14" velocity="40" />
-    <dynamics damping="0.000000" friction="0.146388" />
+    <dynamics damping="0.000000" friction="0.121220" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="240" cos_nm="-0.024513" sin_nm="0.122600" />
+      <harmonic order="240" cos_nm="0.018643" sin_nm="0.123143" />
+      <harmonic order="140" cos_nm="-0.015310" sin_nm="0.023729" />
     </torque_ripple>
   </joint>
   <joint name="joint6" type="revolute">
@@ -366,10 +368,10 @@
     <child link="link6" />
     <axis xyz="0 0 -1" />
     <limit lower="-1.57" upper="1.57" effort="14" velocity="40" />
-    <dynamics damping="0.000000" friction="0.185160" />
+    <dynamics damping="0.000000" friction="0.162245" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="140" cos_nm="-0.182669" sin_nm="-0.024336" />
-      <harmonic order="240" cos_nm="0.000777" sin_nm="0.066826" />
+      <harmonic order="140" cos_nm="-0.122140" sin_nm="-0.198307" />
+      <harmonic order="240" cos_nm="0.007932" sin_nm="0.063753" />
     </torque_ripple>
   </joint>
   <joint name="end_joint" type="fixed">

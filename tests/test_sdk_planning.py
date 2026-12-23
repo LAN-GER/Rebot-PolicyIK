@@ -898,3 +898,80 @@ class HardwarePaths(unittest.TestCase):
         self.assertEqual(len(motion.waypoints), 2)
         np.testing.assert_allclose(motion.waypoints[0], knots[0])
         np.testing.assert_allclose(motion.waypoints[1], knots[-1])
+
+    def test_linear_pose_knots_produce_smooth_low_jerk_spline(self):
+        from rebot_policyik_sdk.motion import JointTrajectorySegment, _scurve
+
+        for cfg in ("rebotarm_rs.yaml", "rebotarm_dm.yaml"):
+            with self.subTest(config=cfg):
+                arm = PolicyIK(config_path=cfg, max_joint_speed=np.deg2rad(40.))
+                q0 = arm._geometry.home.copy()
+                # Simulate realistic ~0.35 deg static gravity sag between measured q and held reference.
+                ref = q0.copy()
+                ref[1] += np.deg2rad(.15)
+                ref[2] += np.deg2rad(.35)
+                ref[3] += np.deg2rad(.20)
+                _, rot0, _ = arm._policy.fk(ref)
+                knots, _, _ = arm._geometry.plan_linear(
+                    q0, np.array([.3, -.3, .3]), .001, rot0, reference=ref)
+                np.testing.assert_allclose(knots[0], ref)
+                seg = JointTrajectorySegment(knots, arm._speed, parameterization="uniform")
+                dt = .005
+                ts = np.arange(0., seg.duration, dt)
+                accs = []
+                xyzs = []
+                for t in ts:
+                    s, ds, d2s = _scurve(t / seg.duration, seg.ramp)
+                    q_s, q1, q2 = seg.spline(s), seg.spline(s, 1), seg.spline(s, 2)
+                    du, d2u = ds / seg.duration, d2s / (seg.duration**2)
+                    accs.append(q1 * d2u + q2 * (du**2))
+                    xyzs.append(arm._policy.fk(q_s)[0])
+                accs_deg = np.rad2deg(np.asarray(accs))
+                jerk_deg = np.diff(accs_deg, axis=0) / dt
+                xyzs = np.asarray(xyzs)
+                v_tcp = np.linalg.norm(np.gradient(xyzs, dt, axis=0), axis=1)
+                mid_v = v_tcp[int(len(v_tcp) * .25):int(len(v_tcp) * .75)]
+                # Planning directly from held reference + tight knot IK + uniform Cartesian parameterization
+                # eliminates knot noise (>1000 deg/s^3), startup sag ringing (~600 deg/s^3), and TCP speed surge.
+                self.assertLess(float(np.max(np.abs(jerk_deg))), 350.)
+                self.assertLess(float(np.max(np.abs(accs_deg[:, 5]))), 3.0)
+                self.assertLess(float(mid_v.max() / mid_v.min()), 1.05)
+
+    def test_per_axis_ripple_scale_config_and_torque(self):
+        from rebot_policyik_sdk.hardware_config import load_config
+        from rebot_policyik_sdk.rs_tracking import load_urdf_ripple
+
+        cfg = load_config("rebotarm_rs.yaml")
+        self.assertIsInstance(cfg.ripple_scale, tuple)
+        self.assertEqual(len(cfg.ripple_scale), 6)
+        full = load_urdf_ripple(cfg.gravity_urdf, ripple_scale=1.)
+        scaled = load_urdf_ripple(cfg.gravity_urdf, ripple_scale=cfg.ripple_scale)
+        q = np.array([.2, .3, -.4, .1, -.2, .05])
+        np.testing.assert_allclose(scaled.torque(q), np.asarray(cfg.ripple_scale) * full.torque(q))
+
+    def test_send_tick_preserves_wall_clock_progress_across_host_stalls(self):
+        arm = self.arm
+        arm.start()
+        captured = []
+
+        def spy(interval, stamp, *, sending):
+            captured.append(interval)
+
+        send_period = 1. / arm.hardware_config.rate
+        now_t = 100.0
+        with arm._changed:
+            arm._goal = np.array([.3, 0., .4])
+            try:
+                with patch.object(arm, "_try_advance", side_effect=spy), \
+                        patch("rebot_policyik_sdk.controller.monotonic", side_effect=lambda: now_t):
+                    # Delayed tick (1.6 * T) stays capped at T and carries 0.6 * T deficit to the catch-up tick (0.4 * T).
+                    arm._send_tick(now_t - 1.6 * send_period, send_period, False, arm._hold_epoch)
+                    arm._send_tick(now_t - 0.4 * send_period, send_period, False, arm._hold_epoch)
+                    arm._send_tick(now_t - send_period, send_period, False, arm._hold_epoch)
+            finally:
+                arm._goal = None
+                arm._send_debt = 0.
+        self.assertAlmostEqual(captured[0], send_period, places=6)
+        self.assertAlmostEqual(captured[1], send_period, places=6)
+        self.assertAlmostEqual(captured[2], send_period, places=6)
+        self.assertAlmostEqual(sum(captured[:2]), 2. * send_period, places=6)

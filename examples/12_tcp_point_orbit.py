@@ -313,10 +313,12 @@ def main(argv=None):
                 if args.details:
                     print_motion_report(report, details=True)
 
-                # Build continuous trajectories from the exact settled center reference
+                # Build continuous trajectories anchored at FK(q_center) to avoid a boundary step.
                 q_center = policy._policy.reference.copy()
+                ref_xyz, ref_rot, _ = policy._policy.fk(q_center)
+                ref_rpy = tuple(float(v) for v in pin.rpy.matrixToRpy(ref_rot))
                 trajs = _build_trajectories(
-                    policy._policy, policy._geometry, q_center, point_xyz, base_rpy,
+                    policy._policy, policy._geometry, q_center, tuple(float(v) for v in ref_xyz), ref_rpy,
                     mode=args.mode, tilt_rad=radians(args.tilt_deg), roll_rad=radians(args.roll_deg),
                     radius=args.radius, samples_per_loop=args.samples_per_loop, loops=args.loops,
                 )

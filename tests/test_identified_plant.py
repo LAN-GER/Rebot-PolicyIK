@@ -51,7 +51,7 @@ class IdentifiedPlant(unittest.TestCase):
 
     def test_rs_blend_on_loaded_pose_does_not_restart_the_reference(self):
         with patch("rebot_policyik_sdk.rs_bus.RSBus.connect", side_effect=AssertionError("real bus")):
-            staged, blended = [simulate("rebotarm_rs.yaml", [.3] * 3, .1, blend=enabled)
+            staged, blended = [simulate("rebotarm_rs.yaml", [.3] * 3, .2, blend=enabled)
                                for enabled in (False, True)]
         self.assertEqual(staged["blend_updates"], 0)
         self.assertGreater(staged["reference_restarts"], 0)
