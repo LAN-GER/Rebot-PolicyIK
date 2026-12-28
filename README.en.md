@@ -59,7 +59,8 @@ python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
 ```
 
-> **Recommended hardware bring-up order:** ① Export and load the calibrated URDF from the upstream dynamics identification pipeline → ② Run **Example 13** (optional single-unit cogging ripple calibration) and **Example 14** (two-stage MIT auto-tuning) for your arm → ③ Run the read-only preflight check, then launch **Examples 10 / 9 / 11 / 12**.
+> **Recommended hardware calibration & bring-up order:** ① Calibrate motor mechanical zeros → ② Export and load the identified URDF and verify offline → ③ Run **Example 13** (single-unit multi-harmonic cogging calibration) → ④ Run **Example 14** (Stage 2A friction/ripple phase lock-in + Stage 2B MIT auto-tuning) → ⑤ *(Optional, temporary H30MINI IMU)* Run 1-minute offline modal calibration to generate `modal_shaper.yaml` (detach IMU afterward) → ⑥ Run the read-only preflight check, then launch **Examples 10 / 9 / 11 / 12**.
+> *Re-calibration cheat sheet: after re-zeroing encoders re-run ③→④(`--skip-gains`); after changing gripper/payload re-run ②→④→⑤; after changing desk/mount re-run ⑤ only.*
 
 ### Dynamics profiles and calibration files
 
@@ -81,24 +82,29 @@ Both hardware profiles load their calibration through `calibration_dir`, using c
 
 After loading a new arm's calibrated URDF, calibrate motor-specific parameters before running pose and trajectory demos:
 
-1. **Example 13 (single-unit multi-harmonic cogging calibration, optional/recommended):** Sweeps joints gently in a collision-free posture and writes `<torque_ripple>` tags directly into the calibrated URDF (both RS and DM also run the online `RipplePhaseGuard`).
-2. **Example 14 (two-stage MIT auto-tuner):** Computes physics-based initial gains from the identified URDF and runs guarded closed-loop trials on the arm to tune per-joint `kp / kd` and `friction_scale`, writing back to `config/rebotarm_*.yaml` with a `.bak` backup.
+1. **Example 13 (single-unit multi-harmonic cogging calibration, recommended):** Sweeps joints gently in a collision-free posture and writes `<torque_ripple>` tags directly into the calibrated URDF (both RS and DM also run the online `RipplePhaseGuard`; **always re-run after re-zeroing encoders**).
+2. **Example 14 (two-stage MIT auto-tuner):** Computes physics-based initial gains from the identified URDF, runs Stage 2A live lock-in for per-axis `friction_scale`, `ripple_scale`, and `ripple_lead_s`, and runs Stage 2B guarded closed-loop trials to tune `kp / kd`, writing back to `config/rebotarm_*.yaml` with a `.bak` backup (pass `--skip-gains` to recalibrate friction/ripple only).
+3. **Offline IMU modal shaper calibration (optional, zero runtime IMU dependency):** Temporarily mount an H30MINI IMU for a ~1-minute impulse ringdown calibration that writes `config/<arm>_calibration/modal_shaper.yaml`, enabling pose-scheduled 3-impulse EI input shaping across linear and continuous trajectories (detach IMU after calibration).
 
 ```bash
-# (Optional) Example 13: Single-unit multi-harmonic cogging ripple calibration
+# 1. Example 13: Single-unit multi-harmonic cogging ripple calibration
 .venv-hardware/bin/python examples/13_ripple_calibrate.py --check-only
 .venv-hardware/bin/python examples/13_ripple_calibrate.py --joints 1 2 3 4 5 6
 # For DM, pass --config rebotarm_dm.yaml
 .venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --check-only
 .venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --joints 1 2 3 4 5 6
 
-# Example 14: Two-stage automatic MIT gain & friction tuner
+# 2. Example 14: Two-stage automatic MIT gain & friction tuner
 # Offline physics-based initial estimate only (add --apply to write initial estimates)
 .venv-hardware/bin/python examples/14_mit_autotune.py --offline-only
 .venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --check-only
-# Live hardware auto-tune (--dry-run runs trials without editing YAML; omit --dry-run to back up and save)
-.venv-hardware/bin/python examples/14_mit_autotune.py --dry-run
-.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --dry-run
+# Live hardware auto-tune (--dry-run skips YAML write; --skip-gains runs Stage 2A lock-in only)
+.venv-hardware/bin/python examples/14_mit_autotune.py --from-current --dry-run
+.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --skip-gains
+
+# 3. (Optional) Offline IMU modal calibration & full-workspace audit (detach IMU afterward)
+.venv-hardware/bin/python tools/imu_vibration_diag.py --calibrate-modal --config rebotarm_rs.yaml --imu-port auto
+.venv-hardware/bin/python tools/imu_vibration_diag.py --run-full-audit --config rebotarm_rs.yaml --imu-port auto
 ```
 
 RS MIT gains (`joints[].kp/kd`) and low-speed smoothness parameters (`friction_scale`, `ki_scale`, `ripple_scale`) live in [rebotarm_rs.yaml](config/rebotarm_rs.yaml) and take effect on restart. RS runs a **250 Hz fixed-phase, send-first MIT loop** to avoid 1 Mbps CAN saturation, with rotor-angle phase-locked `full_dynamic_ripple`. See the full engineering roadmap and hardware measurements in [Development notes & technical roadmap](docs/development-notes.en.md#technical-roadmap-and-hardware-optimization).
@@ -251,8 +257,8 @@ rebot-PolicyIK/
 │   ├── rebotarm.yaml           # Active arm selector (RS or DM profile)
 │   ├── rebotarm_rs.yaml        # B601-RS 250 Hz MIT gains & dynamics FF profile
 │   ├── rebotarm_dm.yaml        # B601-DM 200 Hz MIT gains & dynamics FF profile
-│   ├── rs_calibration/         # Single calibrated RS URDF (inertia, friction, ripple)
-│   └── dm_calibration/         # Single calibrated DM URDF (inertia, friction, ripple)
+│   ├── rs_calibration/         # Calibrated RS URDF (inertia, friction, ripple) & optional modal_shaper.yaml
+│   └── dm_calibration/         # Calibrated DM URDF (inertia, friction, ripple) & optional modal_shaper.yaml
 ├── examples/                   # Hardware demos, calibration & auto-tuning scripts
 │   ├── 9_gravity_compensation.py   # Example 9: MIT gravity-compensated hand guiding
 │   ├── 10_policyIK_pose.py         # Example 10: 6D pose & Cartesian linear (lin) control
@@ -288,9 +294,10 @@ rebot-PolicyIK/
 │   ├── pose-comparison.csv     # 24-run offline pose-control benchmark table
 │   └── assets/                 # Simulation and evaluation GIFs used in README
 ├── tests/                      # Offline unit & regression test suite (SDK + simulation)
-├── tools/                      # Offline MJCF collision builders (for mesh/gripper updates)
+├── tools/                      # Offline MJCF collision builders & optional end-effector IMU diagnostics
 │   ├── build_dm_model.py       # Build shared DM training/planning MJCF from URDF/meshes
-│   └── build_sdk_collision.py  # Build standalone RS SDK collision MJCF with gripper sweep
+│   ├── build_sdk_collision.py  # Build standalone RS SDK collision MJCF with gripper sweep
+│   └── imu_vibration_diag.py   # Optional end-effector IMU (H30MINI/N300PRO) modal calibration, audit & A/B plot tool
 ├── compare-ik.sh               # Launcher for live Pinocchio vs PolicyIK comparison
 └── pyproject.toml              # Training & simulation environment dependencies (uv)
 ```

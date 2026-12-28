@@ -33,6 +33,37 @@ class GravityCompensationConfig:
 
 
 @dataclass(frozen=True)
+class ModalShaperConfig:
+    """Pose-dependent 1st-mode structural frequency/damping table calibrated offline via IMU."""
+    reaches_m: tuple[float, ...]
+    freqs_hz: tuple[float, ...]
+    zetas: tuple[float, ...]
+    shaper_type: str = "ei"
+    v_tol: float = 0.05
+    min_ramp_s: float = 0.85
+
+    def query(self, reach_m: float) -> tuple[float, float]:
+        r = float(reach_m)
+        if not isfinite(r):
+            r = self.reaches_m[0]
+        if len(self.reaches_m) == 1:
+            return self.freqs_hz[0], self.zetas[0]
+        # Pure-Python linear interpolation with endpoint clamping (avoids numpy import in config).
+        if r <= self.reaches_m[0]:
+            return self.freqs_hz[0], self.zetas[0]
+        if r >= self.reaches_m[-1]:
+            return self.freqs_hz[-1], self.zetas[-1]
+        for i in range(len(self.reaches_m) - 1):
+            r0, r1 = self.reaches_m[i], self.reaches_m[i + 1]
+            if r0 <= r <= r1:
+                t = (r - r0) / max(r1 - r0, 1e-9)
+                fn = self.freqs_hz[i] + t * (self.freqs_hz[i + 1] - self.freqs_hz[i])
+                zt = self.zetas[i] + t * (self.zetas[i + 1] - self.zetas[i])
+                return fn, zt
+        return self.freqs_hz[-1], self.zetas[-1]
+
+
+@dataclass(frozen=True)
 class HardwareConfig:
     arm: str
     channel: str
@@ -50,8 +81,11 @@ class HardwareConfig:
     home_tolerance_deg: float = 2.
     friction_scale: float | tuple[float, ...] = .5
     ki_scale: float = 1.
-    ripple_scale: float | tuple[float, ...] = 1.
+    ripple_scale: float | tuple[float | tuple[float, ...], ...] = 1.
     j3_positive_zero_tolerance_deg: float = 0.
+    ripple_lead_s: float | tuple[float, ...] = 0.
+    modal_shaper: ModalShaperConfig | None = None
+    default_max_joint_speed_deg_s: float | None = None
 
     @property
     def actor(self):
@@ -81,6 +115,104 @@ def _calibration_file(directory, suffixes):
     return matches[0]
 
 
+MAX_RIPPLE_LEAD_S = .025
+
+
+def _is_real_num(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def parse_ripple_scale(value):
+    """Validate scalar, 6-axis scalar, or 6-axis per-harmonic ``ripple_scale`` in ``[0, 1]``."""
+    if hasattr(value, "tolist") and not isinstance(value, (int, float, list, tuple)):
+        value = value.tolist()
+    if _is_real_num(value):
+        val = float(value)
+        if not isfinite(val) or not 0. <= val <= 1.:
+            raise ValueError("ripple_scale must be a finite number in [0, 1]")
+        return val
+    if isinstance(value, (list, tuple)) and len(value) == len(JOINTS):
+        parsed = []
+        for item in value:
+            if hasattr(item, "tolist") and not isinstance(item, (int, float, list, tuple)):
+                item = item.tolist()
+            if _is_real_num(item):
+                v = float(item)
+                if not isfinite(v) or not 0. <= v <= 1.:
+                    raise ValueError("Per-axis ripple_scale entries must lie in [0, 1]")
+                parsed.append(v)
+            elif isinstance(item, (list, tuple)) and len(item) >= 1:
+                sub = []
+                for h in item:
+                    if not _is_real_num(h) or not isfinite(float(h)) or not 0. <= float(h) <= 1.:
+                        raise ValueError("Per-harmonic ripple_scale entries must lie in [0, 1]")
+                    sub.append(float(h))
+                parsed.append(sub[0] if len(sub) == 1 else tuple(sub))
+            else:
+                raise ValueError("Each ripple_scale axis entry must be a number or non-empty harmonic list in [0, 1]")
+        return tuple(parsed)
+    raise ValueError("ripple_scale must be a finite number or six axis entries in [0, 1]")
+
+
+def parse_ripple_lead_s(value):
+    """Validate scalar or 6-axis ``ripple_lead_s`` phase lead time in ``[0, 0.025]`` seconds."""
+    if hasattr(value, "tolist") and not isinstance(value, (int, float, list, tuple)):
+        value = value.tolist()
+    if _is_real_num(value):
+        val = float(value)
+        if not isfinite(val) or not 0. <= val <= MAX_RIPPLE_LEAD_S:
+            raise ValueError(f"ripple_lead_s must be a finite number in [0, {MAX_RIPPLE_LEAD_S}]")
+        return val
+    if isinstance(value, (list, tuple)) and len(value) == len(JOINTS):
+        out = []
+        for v in value:
+            if not _is_real_num(v) or not isfinite(float(v)) or not 0. <= float(v) <= MAX_RIPPLE_LEAD_S:
+                raise ValueError(f"Per-axis ripple_lead_s entries must lie in [0, {MAX_RIPPLE_LEAD_S}]")
+            out.append(float(v))
+        return tuple(out)
+    raise ValueError(f"ripple_lead_s must be a finite number or six numbers in [0, {MAX_RIPPLE_LEAD_S}]")
+
+
+def parse_modal_shaper(raw) -> ModalShaperConfig:
+    """Validate an offline-calibrated pose-dependent modal shaper mapping."""
+    if not isinstance(raw, dict):
+        raise ValueError("modal_shaper must be a mapping")
+    points = raw.get("points")
+    if not isinstance(points, list) or not points:
+        raise ValueError("modal_shaper.points must be a non-empty list")
+    parsed_pts = []
+    for pt in points:
+        if not isinstance(pt, dict):
+            raise ValueError("Each modal_shaper point must be a mapping")
+        r = pt.get("reach_m")
+        fn = pt.get("freq_hz")
+        zt = pt.get("zeta", 0.12)
+        if not all(_is_real_num(v) and isfinite(float(v)) for v in (r, fn, zt)):
+            raise ValueError("modal_shaper point values must be finite numbers")
+        r_f, fn_f, zt_f = float(r), float(fn), float(zt)
+        if not (0. <= r_f <= 2.0 and 1.5 <= fn_f <= 15.0 and 0.02 <= zt_f <= 0.60):
+            raise ValueError("modal_shaper point out of bounds (reach in [0,2], freq in [1.5,15], zeta in [0.02,0.6])")
+        parsed_pts.append((r_f, fn_f, zt_f))
+    parsed_pts.sort(key=lambda item: item[0])
+    shaper_type = str(raw.get("shaper_type", "ei")).lower()
+    if shaper_type not in ("ei", "zvd"):
+        raise ValueError(f"Unsupported modal_shaper.shaper_type: {shaper_type}")
+    v_tol = raw.get("v_tol", 0.05)
+    min_ramp_s = raw.get("min_ramp_s", 0.85)
+    if not (_is_real_num(v_tol) and isfinite(float(v_tol)) and 0. <= float(v_tol) <= 0.25):
+        raise ValueError("modal_shaper.v_tol must be in [0, 0.25]")
+    if not (_is_real_num(min_ramp_s) and isfinite(float(min_ramp_s)) and 0. <= float(min_ramp_s) <= 3.0):
+        raise ValueError("modal_shaper.min_ramp_s must be in [0, 3.0]")
+    return ModalShaperConfig(
+        reaches_m=tuple(p[0] for p in parsed_pts),
+        freqs_hz=tuple(p[1] for p in parsed_pts),
+        zetas=tuple(p[2] for p in parsed_pts),
+        shaper_type=shaper_type,
+        v_tol=float(v_tol),
+        min_ramp_s=float(min_ramp_s),
+    )
+
+
 def _tracking_gains(values):
     for key in ("kp", "kd"):
         gains = values.get(key) if isinstance(values, dict) else None
@@ -101,6 +233,9 @@ def load_config(path=DEFAULT_CONFIG):
     friction_scale = None
     ki_scale = None
     ripple_scale = None
+    ripple_lead_s = None
+    modal_shaper_raw = None
+    default_max_speed = None
     calibration_dir = None
     while True:
         if path in visited:
@@ -121,6 +256,12 @@ def load_config(path=DEFAULT_CONFIG):
             ki_scale = raw["ki_scale"]
         if ripple_scale is None and "ripple_scale" in raw:
             ripple_scale = raw["ripple_scale"]
+        if ripple_lead_s is None and "ripple_lead_s" in raw:
+            ripple_lead_s = raw["ripple_lead_s"]
+        if modal_shaper_raw is None and "modal_shaper" in raw:
+            modal_shaper_raw = raw["modal_shaper"]
+        if default_max_speed is None and "default_max_joint_speed_deg_s" in raw:
+            default_max_speed = raw["default_max_joint_speed_deg_s"]
         if calibration_dir is None and "calibration_dir" in raw:
             calibration_dir = (path.parent / raw["calibration_dir"]).resolve()
         if "hardware_yaml" not in raw:
@@ -211,18 +352,22 @@ def load_config(path=DEFAULT_CONFIG):
         ki_scale = 1.
     if type(ki_scale) not in (int, float) or not isfinite(ki_scale) or not 0. <= ki_scale <= 2.:
         raise ValueError("ki_scale must be a finite number in [0, 2]")
-    if ripple_scale is None:
-        ripple_scale = 1.
-    if type(ripple_scale) in (int, float):
-        if not isfinite(ripple_scale) or not 0. <= ripple_scale <= 1.:
-            raise ValueError("ripple_scale must be a finite number in [0, 1]")
-        ripple_scale = float(ripple_scale)
-    elif (isinstance(ripple_scale, list) and len(ripple_scale) == len(JOINTS)
-          and all(type(v) in (int, float) and isfinite(v) and 0. <= v <= 1. for v in ripple_scale)):
-        ripple_scale = tuple(float(v) for v in ripple_scale)
-    else:
-        raise ValueError("ripple_scale must be a finite number or six numbers in [0, 1]")
+    ripple_scale = 1. if ripple_scale is None else parse_ripple_scale(ripple_scale)
+    ripple_lead_s = 0. if ripple_lead_s is None else parse_ripple_lead_s(ripple_lead_s)
+    if modal_shaper_raw is None:
+        modal_file = calibration_dir / "modal_shaper.yaml"
+        if modal_file.is_file():
+            modal_shaper_raw = yaml.safe_load(modal_file.read_text())
+    modal_shaper = None if modal_shaper_raw in (None, False) else parse_modal_shaper(modal_shaper_raw)
+    if default_max_speed is not None:
+        if not (_is_real_num(default_max_speed) and isfinite(float(default_max_speed))
+                and 0. < float(default_max_speed) <= 90.):
+            raise ValueError("default_max_joint_speed_deg_s must be within (0, 90] deg/s")
+        default_max_speed = float(default_max_speed)
     return HardwareConfig(arm, raw["channel"], rate, urdf, raw["end_effector_frame"], motors, home,
                           gravity_urdf, dynamics_yaml, guide, rs_tracking, mode, j2_zero, home_tol,
                           friction_scale, float(ki_scale), ripple_scale,
-                          j3_positive_zero_tolerance_deg=float(j3_zero))
+                          j3_positive_zero_tolerance_deg=float(j3_zero),
+                          ripple_lead_s=ripple_lead_s,
+                          modal_shaper=modal_shaper,
+                          default_max_joint_speed_deg_s=default_max_speed)

@@ -257,6 +257,35 @@ class HardwareGeometry:
             planner.sync()
             return self._verify_spline_locked(planner, knots, parameterization=parameterization)
 
+    def verify_shaped_segment(self, segment, *, samples=48):
+        """Thread-safe collision/limit check of a shaped JointTrajectorySegment curve."""
+        if getattr(segment, "spline", None) is None or getattr(segment, "_shaper", None) is None:
+            return True
+        from time import sleep
+        times = np.linspace(0., segment.duration, max(32, int(samples)))
+        curve = np.empty((len(times), 6), dtype=float)
+        for i, t in enumerate(times):
+            if t <= 0.:
+                curve[i] = segment.start
+            elif t >= segment.duration:
+                curve[i] = segment.target
+            else:
+                q_sh = np.zeros(6)
+                for amp, delay in zip(*segment._shaper):
+                    q_sh = q_sh + amp * segment._nominal_q(t - delay)
+                curve[i] = q_sh
+        with self.plan_lock:
+            planner = self.planner
+            planner.sync()
+            if not planner.valid(curve[0]):
+                return False
+            for idx, (a, b) in enumerate(zip(curve, curve[1:])):
+                if not planner.edge_valid(a, b):
+                    return False
+                if (idx & 7) == 7:
+                    sleep(0)  # Yield GIL so 250 Hz RS servo thread never starves on feedback age.
+            return True
+
     def plan(self, measured, goal, tolerance, endpoint=None, rotation=None):
         with self.plan_lock:
             planner = self.planner
@@ -445,7 +474,7 @@ class PlannedMotion:
 
     def __init__(self, geometry, policy, path, speed, goal, rotation=None, *,
                  fine_speed=FIRST_TRIAL_SPEED, pose_blend=True, spline_knots=None,
-                 spline_parameterization="chord"):
+                 spline_parameterization="chord", input_shaper=None, min_ramp_s=0.):
         self.geometry, self.policy, self.speed = geometry, policy, speed
         self.fine_speed = min(speed, fine_speed)
         self.goal = goal
@@ -469,6 +498,8 @@ class PlannedMotion:
         self.has_start_bridge = not np.array_equal(path[0], policy.reference)
         self._spline_knots = None
         self._spline_parameterization = spline_parameterization
+        self._input_shaper = input_shaper
+        self._min_ramp_s = float(min_ramp_s)
         if spline_knots is not None:
             knots = np.asarray(spline_knots, dtype=float)
             if (knots.ndim == 2 and knots.shape[1] == 6 and len(knots) >= 2
@@ -486,7 +517,9 @@ class PlannedMotion:
                 spline_seg = JointTrajectorySegment(
                     self._spline_knots, speed, parking=goal is None,
                     home_tolerance=self.geometry.home_tolerance,
-                    parameterization=self._spline_parameterization)
+                    parameterization=self._spline_parameterization,
+                    input_shaper=self._input_shaper,
+                    min_ramp_s=self._min_ramp_s)
                 total = self.segment.duration + spline_seg.duration
             else:
                 total = self.segment.duration
@@ -506,7 +539,9 @@ class PlannedMotion:
                 rest_speed=HANDOFF_SPEED if handoff else ARRIVAL_SPEED,
                 waypoint_tolerance=HANDOFF_JOINT_TOLERANCE if handoff else WAYPOINT_TOLERANCE,
                 home_tolerance=self.geometry.home_tolerance,
-                parameterization=self._spline_parameterization)
+                parameterization=self._spline_parameterization,
+                input_shaper=self._input_shaper,
+                min_ramp_s=self._min_ramp_s)
             return
         self.segment = JointSegment(self.policy.reference, self.speed, self.waypoints[self.index],
                                     parking=last and self.goal is None, homing=self.goal is None,
@@ -881,13 +916,61 @@ def _build_corner_blend_knots(pts, blend_frac):
     return np.asarray(knots, dtype=float)
 
 
+def make_zvd_shaper(freq_hz, zeta=0.15):
+    """Build a 3-impulse Zero-Vibration-Derivative (ZVD) input shaper ``(amplitudes, delays_s)``.
+
+    Robust to ±20% natural frequency shifts across arm reach while keeping exact endpoints,
+    C2 derivative continuity, and strict velocity/acceleration bounds via convex combination.
+    """
+    fn = float(freq_hz)
+    z = float(np.clip(zeta, 0.0, 0.7))
+    if not np.isfinite(fn) or fn <= 0.:
+        raise ValueError("freq_hz must be finite and positive")
+    rt = float(np.sqrt(max(1. - z * z, 1e-6)))
+    k = float(np.exp(-z * np.pi / rt))
+    td = 1. / (fn * rt)
+    denom = (1. + k) ** 2
+    amps = (1. / denom, (2. * k) / denom, (k * k) / denom)
+    delays = (0., 0.5 * td, td)
+    return amps, delays
+
+
+def make_ei_shaper(freq_hz, zeta=0.12, v_tol=0.05):
+    """Build a 3-impulse Extra-Insensitive (EI) input shaper ``(amplitudes, delays_s)``.
+
+    Uses the same total delay ``T_d = 1 / f_d`` as ZVD while widening the ``<= v_tol``
+    insensitivity band by ~40% (~±28% around ``freq_hz``) to cover reach-dependent modal
+    shifts along a trajectory, while preserving strict convex-combination guarantees.
+    """
+    fn = float(freq_hz)
+    z = float(np.clip(zeta, 0.0, 0.6))
+    vt = float(np.clip(v_tol, 0.0, 0.25))
+    if not np.isfinite(fn) or fn <= 0.:
+        raise ValueError("freq_hz must be finite and positive")
+    rt = float(np.sqrt(max(1. - z * z, 1e-6)))
+    k = float(np.exp(-z * np.pi / rt))
+    td = 1. / (fn * rt)
+    a1 = (1. + vt) / 4.
+    a3 = (1. + vt) * (k * k) / 4.
+    a2 = (1. - vt) * k / 2.
+    total = a1 + a2 + a3
+    amps = (a1 / total, a2 / total, a3 / total)
+    t2 = 0.5 * td * (1. + 0.09 * z * (1. - vt))
+    delays = (0., t2, td)
+    return amps, delays
+
+
 class JointTrajectorySegment:
     """C2-smooth continuous multi-waypoint spline streamed without intermediate stops."""
 
-    def __init__(self, knots, speed, *, max_accel=MAX_JOINT_ACCEL, parking=False,
+    def __init__(self, knots, speed, *, max_accel=None, parking=False,
                  waypoint_tolerance=HANDOFF_JOINT_TOLERANCE, rest_speed=HANDOFF_SPEED,
-                 home_tolerance=HOME_TOLERANCE, parameterization="uniform"):
+                 home_tolerance=HOME_TOLERANCE, parameterization="uniform", input_shaper=None,
+                 min_ramp_s=0.):
         from scipy.interpolate import CubicSpline
+
+        if max_accel is None:
+            max_accel = MAX_JOINT_ACCEL
 
         pts = np.asarray(knots, dtype=float)
         if pts.ndim != 2 or pts.shape[1] != 6 or len(pts) < 2 or not np.isfinite(pts).all():
@@ -924,7 +1007,8 @@ class JointTrajectorySegment:
             dq_du_all = self.spline(grid, 1)
             max_dq_du = float(np.max(np.abs(dq_du_all)))
             t_est = max(CONTROL_DT, max_dq_du / speed)
-            self.ramp = float(np.clip(.9 / max(t_est, 1.8), .08, .45))
+            ramp_floor = float(min_ramp_s) / max(t_est, CONTROL_DT) if min_ramp_s > 0. else 0.
+            self.ramp = float(np.clip(max(.9 / max(t_est, 1.8), ramp_floor), .08, .45))
             s_vals = np.empty_like(taus)
             ds_vals = np.empty_like(taus)
             d2s_vals = np.empty_like(taus)
@@ -944,6 +1028,12 @@ class JointTrajectorySegment:
             self._taus = taus
             self._tail_max_speed = np.maximum.accumulate(v_abs[::-1])[::-1]
             self._tail_max_accel = np.maximum.accumulate(a_abs[::-1])[::-1]
+        self._nominal_duration = self.duration
+        self._shaper = None
+        if input_shaper is not None and self.spline is not None:
+            amps, delays = input_shaper
+            self._shaper = (tuple(float(a) for a in amps), tuple(float(d) for d in delays))
+            self.duration = self._nominal_duration + self._shaper[1][-1]
         self.pace = 1.
         self.applied_pace = 0.
         self.limiting_axis = None
@@ -953,11 +1043,36 @@ class JointTrajectorySegment:
         self.settled_since = None
         self.done = False
 
+    def _nominal_q(self, t):
+        if t <= 0.:
+            return self.start
+        if t >= self._nominal_duration:
+            return self.target
+        s, _, _ = _scurve(t / self._nominal_duration, self.ramp)
+        return np.asarray(self.spline(s), dtype=float)
+
+    def _nominal_vel_acc(self, t, rate_scale=1.0):
+        if t <= 0. or t >= self._nominal_duration:
+            return np.zeros(6), np.zeros(6)
+        s, ds, d2s = _scurve(t / self._nominal_duration, self.ramp)
+        rate = rate_scale / self._nominal_duration
+        du_dt = ds * rate
+        d2u_dt2 = d2s * (rate**2)
+        q1 = np.asarray(self.spline(s, 1), dtype=float)
+        q2 = np.asarray(self.spline(s, 2), dtype=float)
+        return q1 * du_dt, q1 * d2u_dt2 + q2 * (du_dt**2)
+
     def _local_velocity(self):
         if self.spline is None:
             return np.zeros(6)
-        s, ds, _ = _scurve(self.elapsed / self.duration, self.ramp)
-        return self.spline(s, 1) * (ds / self.duration)
+        if self._shaper is None:
+            s, ds, _ = _scurve(self.elapsed / self._nominal_duration, self.ramp)
+            return self.spline(s, 1) * (ds / self._nominal_duration)
+        vel = np.zeros(6)
+        for amp, delay in zip(*self._shaper):
+            v_i, _ = self._nominal_vel_acc(self.elapsed - delay, 1.0)
+            vel = vel + amp * v_i
+        return vel
 
     def pace_from_feedback(self, q, period=CONTROL_DT):
         v = self._local_velocity()
@@ -974,27 +1089,35 @@ class JointTrajectorySegment:
         self.elapsed = min(self.duration, self.elapsed + dt)
         if self.spline is None or self.elapsed >= self.duration:
             self.reference = self.target.copy()
-        else:
-            s, _, _ = _scurve(self.elapsed / self.duration, self.ramp)
+        elif self._shaper is None:
+            s, _, _ = _scurve(self.elapsed / self._nominal_duration, self.ramp)
             self.reference = np.asarray(self.spline(s), dtype=float)
+        else:
+            q_sh = np.zeros(6)
+            for amp, delay in zip(*self._shaper):
+                q_sh = q_sh + amp * self._nominal_q(self.elapsed - delay)
+            self.reference = q_sh
         return self.reference
 
     def derivatives(self):
         if self.spline is None:
             return np.zeros(6), np.zeros(6)
-        s, ds, d2s = _scurve(self.elapsed / self.duration, self.ramp)
-        rate = self.applied_pace / self.duration
-        du_dt = ds * rate
-        d2u_dt2 = d2s * (rate**2)
-        q1 = np.asarray(self.spline(s, 1), dtype=float)
-        q2 = np.asarray(self.spline(s, 2), dtype=float)
-        return q1 * du_dt, q1 * d2u_dt2 + q2 * (du_dt**2)
+        if self._shaper is None:
+            return self._nominal_vel_acc(self.elapsed, self.applied_pace)
+        vel = np.zeros(6)
+        acc = np.zeros(6)
+        for amp, delay in zip(*self._shaper):
+            v_i, a_i = self._nominal_vel_acc(self.elapsed - delay, self.applied_pace)
+            vel = vel + amp * v_i
+            acc = acc + amp * a_i
+        return vel, acc
 
     def tail_limits(self):
         """Worst full-pace speed and acceleration remaining along this spline."""
         if self.spline is None or self.elapsed >= self.duration:
             return 0., 0.
-        tau = float(np.clip(self.elapsed / self.duration, 0., 1.))
+        lag = 0. if self._shaper is None else self._shaper[1][-1]
+        tau = float(np.clip((self.elapsed - lag) / self._nominal_duration, 0., 1.))
         idx = min(int(np.searchsorted(self._taus, tau, side="left")), len(self._taus) - 1)
         return float(self._tail_max_speed[idx]), float(self._tail_max_accel[idx])
 
@@ -1017,7 +1140,8 @@ class JointTrajectorySegment:
 class ContinuousTrajectoryMotion:
     """Stream a collision-verified continuous joint spline inside PolicyIK's servo loop."""
 
-    def __init__(self, geometry, policy, knots, speed, goal, rotation=None, *, parameterization="uniform"):
+    def __init__(self, geometry, policy, knots, speed, goal, rotation=None, *,
+                 parameterization="uniform", input_shaper=None, min_ramp_s=0.):
         self.geometry, self.policy, self.speed = geometry, policy, speed
         self.goal = goal
         self.rotation = rotation
@@ -1027,7 +1151,9 @@ class ContinuousTrajectoryMotion:
         self.has_start_bridge = False
         self.waypoints = [np.asarray(knots[0], dtype=float), np.asarray(knots[-1], dtype=float)]
         self.index = 0
-        self.segment = JointTrajectorySegment(knots, speed, parameterization=parameterization)
+        self.segment = JointTrajectorySegment(
+            knots, speed, parameterization=parameterization,
+            input_shaper=input_shaper, min_ramp_s=min_ramp_s)
         self.timeout = 1.5 * self.segment.duration + 5.
 
     @property

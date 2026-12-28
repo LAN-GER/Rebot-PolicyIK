@@ -54,11 +54,11 @@ MOTOR_SPECS = {
         min_zeta=0.70, max_zeta=1.65,
     ),
     "rs-00": MotorTuneSpec(
-        kp_min=45.0, kp_max=130.0, kd_min=2.5, kd_max=9.0,
-        wire_kd_max=100.0, host_kd_extra_max=0.0,
-        default_armature=0.020, target_fn_hz=8.5, target_zeta=1.18,
+        kp_min=40.0, kp_max=200.0, kd_min=2.0, kd_max=7.5,
+        wire_kd_max=5.0, host_kd_extra_max=2.5,
+        default_armature=0.020, target_fn_hz=8.2, target_zeta=1.08,
         effort_limit=14.0, tau_chatter_ref=0.06, max_static_tcp_mm=1.8,
-        min_zeta=0.75, max_zeta=1.65,
+        min_zeta=0.72, max_zeta=1.60,
     ),
     "4340P": MotorTuneSpec(
         kp_min=120.0, kp_max=260.0, kd_min=6.0, kd_max=15.0,
@@ -131,6 +131,22 @@ class FrictionFitResult:
     valid: bool
     warnings: tuple[str, ...] = ()
     recommended_stribeck_boost: float = 0.0
+
+
+@dataclass(frozen=True)
+class RippleFitResult:
+    joint_index: int
+    alpha: float
+    corr: float
+    err0_deg: float
+    err_opt_deg: float
+    delta_deg: float
+    ripple_rms_nm: float
+    recommended_scale: float | tuple[float, ...]
+    valid: bool
+    warnings: tuple[str, ...] = ()
+    harmonic_scales: tuple[float, ...] = ()
+    recommended_lead_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -348,6 +364,252 @@ def analyze_friction_sweep(t, q, dq, tau, gravity, fc_model, joint_index, effort
     )
 
 
+def _extract_multiharmonic_lockin(t, q_ref, q_meas, harmonics, *, min_speed_deg_s=8.0):
+    """Fit detrended ``q_meas - q_ref`` onto unit-RMS ``(R_m, Q_m)`` multi-harmonic basis per direction."""
+    t_arr = np.asarray(t, dtype=float)
+    qr_arr = np.asarray(q_ref, dtype=float)
+    qm_arr = np.asarray(q_meas, dtype=float)
+    n = min(len(t_arr), len(qr_arr), len(qm_arr))
+    if n < 30 or not harmonics:
+        return {}, {}
+    t_arr, qr_arr, qm_arr = t_arr[:n], qr_arr[:n], qm_arr[:n]
+    finite = np.isfinite(t_arr) & np.isfinite(qr_arr) & np.isfinite(qm_arr)
+    t_arr, qr_arr, qm_arr = t_arr[finite], qr_arr[finite], qm_arr[finite]
+    n = len(t_arr)
+    if n < 30:
+        return {}, {}
+
+    vr = np.gradient(qr_arr, np.maximum(t_arr - t_arr[0], 0.0) + np.arange(n) * 1e-9)
+    err = qm_arr - qr_arr
+    v_min = np.deg2rad(min_speed_deg_s)
+    m_cnt = len(harmonics)
+    dir_coefs = {}
+    dir_vmed = {}
+
+    for sgn in (1.0, -1.0):
+        idx = np.flatnonzero((sgn * vr) >= v_min)
+        if len(idx) < 16:
+            continue
+        splits = np.where((np.diff(idx) > 1) | (np.diff(t_arr[idx]) >= 0.2))[0] + 1
+        e_parts = []
+        b_parts = [[] for _ in range(2 * m_cnt)]
+        v_parts = []
+        for seg in np.split(idx, splits):
+            if len(seg) < 16:
+                continue
+            ts = t_arr[seg] - t_arr[seg[0]]
+            es = err[seg]
+            qs = qm_arr[seg]
+            deg = 2 if len(seg) >= 24 else 1
+            e_parts.append(es - np.polyval(np.polyfit(ts, es, deg), ts))
+            v_parts.append(vr[seg])
+            for m, (k, c, s) in enumerate(harmonics):
+                ph = k * qs
+                rm = c * np.cos(ph) + s * np.sin(ph)
+                qm_h = -c * np.sin(ph) + s * np.cos(ph)
+                b_parts[2 * m].append(rm - np.mean(rm))
+                b_parts[2 * m + 1].append(qm_h - np.mean(qm_h))
+        if not e_parts:
+            continue
+        ec = np.concatenate(e_parts)
+        cols = [np.concatenate(bp) for bp in b_parts]
+        valid_cols = True
+        for m in range(m_cnt):
+            rms_m = float(np.sqrt(np.mean(cols[2 * m] ** 2)))
+            rms_q = float(np.sqrt(np.mean(cols[2 * m + 1] ** 2)))
+            norm_m = max(0.5 * (rms_m + rms_q), 1e-9)
+            if norm_m < 1e-6:
+                valid_cols = False
+                break
+            cols[2 * m] = cols[2 * m] / norm_m
+            cols[2 * m + 1] = cols[2 * m + 1] / norm_m
+        if not valid_cols:
+            continue
+        A = np.column_stack(cols)
+        coef, *_ = np.linalg.lstsq(A, ec, rcond=None)
+        dir_coefs[sgn] = np.asarray(coef, dtype=float)
+        dir_vmed[sgn] = float(np.median(np.concatenate(v_parts)))
+    return dir_coefs, dir_vmed
+
+
+def analyze_ripple_pair(t0, q_ref0, q_meas0, t1, q_ref1, q_meas1, harmonics,
+                        joint_index, *, min_speed_deg_s=8.0, min_rms_nm=0.03,
+                        min_delta_deg=0.0015, max_lead_s=0.005):
+    """Stage 2A: Model-free multi-harmonic two-point lock-in + phase-lead calibration.
+
+    Projects detrended encoder tracking error ``q_meas - q_ref`` from ``r=0`` and ``r=1``
+    constant-speed sweeps onto each URDF ``(order, cos_nm, sin_nm)`` harmonic and its 90-degree
+    quadrature partner simultaneously. Jointly solves per-harmonic amplitude scales ``r_m in [0, 1]``
+    and an optional per-axis bus/actuation phase lead ``tau_j in [0, max_lead_s]`` (using opposite
+    forward/reverse phase rotations ``k_m * v * tau_j`` so static angle errors never masquerade as
+    time delay).
+    """
+    harms = [(float(k), float(c), float(s)) for k, c, s in harmonics if float(k) > 0.0]
+    if not harms:
+        return RippleFitResult(
+            joint_index=joint_index, alpha=0.0, corr=0.0, err0_deg=0.0, err_opt_deg=0.0,
+            delta_deg=0.0, ripple_rms_nm=0.0, recommended_scale=1.0, valid=False,
+        )
+    slot_rms = [sqrt(0.5 * (c * c + s * s)) for _, c, s in harms]
+    rms_tot = sqrt(sum(r * r for r in slot_rms))
+    if rms_tot < min_rms_nm:
+        return RippleFitResult(
+            joint_index=joint_index, alpha=0.0, corr=0.0, err0_deg=0.0, err_opt_deg=0.0,
+            delta_deg=0.0, ripple_rms_nm=rms_tot, recommended_scale=1.0, valid=False,
+            harmonic_scales=tuple(1.0 for _ in harms),
+        )
+
+    meas_indices = [i for i, r in enumerate(slot_rms) if r >= 0.015]
+    if not meas_indices:
+        meas_indices = list(range(len(harms)))
+    meas_harms = [harms[i] for i in meas_indices]
+
+    c0, v0 = _extract_multiharmonic_lockin(t0, q_ref0, q_meas0, meas_harms, min_speed_deg_s=min_speed_deg_s)
+    c1, v1 = _extract_multiharmonic_lockin(t1, q_ref1, q_meas1, meas_harms, min_speed_deg_s=min_speed_deg_s)
+    common_dirs = [sgn for sgn in (1.0, -1.0) if sgn in c0 and sgn in c1]
+    if not common_dirs:
+        return RippleFitResult(
+            joint_index=joint_index, alpha=0.0, corr=0.0, err0_deg=0.0, err_opt_deg=0.0,
+            delta_deg=0.0, ripple_rms_nm=rms_tot, recommended_scale=1.0, valid=False,
+            harmonic_scales=tuple(1.0 for _ in harms),
+        )
+    v_med = {sgn: 0.5 * (v0[sgn] + v1[sgn]) for sgn in common_dirs}
+    dir_norm = sqrt(float(len(common_dirs)))
+
+    # Filter measurable harmonic slots whose r=0->1 excitation produces detectable encoder motion.
+    fit_local = []
+    for loc_i in range(len(meas_harms)):
+        dy0 = np.concatenate([c1[s][2 * loc_i:2 * loc_i + 2] - c0[s][2 * loc_i:2 * loc_i + 2] for s in common_dirs]) / dir_norm
+        if float(np.rad2deg(np.linalg.norm(dy0))) >= min_delta_deg:
+            fit_local.append(loc_i)
+    if not fit_local:
+        return RippleFitResult(
+            joint_index=joint_index, alpha=0.0, corr=0.0, err0_deg=0.0, err_opt_deg=0.0,
+            delta_deg=0.0, ripple_rms_nm=rms_tot, recommended_scale=1.0, valid=False,
+            harmonic_scales=tuple(1.0 for _ in harms),
+        )
+
+    def _eval_at_lead(lead_s, custom_scales=None):
+        tot_res_sq = 0.0
+        tot_y0_sq = 0.0
+        tot_dy_sq = 0.0
+        tot_dot = 0.0
+        details = {}
+        for loc_i in fit_local:
+            k_ord = meas_harms[loc_i][0]
+            y0_parts, dy_parts = [], []
+            for sgn in common_dirs:
+                u0 = c0[sgn][2 * loc_i:2 * loc_i + 2]
+                du = c1[sgn][2 * loc_i:2 * loc_i + 2] - u0
+                th = k_ord * v_med[sgn] * lead_s
+                ct, st = np.cos(th), np.sin(th)
+                du_rot = np.array([ct * du[0] - st * du[1], st * du[0] + ct * du[1]])
+                y0_parts.append(u0)
+                dy_parts.append(du_rot)
+            y0_v = np.concatenate(y0_parts) / dir_norm
+            dy_v = np.concatenate(dy_parts) / dir_norm
+            n_dy = float(np.linalg.norm(dy_v))
+            n_y0 = float(np.linalg.norm(y0_v))
+            dot = float(-np.dot(y0_v, dy_v))
+            alpha_i = dot / max(n_dy * n_dy, 1e-18)
+            corr_i = dot / max(n_y0 * n_dy, 1e-18) if n_y0 > 1e-12 else 0.0
+            e0_i = float(np.rad2deg(n_y0))
+            muted = False
+            if custom_scales is not None:
+                r_i = custom_scales[loc_i]
+            elif alpha_i <= 0.05 or (e0_i >= 0.0025 and corr_i < 0.25):
+                r_i = 0.0
+                muted = (e0_i >= 0.0025 and corr_i < 0.25)
+            else:
+                r_i = float(np.clip(alpha_i, 0.0, 1.0))
+            res_v = y0_v + r_i * dy_v
+            tot_res_sq += float(np.dot(res_v, res_v))
+            tot_y0_sq += n_y0 * n_y0
+            tot_dy_sq += n_dy * n_dy
+            tot_dot += dot
+            details[loc_i] = dict(alpha=alpha_i, corr=corr_i, r=r_i, muted=muted, err0_deg=e0_i, k=k_ord)
+        return tot_res_sq, tot_y0_sq, tot_dy_sq, tot_dot, details
+
+    j0, y0_sq, dy_sq, dot0, info0 = _eval_at_lead(0.0)
+    err0_deg = float(np.rad2deg(sqrt(y0_sq)))
+    delta_deg = float(np.rad2deg(sqrt(dy_sq)))
+    best_lead = 0.0
+    best_j, best_dot, best_info = j0, dot0, info0
+
+    # Only identify non-zero time lead when bidirectional data is available (separating true delay from static offset)
+    # and the phase lead cuts residual ripple variance by >= 5%.
+    if len(common_dirs) == 2 and max_lead_s > 0.0 and err0_deg >= 0.003:
+        n_grid = max(2, int(round(max_lead_s / 0.0005)) + 1)
+        cand_j, cand_lead, cand_dot, cand_info = j0, 0.0, dot0, info0
+        for lead_try in np.linspace(0.0, max_lead_s, n_grid)[1:]:
+            jt, _, _, dt, infot = _eval_at_lead(float(lead_try))
+            if jt < cand_j:
+                cand_j, cand_lead, cand_dot, cand_info = jt, float(lead_try), dt, infot
+        if cand_j <= 0.95 * j0:
+            best_lead = round(round(cand_lead / 0.0005) * 0.0005, 4)
+            best_j, best_dot, best_info = _eval_at_lead(best_lead)[0], cand_dot, _eval_at_lead(best_lead)[4]
+
+    rounded_local = {}
+    for loc_i, d in best_info.items():
+        rounded_local[loc_i] = 0.0 if d["r"] <= 0.0 else round(round(float(np.clip(d["r"], 0.0, 1.0)) / 0.05) * 0.05, 2)
+
+    # Energy-weighted fallback scale for any weak unmeasurable secondary harmonic slots
+    w_sum = sum(slot_rms[meas_indices[loc_i]] ** 2 for loc_i in fit_local)
+    fallback_r = (
+        sum(rounded_local[loc_i] * (slot_rms[meas_indices[loc_i]] ** 2) for loc_i in fit_local) / max(w_sum, 1e-12)
+    )
+    fallback_r = round(round(float(np.clip(fallback_r, 0.0, 1.0)) / 0.05) * 0.05, 2)
+
+    full_scales = [fallback_r] * len(harms)
+    for loc_i, r_val in rounded_local.items():
+        full_scales[meas_indices[loc_i]] = r_val
+    if all(v == 0.0 for v in full_scales):
+        best_lead = 0.0
+
+    # Evaluate final predicted residual error with exact rounded scales & lead
+    final_res_sq, _, final_dy_sq, final_dot, _ = _eval_at_lead(best_lead, custom_scales=rounded_local)
+    err_opt_deg = float(np.rad2deg(sqrt(final_res_sq)))
+    alpha_eff = final_dot / max(final_dy_sq, 1e-18)
+    corr_eff = final_dot / max(sqrt(y0_sq * final_dy_sq), 1e-18) if y0_sq > 1e-24 else 0.0
+
+    warnings = []
+    all_muted = all(rounded_local[i] == 0.0 for i in fit_local) and any(best_info[i]["muted"] for i in fit_local)
+    if all_muted:
+        warnings.append(
+            f"{JOINTS[joint_index]}: 运行态齿槽前馈与实测跟踪纹波错相或无相关性 (r*={alpha_eff:+.2f}, cos={corr_eff:+.2f})，"
+            "已自动置 ripple_scale=0.00，建议重跑 examples/13_ripple_calibrate.py"
+        )
+    else:
+        for loc_i in fit_local:
+            d = best_info[loc_i]
+            if rounded_local[loc_i] == 0.0 and d["muted"]:
+                warnings.append(
+                    f"{JOINTS[joint_index]}: 次谐波 k={int(round(d['k']))} 相关性过低或错相 "
+                    f"(cos={d['corr']:+.2f})，已单独置 0.00"
+                )
+
+    rec_scale: float | tuple[float, ...]
+    if len(full_scales) == 1 or len(set(full_scales)) == 1:
+        rec_scale = float(full_scales[0])
+    else:
+        rec_scale = tuple(float(v) for v in full_scales)
+
+    return RippleFitResult(
+        joint_index=joint_index,
+        alpha=float(alpha_eff),
+        corr=float(corr_eff),
+        err0_deg=err0_deg,
+        err_opt_deg=err_opt_deg,
+        delta_deg=delta_deg,
+        ripple_rms_nm=rms_tot,
+        recommended_scale=rec_scale,
+        valid=True,
+        warnings=tuple(warnings),
+        harmonic_scales=tuple(float(v) for v in full_scales),
+        recommended_lead_s=float(best_lead),
+    )
+
+
 def check_trial_safety_sample(dq_rad_s, tau_nm, prev_tau_nm, speed_limit_rad_s, effort_limit_nm):
     """Per-sample real-time safety guard during a live autotune excitation trial."""
     if not (isfinite(dq_rad_s) and isfinite(tau_nm)):
@@ -429,13 +691,13 @@ def evaluate_trial_telemetry(t, q_ref, q_meas, dq, tau, lever_m, joint_index, mo
             dv_hi_deg_s = float(np.rad2deg(np.sqrt(2.0 * np.sum(np.abs(S_dv[m_hi]) ** 2)) / len(dq_u)))
 
     # Vibration-first cost: strong weight on both low-band stick-slip (1.5–6 Hz) and high-band
-    # buzz (15–40 Hz); gentle tie-breaker on steady tracking lag; no tau_chatter term so healthy
-    # damping kd is never punished.
+    # buzz (15–40 Hz); meaningful weight on tracking lag so wrist axes (especially J5 yaw counter-
+    # rotation) are not over-softened; no tau_chatter term so healthy damping kd is never punished.
     cost = (
         1.15 * tcp_lo_mm
         + 0.90 * tcp_mid_mm
         + 1.10 * tcp_hi_mm
-        + 0.03 * (track_rms_rad * lever_eff_mm)
+        + 0.12 * (track_rms_rad * lever_eff_mm)
     )
 
     safe = True
@@ -448,6 +710,9 @@ def evaluate_trial_telemetry(t, q_ref, q_meas, dq, tau, lever_m, joint_index, mo
         elif (motor_model == "4310" and baseline.dv_hi_deg_s > 0.0
               and dv_hi_deg_s > max(2.2, 1.45 * baseline.dv_hi_deg_s)):
             safe, reason = False, f"小惯量电机高频速度颤振 ({dv_hi_deg_s:.2f} > 1.45×基线 {baseline.dv_hi_deg_s:.2f}°/s)"
+        elif (baseline.track_rms_deg >= 0.08
+              and track_rms_deg > max(0.22, 1.25 * baseline.track_rms_deg)):
+            safe, reason = False, f"跟踪滞后退化超阈值 ({track_rms_deg:.2f}° > 1.25×基线 {baseline.track_rms_deg:.2f}°)"
     return TrialMetrics(
         kp=kp, kd=kd,
         v_lo=v_lo, v_mid=v_mid, v_hi=v_hi,
@@ -569,8 +834,9 @@ def _format_num(value):
     return f"{f:.2f}".rstrip("0").rstrip(".")
 
 
-def update_profile_yaml(yaml_path, *, kp, kd, friction_scale=None, rate=None, backup=True):
-    """Surgically update kp, kd, friction_scale, and optional rate in-place while preserving comments."""
+def update_profile_yaml(yaml_path, *, kp, kd, friction_scale=None, ripple_scale=None,
+                        ripple_lead_s=None, rate=None, backup=True):
+    """Surgically update kp, kd, friction_scale, ripple_scale, ripple_lead_s, and rate preserving comments."""
     yaml_path = Path(yaml_path).resolve()
     text = yaml_path.read_text(encoding="utf-8")
     if backup:
@@ -578,9 +844,40 @@ def update_profile_yaml(yaml_path, *, kp, kd, friction_scale=None, rate=None, ba
         if not bak.exists():
             copyfile(yaml_path, bak)
 
+    def _fmt_scale_entry(item):
+        if isinstance(item, (list, tuple, np.ndarray)):
+            vals = [round(float(v), 2) for v in item]
+            if len(vals) == 1 or len(set(vals)) == 1:
+                return f"{vals[0]:.2f}"
+            return "[" + ", ".join(f"{v:.2f}" for v in vals) + "]"
+        return f"{float(item):.2f}"
+
+    def _fmt_scale(scale):
+        if isinstance(scale, (list, tuple, np.ndarray)):
+            return "[" + ", ".join(_fmt_scale_entry(v) for v in scale) + "]"
+        return f"{float(scale):.2f}"
+
+    def _fmt_lead(lead):
+        if isinstance(lead, (list, tuple, np.ndarray)):
+            vals = [float(v) for v in lead]
+            if all(abs(v) < 1e-7 for v in vals):
+                return "0.0"
+            return "[" + ", ".join(f"{v:.4f}" for v in vals) + "]"
+        f = float(lead)
+        return "0.0" if abs(f) < 1e-7 else f"{f:.4f}"
+
+    def _lead_nonzero(lead):
+        if lead is None:
+            return False
+        if isinstance(lead, (list, tuple, np.ndarray)):
+            return any(float(v) > 1e-7 for v in lead)
+        return float(lead) > 1e-7
+
     lines = text.splitlines(keepends=True)
     updated_joints = set()
     updated_fscale = False
+    updated_rscale = False
+    updated_rlead = False
     updated_rate = False
     new_lines = []
     for line in lines:
@@ -593,13 +890,17 @@ def update_profile_yaml(yaml_path, *, kp, kd, friction_scale=None, rate=None, ba
             line = re.sub(r"(\bkd\s*:\s*)([-+]?\d*\.?\d+)", rf"\g<1>{_format_num(kd[idx])}", line, count=1)
             updated_joints.add(jname)
         elif friction_scale is not None and re.match(r"^\s*friction_scale\s*:", line):
-            if isinstance(friction_scale, (list, tuple, np.ndarray)):
-                val = "[" + ", ".join(f"{float(v):.2f}" for v in friction_scale) + "]"
-            else:
-                val = f"{float(friction_scale):.2f}"
             indent = re.match(r"^(\s*)", line).group(1)
-            line = f"{indent}friction_scale: {val}\n"
+            line = f"{indent}friction_scale: {_fmt_scale(friction_scale)}\n"
             updated_fscale = True
+        elif ripple_scale is not None and re.match(r"^\s*ripple_scale\s*:", line):
+            indent = re.match(r"^(\s*)", line).group(1)
+            line = f"{indent}ripple_scale: {_fmt_scale(ripple_scale)}\n"
+            updated_rscale = True
+        elif ripple_lead_s is not None and re.match(r"^\s*ripple_lead_s\s*:", line):
+            indent = re.match(r"^(\s*)", line).group(1)
+            line = f"{indent}ripple_lead_s: {_fmt_lead(ripple_lead_s)}\n"
+            updated_rlead = True
         elif rate is not None and re.match(r"^\s*rate\s*:", line):
             indent = re.match(r"^(\s*)", line).group(1)
             line = f"{indent}rate: {int(round(rate))}\n"
@@ -608,14 +909,33 @@ def update_profile_yaml(yaml_path, *, kp, kd, friction_scale=None, rate=None, ba
 
     if len(updated_joints) != 6:
         raise RuntimeError(f"Could not locate all 6 inline joint kp/kd entries in {yaml_path}")
+    # Only insert ripple_lead_s if non-zero (avoids cluttering zero-lead profiles)
+    if _lead_nonzero(ripple_lead_s) and not updated_rlead:
+        inserted_lead = []
+        placed = False
+        for line in new_lines:
+            inserted_lead.append(line)
+            if not placed and re.match(r"^\s*ripple_scale\s*:", line):
+                indent = re.match(r"^(\s*)", line).group(1)
+                inserted_lead.append(f"{indent}ripple_lead_s: {_fmt_lead(ripple_lead_s)}\n")
+                placed = True
+                updated_rlead = True
+        if placed:
+            new_lines = inserted_lead
+
+    missing_fields = []
     if friction_scale is not None and not updated_fscale:
-        val = ("[" + ", ".join(f"{float(v):.2f}" for v in friction_scale) + "]"
-               if isinstance(friction_scale, (list, tuple, np.ndarray)) else f"{float(friction_scale):.2f}")
+        missing_fields.append(f"friction_scale: {_fmt_scale(friction_scale)}\n")
+    if ripple_scale is not None and not updated_rscale:
+        missing_fields.append(f"ripple_scale: {_fmt_scale(ripple_scale)}\n")
+    if _lead_nonzero(ripple_lead_s) and not updated_rlead:
+        missing_fields.append(f"ripple_lead_s: {_fmt_lead(ripple_lead_s)}\n")
+    if missing_fields:
         # Insert right before "joints:"
         inserted = []
         for line in new_lines:
             if re.match(r"^\s*joints\s*:", line):
-                inserted.append(f"friction_scale: {val}\n")
+                inserted.extend(missing_fields)
             inserted.append(line)
         new_lines = inserted
 

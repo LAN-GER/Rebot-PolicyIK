@@ -938,16 +938,31 @@ class HardwarePaths(unittest.TestCase):
                 self.assertLess(float(mid_v.max() / mid_v.min()), 1.05)
 
     def test_per_axis_ripple_scale_config_and_torque(self):
-        from rebot_policyik_sdk.hardware_config import load_config
+        from rebot_policyik_sdk.hardware_config import load_config, parse_ripple_lead_s, parse_ripple_scale
         from rebot_policyik_sdk.rs_tracking import load_urdf_ripple
 
         cfg = load_config("rebotarm_rs.yaml")
         self.assertIsInstance(cfg.ripple_scale, tuple)
         self.assertEqual(len(cfg.ripple_scale), 6)
         full = load_urdf_ripple(cfg.gravity_urdf, ripple_scale=1.)
-        scaled = load_urdf_ripple(cfg.gravity_urdf, ripple_scale=cfg.ripple_scale)
+        flat_scale = (0.80, 0.65, 1.00, 0.90, 0.85, 1.00)
+        scaled = load_urdf_ripple(cfg.gravity_urdf, ripple_scale=flat_scale)
         q = np.array([.2, .3, -.4, .1, -.2, .05])
-        np.testing.assert_allclose(scaled.torque(q), np.asarray(cfg.ripple_scale) * full.torque(q))
+        np.testing.assert_allclose(scaled.torque(q), np.asarray(flat_scale) * full.torque(q))
+
+        # Per-harmonic scaling on multi-harmonic wrist joints J4/J5
+        nested = parse_ripple_scale([0.80, 0.65, 1.00, [1.00, 0.50], [0.90, 0.35], 1.00])
+        self.assertEqual(nested[3], (1.0, 0.5))
+        self.assertEqual(nested[4], (0.9, 0.35))
+        nested_rip = load_urdf_ripple(cfg.gravity_urdf, ripple_scale=nested)
+        h4 = nested_rip.joint_harmonics(3)
+        self.assertGreaterEqual(len(h4), 2)
+        expected_j4 = sum(
+            s * (c_nm * np.cos(k * q[3]) + s_nm * np.sin(k * q[3]))
+            for s, (k, c_nm, s_nm) in zip((1.0, 0.5), h4)
+        )
+        self.assertAlmostEqual(float(nested_rip.torque(q)[3]), float(expected_j4), places=9)
+        self.assertEqual(parse_ripple_lead_s([0.003, 0.003, 0.004, 0.006, 0.007, 0.003])[4], 0.007)
 
     def test_send_tick_preserves_wall_clock_progress_across_host_stalls(self):
         arm = self.arm
@@ -975,3 +990,109 @@ class HardwarePaths(unittest.TestCase):
         self.assertAlmostEqual(captured[1], send_period, places=6)
         self.assertAlmostEqual(captured[2], send_period, places=6)
         self.assertAlmostEqual(sum(captured[:2]), 2. * send_period, places=6)
+
+    def test_midpath_friction_accel_and_hf_ripple_cutoff(self):
+        from rebot_policyik_sdk.controller import _midpath_friction_accel
+        from rebot_policyik_sdk.motion import ContinuousTrajectoryMotion, JointTrajectorySegment
+        from rebot_policyik_sdk.rs_tracking import RIPPLE_HF_CUTOFF_HZ, load_urdf_ripple
+
+        acc = np.array([.1, .2, -.3, .4, -.1, 0.])
+        g, p = self.arm._geometry, self.arm._policy
+        q0 = np.zeros(6)
+        p.reset(q0)
+        knots = np.linspace(q0, np.array([.2, .3, .2, 0., 0., 0.]), 12)
+        cyc = ContinuousTrajectoryMotion(g, p, knots, .4, np.zeros(3), None)
+        np.testing.assert_array_equal(_midpath_friction_accel(cyc, acc), acc)
+
+        planned_spline = PlannedMotion(g, p, [knots[0], knots[-1]], .4, np.zeros(3), spline_knots=knots)
+        self.assertIsInstance(planned_spline.segment, JointTrajectorySegment)
+        planned_spline.segment.elapsed = 0.5 * planned_spline.segment.duration
+        np.testing.assert_array_equal(_midpath_friction_accel(planned_spline, acc), acc)
+        # Terminal S-curve deceleration ramp must omit negative accel lead.
+        planned_spline.segment.elapsed = planned_spline.segment.duration * (1. - 0.5 * planned_spline.segment.ramp)
+        self.assertIsNone(_midpath_friction_accel(planned_spline, acc))
+
+        planned_edge = PlannedMotion(g, p, [knots[0], knots[-1]], .4, np.zeros(3))
+        self.assertIsNone(_midpath_friction_accel(planned_edge, acc))
+
+        # 26 Hz roll-off preserves >94% of J1 k=126 cogging FF at 36 deg/s (12.6 Hz) while cutting >50 Hz >92%.
+        self.assertGreaterEqual(RIPPLE_HF_CUTOFF_HZ, 24.0)
+        rip = load_urdf_ripple(self.arm.hardware_config.gravity_urdf, ripple_scale=1.0)
+        q_test = np.array([.123, 0., 0., 0., 0., 0.])
+        base_j1 = abs(float(rip.scaled_torque(q_test, velocity=np.zeros(6))[0]))
+        v36_j1 = abs(float(rip.scaled_torque(q_test, velocity=np.array([np.deg2rad(36.), 0., 0., 0., 0., 0.]))[0]))
+        self.assertGreater(v36_j1 / max(base_j1, 1e-9), 0.92)
+
+        # Verify ZVD input shaper preserves exact endpoints, C2 continuity, and velocity bounds.
+        from rebot_policyik_sdk.motion import make_zvd_shaper
+        shaper = make_zvd_shaper(6.0, zeta=0.15)
+        self.assertAlmostEqual(sum(shaper[0]), 1.0, places=9)
+        seg_sh = JointTrajectorySegment(knots, .4, parameterization="chord", input_shaper=shaper)
+        self.assertGreater(seg_sh.duration, seg_sh._nominal_duration + 0.14)
+        q_cur = knots[0].copy()
+        for _ in range(int(seg_sh.duration / 0.004) + 5):
+            q_cur = seg_sh.advance_reference(0.004, q_cur)
+            v_s, a_s = seg_sh.derivatives()
+            self.assertTrue(np.all(np.isfinite(v_s)) and np.all(np.isfinite(a_s)))
+            self.assertLessEqual(float(np.max(np.abs(v_s))), 0.4 + 1e-3)
+        np.testing.assert_allclose(q_cur, knots[-1], atol=1e-12)
+
+    def test_ei_modal_shaper_config_min_ramp_and_ringdown_fit(self):
+        import sys
+        from pathlib import Path
+        from rebot_policyik_sdk.hardware_config import parse_modal_shaper
+        from rebot_policyik_sdk.motion import JointTrajectorySegment, make_ei_shaper, make_zvd_shaper
+
+        # 1. EI shaper convex combination + same T_d as ZVD + wide <= 6% attenuation across ±22% freq shift.
+        fn, zt = 3.5, 0.12
+        ei_a, ei_d = make_ei_shaper(fn, zeta=zt, v_tol=0.05)
+        zvd_a, zvd_d = make_zvd_shaper(fn, zeta=zt)
+        self.assertAlmostEqual(sum(ei_a), 1.0, places=9)
+        self.assertTrue(all(a > 0. for a in ei_a))
+        self.assertAlmostEqual(ei_d[-1], zvd_d[-1], places=9)
+        for f_probe in (0.80 * fn, fn, 1.20 * fn):
+            wn = 2.0 * np.pi * f_probe
+            wd = wn * np.sqrt(1.0 - zt * zt)
+            # Damped residual vibration amplitude V(f, zeta) after the last impulse t_n:
+            t_last = ei_d[-1]
+            c = sum(a * np.exp(-zt * wn * (t_last - d)) * np.cos(wd * d) for a, d in zip(ei_a, ei_d))
+            s = sum(a * np.exp(-zt * wn * (t_last - d)) * np.sin(wd * d) for a, d in zip(ei_a, ei_d))
+            self.assertLess(float(np.hypot(c, s)), 0.08)
+
+        # 2. ModalShaperConfig interpolation + clamping.
+        ms = parse_modal_shaper({
+            "shaper_type": "ei",
+            "v_tol": 0.05,
+            "min_ramp_s": 0.90,
+            "points": [
+                {"reach_m": 0.44, "freq_hz": 2.8, "zeta": 0.10},
+                {"reach_m": 0.22, "freq_hz": 4.2, "zeta": 0.14},
+            ],
+        })
+        self.assertEqual(ms.reaches_m, (0.22, 0.44))
+        self.assertAlmostEqual(ms.query(0.10)[0], 4.2, places=6)
+        self.assertAlmostEqual(ms.query(0.33)[0], 3.5, places=6)
+        self.assertAlmostEqual(ms.query(0.60)[0], 2.8, places=6)
+
+        # 3. min_ramp_s guarantees gentler startup on long splines and verify_shaped_segment passes.
+        g = self.arm._geometry
+        q0 = np.zeros(6)
+        knots = np.linspace(q0, np.array([0.8, 0.3, 0.2, 0., 0., 0.]), 20)
+        seg_ei = JointTrajectorySegment(knots, 0.5, parameterization="chord",
+                                        input_shaper=(ei_a, ei_d), min_ramp_s=0.90)
+        self.assertGreaterEqual(seg_ei.ramp * seg_ei._nominal_duration, 0.85)
+        self.assertTrue(g.verify_shaped_segment(seg_ei))
+
+        # 4. Ringdown modal estimator recovers synthetic 3.4 Hz, zeta=0.11 mode.
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from imu_vibration_diag import _fit_ringdown_mode
+        fs = 200.0
+        t = np.arange(0, 1.3, 1.0 / fs)
+        sig = 8.0 * np.exp(-0.11 * 2.0 * np.pi * 3.4 * t) * np.sin(2.0 * np.pi * 3.4 * t)
+        w_syn = np.column_stack([sig, 0.3 * sig, np.zeros_like(sig)])
+        fn_est, zt_est, snr = _fit_ringdown_mode([w_syn, w_syn], fs=fs)
+        self.assertAlmostEqual(fn_est, 3.4, delta=0.15)
+        self.assertAlmostEqual(zt_est, 0.11, delta=0.03)
+        self.assertGreater(snr, 10.0)

@@ -52,7 +52,8 @@
     <limit lower="-2.8" upper="2.8" effort="27" velocity="50" />
     <dynamics damping="0.000000" friction="1.771785" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="40" cos_nm="0.000994" sin_nm="0.059348" />
+      <harmonic order="40" cos_nm="0.021148" sin_nm="0.038460" />
+      <harmonic order="120" cos_nm="0.011397" sin_nm="-0.037029" />
     </torque_ripple>
   </joint>
   <link name="link2">
@@ -85,7 +86,7 @@
     <limit lower="-3.14" upper="0" effort="27" velocity="50" />
     <dynamics damping="0.000000" friction="0.808827" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="40" cos_nm="0.000000" sin_nm="0.000000" />
+      <harmonic order="80" cos_nm="0.000000" sin_nm="0.000000" />
     </torque_ripple>
   </joint>
   <link name="link3">
@@ -118,7 +119,7 @@
     <limit lower="-3.14" upper="0" effort="27" velocity="50" />
     <dynamics damping="0.000000" friction="1.393761" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="40" cos_nm="-0.002329" sin_nm="-0.026489" />
+      <harmonic order="80" cos_nm="0.000000" sin_nm="0.000000" />
     </torque_ripple>
   </joint>
   <link name="link4">
@@ -151,7 +152,7 @@
     <limit lower="-1.87" upper="1.57" effort="7" velocity="200" />
     <dynamics damping="0.000000" friction="0.238028" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="240" cos_nm="0.051865" sin_nm="0.026926" />
+      <harmonic order="240" cos_nm="0.047964" sin_nm="-0.027281" />
     </torque_ripple>
   </joint>
   <link name="link5">
@@ -217,8 +218,8 @@
     <limit lower="-3.14" upper="3.14" effort="7" velocity="200" />
     <dynamics damping="0.000000" friction="0.117466" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="240" cos_nm="0.019559" sin_nm="0.026631" />
-      <harmonic order="140" cos_nm="-0.013125" sin_nm="0.029747" />
+      <harmonic order="240" cos_nm="-0.003704" sin_nm="0.032444" />
+      <harmonic order="140" cos_nm="0.031663" sin_nm="-0.005915" />
     </torque_ripple>
   </joint>
   <link name="end_link">

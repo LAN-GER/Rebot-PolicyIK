@@ -179,8 +179,8 @@ def main(argv=None):
                         help="每轴结束额外停顿秒数 / Extra pause after each axis in seconds (default: 0)")
     parser.add_argument("--tolerance", type=float, default=0.002, metavar="M",
                         help="中心点到位容差 (m) / Center arrival tolerance in metres (default: 0.002)")
-    parser.add_argument("--max-joint-speed-deg-s", type=float, default=DEFAULT_SPEED_DEG_S, metavar="DEG/S",
-                        help="每轴路径速度上限 / Joint speed limit (°/s, default: %(default)g)")
+    parser.add_argument("--max-joint-speed-deg-s", type=float, default=None, metavar="DEG/S",
+                        help=f"每轴路径速度上限 / Joint speed limit (°/s, default: YAML or {DEFAULT_SPEED_DEG_S:g})")
     parser.add_argument("--timeout", type=float, default=20.0, help="单段中心点时限 / Timeout for center move (s)")
     parser.add_argument("--details", action="store_true", help="显示逐轴运动诊断 / Show detailed motion diagnostics")
     parser.add_argument("--log-csv", type=Path, default=None, metavar="PATH",
@@ -198,6 +198,10 @@ def main(argv=None):
             or args.hold_s < 0 or args.tolerance <= 0 or args.timeout <= 0 or args.cycles < 0
             or args.repeats_per_axis < 1):
         parser.error("幅值、容差、时限与每轴往复次数须为正数，停顿与轮数须非负")
+    if args.max_joint_speed_deg_s is None:
+        from rebot_policyik_sdk.hardware_config import load_config
+        cfg_default = load_config(args.config).default_max_joint_speed_deg_s
+        args.max_joint_speed_deg_s = DEFAULT_SPEED_DEG_S if cfg_default is None else cfg_default
     if not 0. < args.max_joint_speed_deg_s <= MAX_JOINT_SPEED_DEG_S:
         parser.error(f"--max-joint-speed-deg-s 有效范围 / Range: 0 < v ≤ {MAX_JOINT_SPEED_DEG_S:g}°/s")
 

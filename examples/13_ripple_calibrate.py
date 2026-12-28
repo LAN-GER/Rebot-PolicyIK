@@ -274,14 +274,13 @@ def main(argv=None):
 
     def session():
         with policy:
-            # Disable any existing ripple feedforward, friction FF, and outer integral during measurement
-            # so we observe the raw physical cogging disturbance cleanly.
+            # Disable any existing ripple feedforward, phase lead, friction FF, and outer integral
+            # during measurement so we observe the raw physical cogging disturbance cleanly.
+            policy.set_ripple_scale(0.0)
+            policy.set_ripple_lead_s(0.0)
             if policy._policy.tracking is not None:
-                policy._policy.tracking.ripple_scale = 0.0
                 policy._policy.tracking.ki[:] = 0.0
                 policy._policy.tracking.integral[:] = 0.0
-            if policy._policy.urdf_ripple is not None:
-                policy._policy.urdf_ripple.ripple_scale = 0.0
             policy.set_friction_scale(0.0)
 
             print("\n移动到安全标定姿态 / Moving to safe calibration posture...", flush=True)

@@ -59,7 +59,8 @@ python3.10 -m venv .venv-hardware
 .venv-hardware/bin/python -m pip install -e ./rebot_policyik_sdk
 ```
 
-> **推荐真机上手顺序**：① 导入上游动力学辨识导出的 URDF 并离线校验 → ② 跑 **示例 13**（可选，单机齿槽标定）与 **示例 14**（两阶段 MIT 自动调参）完成本机参数标定 → ③ 跑只读预检后再运行 **示例 10 / 9 / 11 / 12** 等真机控制示例。
+> **推荐真机标定与上手顺序**：① 电机机械零位校准 → ② 导入上游动力学辨识 URDF 并离线校验 → ③ **示例 13**（单机多谐波齿槽标定）→ ④ **示例 14**（分轴摩擦/齿槽锁相 + MIT 自动调参）→ ⑤（可选，临时贴 H30MINI IMU）离线姿态模态标定生成 `modal_shaper.yaml`（标定完即可拆掉 IMU）→ ⑥ 跑只读预检后运行 **示例 10 / 9 / 11 / 12**。
+> *日常变动速查：重校零点后重跑 ③→④(`--skip-gains`)；更换夹爪/负载重跑 ②→④→⑤；更换桌面/底座仅重跑 ⑤。*
 
 ### 动力学配置与辨识文件
 
@@ -81,24 +82,29 @@ python3.10 -m venv .venv-hardware
 
 放入新机械臂的辨识 URDF 后，建议先完成本机标定，再运行后续控制示例：
 
-1. **示例 13（单机多谐波齿槽转矩标定，可选/推荐）**：在无碰撞姿态下慢速双向扫动，直接把每轴 `<torque_ripple>` 系数写入当前辨识 URDF（RS/DM 均内置在线错相自保护 `RipplePhaseGuard`）。
-2. **示例 14（两阶段 MIT 自动调参）**：基于辨识 URDF 自动估算物理初值并在真机闭环寻优每轴 `kp / kd` 与 `friction_scale`，带安全护栏与 `.bak` 备份写回配置 YAML。
+1. **示例 13（单机多谐波齿槽转矩标定，必做/推荐）**：在无碰撞姿态下慢速双向扫动，直接把每轴 `<torque_ripple>` 系数写入当前辨识 URDF（RS/DM 均内置在线错相自保护 `RipplePhaseGuard`；**重校零点后必须重跑**）。
+2. **示例 14（两阶段 MIT 自动调参）**：基于辨识 URDF 估算物理初值，阶段 2A 双向锁相拟合分轴 `friction_scale`、`ripple_scale`、`ripple_lead_s`，阶段 2B 真机闭环寻优 `kp / kd`，带安全护栏与 `.bak` 备份写回配置 YAML（仅重校摩擦/齿槽时可加 `--skip-gains`）。
+3. **离线 IMU 姿态模态标定（可选，运行时零 IMU 依赖）**：临时粘贴 H30MINI IMU 跑 1 分钟脉冲衰减标定，写入 `config/<arm>_calibration/modal_shaper.yaml`，SDK 自动对直线与连续轨迹启用按臂展查表的 3 脉冲 EI 输入整形（跑完即可拆下 IMU）。
 
 ```bash
-# （可选）示例 13：RS / DM 六轴单机多谐波齿槽标定
+# 1. 示例 13：RS / DM 六轴单机多谐波齿槽标定
 .venv-hardware/bin/python examples/13_ripple_calibrate.py --check-only
 .venv-hardware/bin/python examples/13_ripple_calibrate.py --joints 1 2 3 4 5 6
 # DM 传入 --config rebotarm_dm.yaml
 .venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --check-only
 .venv-hardware/bin/python examples/13_ripple_calibrate.py --config rebotarm_dm.yaml --joints 1 2 3 4 5 6
 
-# 示例 14：两阶段 MIT 自动调参（先离线/空跑检查，确认后再正式写回配置）
+# 2. 示例 14：两阶段 MIT 自动调参（先离线/空跑检查，确认后再正式写回配置）
 # 仅离线物理估算初值（不连真机；加 --apply 可直接写回初值）
 .venv-hardware/bin/python examples/14_mit_autotune.py --offline-only
 .venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --check-only
-# 真机两阶段自动调参（--dry-run 执行真机试验但跳过 YAML 写回；去掉 --dry-run 自动备份并写回配置）
-.venv-hardware/bin/python examples/14_mit_autotune.py --dry-run
-.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --dry-run
+# 真机两阶段自动调参（--dry-run 仅试验不写回；--skip-gains 仅做阶段 2A 摩擦与齿槽锁相）
+.venv-hardware/bin/python examples/14_mit_autotune.py --from-current --dry-run
+.venv-hardware/bin/python examples/14_mit_autotune.py --config rebotarm_dm.yaml --skip-gains
+
+# 3. （可选）离线 IMU 姿态模态标定与全场景体检（完成后可拆下 IMU）
+.venv-hardware/bin/python tools/imu_vibration_diag.py --calibrate-modal --config rebotarm_rs.yaml --imu-port auto
+.venv-hardware/bin/python tools/imu_vibration_diag.py --run-full-audit --config rebotarm_rs.yaml --imu-port auto
 ```
 
 RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scale`、`ki_scale`、`ripple_scale`）统一在 [RS 配置](config/rebotarm_rs.yaml) 中设置，重启后生效。RS 默认使用 **250 Hz 固定相位发送 + 发送拍优先调度** 以避免 1 Mbps CAN 拥塞，支持 `full_dynamic_ripple` 与转子角锁相。完整的 RS/DM MIT 控制与低速平顺性优化技术路线见 [开发文档与技术路线](docs/development-notes.md#技术路线与真机优化记录)。
@@ -253,8 +259,8 @@ rebot-PolicyIK/
 │   ├── rebotarm.yaml           # 默认型号选择（指向 RS 或 DM 配置）
 │   ├── rebotarm_rs.yaml        # B601-RS 250 Hz MIT 增益与动力学前馈配置
 │   ├── rebotarm_dm.yaml        # B601-DM 200 Hz MIT 增益与动力学前馈配置
-│   ├── rs_calibration/         # RS 单文件辨识 URDF（含惯量、摩擦与齿槽参数）
-│   └── dm_calibration/         # DM 单文件辨识 URDF（含惯量、摩擦与齿槽参数）
+│   ├── rs_calibration/         # RS 辨识 URDF（惯量/摩擦/齿槽）与可选 modal_shaper.yaml
+│   └── dm_calibration/         # DM 辨识 URDF（惯量/摩擦/齿槽）与可选 modal_shaper.yaml
 ├── examples/                   # 真机运行、标定与自动调参示例
 │   ├── 9_gravity_compensation.py   # 示例 9：MIT 重力补偿手动拖动
 │   ├── 10_policyIK_pose.py         # 示例 10：6D 位姿与笛卡尔直线（lin）控制
@@ -290,9 +296,10 @@ rebot-PolicyIK/
 │   ├── pose-comparison.csv     # 位姿控制 24 组离线仿真基准对比数据
 │   └── assets/                 # README 使用的仿真与评估动图
 ├── tests/                      # 离线单元测试与回归验证套件（硬件 SDK + 仿真）
-├── tools/                      # 离线碰撞 MJCF 构建脚本（换模/换夹爪时重建模型用）
+├── tools/                      # 离线碰撞 MJCF 构建与可选末端 IMU 诊断工具
 │   ├── build_dm_model.py       # 从 DM URDF/网格生成共享训练与规划 MJCF
-│   └── build_sdk_collision.py  # 从 RS 网格生成带夹爪包络的 SDK 独立碰撞 MJCF
+│   ├── build_sdk_collision.py  # 从 RS 网格生成带夹爪包络的 SDK 独立碰撞 MJCF
+│   └── imu_vibration_diag.py   # 可选末端 IMU（H30MINI/N300PRO）离线模态标定、全场景体检与 A/B 出图工具
 ├── compare-ik.sh               # 一键启动 Pinocchio 与 PolicyIK 实时对比脚本
 └── pyproject.toml              # 仿真与训练环境依赖配置（uv 管理）
 ```

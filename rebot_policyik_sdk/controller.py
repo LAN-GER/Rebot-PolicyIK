@@ -15,7 +15,8 @@ from .hardware_config import DEFAULT_CONFIG, load_config
 from .policy import JOINTS, JointPolicy, six
 import pinocchio as pin
 from .motion import (ContinuousTrajectoryMotion, HardwareGeometry, HOME_REST_SPEED, HOME_SETTLE_TIMEOUT,
-                     HOME_TOLERANCE, MotionRejected, PlannedMotion, RefinementStalled, WAYPOINT_TOLERANCE)
+                     HOME_TOLERANCE, JointTrajectorySegment, MotionRejected, PlannedMotion, RefinementStalled,
+                     WAYPOINT_TOLERANCE, make_ei_shaper, make_zvd_shaper)
 from .motion_planner import rotation_error
 from .rs_bus import DMBus, DriveFeedbackFault, RSBus
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
@@ -32,6 +33,7 @@ DM_I_STATIC_DEADBAND = .00035  # ~0.02 deg deadband near rest (sub-0.3 mm TCP)
 DM_I_LOW_SPEED = .25  # rad/s (~14 deg/s); Gaussian blend from cruise to static integral
 DM_FEEDBACK_DELAY = .007  # s; prevents DM integral from winding up on 7 ms serial transport lag
 DM_STRIBECK_BOOST = np.array([.25, .20, .28, 0., 0., 0.])  # cancels 40:1 DM-4340P low-speed Stribeck hump
+RS_STRIBECK_BOOST = np.array([0., 0., .15, .35, 0., 0.])  # cancels loaded far-reach low-speed stiction on RS J3/J4
 DM_STICTION_ERR_GAIN = 6.0  # 1/s; passive error-direction Coulomb pre-load as v_ref -> 0 on PlannedMotion
 DM_STICTION_ERR_LPF_TAU = .03  # s (~5.3 Hz LPF); smooths low-speed stiction assist without buzz
 DM_STICTION_ERR_DEADBAND = .0004  # ~0.023 deg; zero extra stiffness inside target deadband
@@ -46,6 +48,9 @@ DM_FOLD_CLEAR_DWELL = .1  # Let the lift settle before sampling the first planni
 DM_FOLD_CLEAR_TIMEOUT = 2.
 DM_FOLDED_CONTACT_PAIRS = (("link2", "link4"), ("link2", "link5"))
 MAX_REFINEMENT_REAPPROACHES = 1
+DEFAULT_LINEAR_SHAPER = "auto"  # "auto" (modal EI table when calibrated, else ZVD 6.0/6.8 Hz), custom (amps, delays), or None
+DEFAULT_LINEAR_PARAM = "chord"  # "chord" (smooth joint-rate pacing through base throat) or "uniform"
+DEFAULT_TRAJ_SHAPER = "auto"  # "auto" (modal EI table when calibrated, else None), custom (amps, delays), or None
 
 _GC_FREEZE_LOCK = Lock()
 _GC_FREEZE_DEPTH = 0
@@ -79,6 +84,19 @@ def _exit_servo_gc_guard():
             _GC_FREEZE_DEPTH -= 1
             if _GC_FREEZE_DEPTH == 0:
                 gc.unfreeze()
+
+
+def _midpath_friction_accel(motion, acceleration):
+    """Enable reversal friction lead on cyclic splines and interior cruise of PlannedMotion C2 splines,
+    while keeping terminal deceleration into a stop free of premature negative acceleration lead."""
+    if isinstance(motion, ContinuousTrajectoryMotion):
+        return acceleration
+    if isinstance(motion, PlannedMotion) and motion.traversing:
+        seg = motion.segment
+        if isinstance(seg, JointTrajectorySegment) and seg.duration > 0.:
+            if seg.elapsed < seg.duration * (1. - seg.ramp):
+                return acceleration
+    return None
 
 
 class ControlFault(RuntimeError):
@@ -248,6 +266,7 @@ class PolicyIK:
         self._xyz = None
         self._motor_velocity = None
         self._dm_vel_lpf = None
+        self._rs_vel_lpf = None
         self._dm_err_lpf = np.zeros(6)
         self._dm_fric_hold = np.zeros(6)
         self._dm_integral = np.zeros(6)
@@ -284,6 +303,7 @@ class PolicyIK:
                 self._dm_err_lpf.fill(0.)
                 self._dm_fric_hold.fill(0.)
                 self._dm_vel_lpf = None
+                self._rs_vel_lpf = None
                 self._send_debt = 0.
                 self._session += 1
                 self._geometry.set_hand_guiding(self._start_for_guiding)
@@ -354,6 +374,7 @@ class PolicyIK:
         self._velocity = np.zeros(6)
         self._motor_velocity = None
         self._dm_vel_lpf = None
+        self._rs_vel_lpf = None
         self._dm_err_lpf.fill(0.)
         self._dm_fric_hold.fill(0.)
         self._dm_integral.fill(0.)
@@ -528,6 +549,36 @@ class PolicyIK:
             if self._policy.tracking is not None:
                 self._policy.tracking.friction_scale = parsed
 
+    def set_ripple_scale(self, ripple_scale):
+        """Safely update feedforward ripple_scale (scalar, 6-axis, or per-harmonic) while stationary."""
+        from .hardware_config import parse_ripple_scale
+        parsed = parse_ripple_scale(ripple_scale)
+        with self._changed:
+            self._check_can_move()
+            if self._goal is not None or self._home is not None:
+                raise MotionRejected("Cannot update ripple_scale while a motion is active")
+            self.hardware_config = replace(self.hardware_config, ripple_scale=parsed)
+            self._bus.config = self.hardware_config
+            self._policy.config = self.hardware_config
+            if self._policy.tracking is not None:
+                self._policy.tracking.ripple_scale = parsed
+                self._policy.tracking.ripple_guard.reset()
+            if self._policy.urdf_ripple is not None:
+                self._policy.urdf_ripple.ripple_scale = parsed
+                self._policy.urdf_ripple.ripple_guard.reset()
+
+    def set_ripple_lead_s(self, ripple_lead_s):
+        """Safely update per-axis cogging phase lead time (0–0.025 s) while stationary."""
+        from .hardware_config import parse_ripple_lead_s
+        parsed = parse_ripple_lead_s(ripple_lead_s)
+        with self._changed:
+            self._check_can_move()
+            if self._goal is not None or self._home is not None:
+                raise MotionRejected("Cannot update ripple_lead_s while a motion is active")
+            self.hardware_config = replace(self.hardware_config, ripple_lead_s=parsed)
+            self._bus.config = self.hardware_config
+            self._policy.config = self.hardware_config
+
     def _follow_measured(self, stamp, q):
         duration = self.hardware_config.gravity_compensation.transition_s
         t = np.clip((stamp - self._guide_started) / duration, 0., 1.)
@@ -650,9 +701,10 @@ class PolicyIK:
                 epoch = self._hold_epoch
                 measured = self._previous_q.copy()
                 reference = self._policy.reference.copy()
+            lin_param = DEFAULT_LINEAR_PARAM
             knots, endpoint, resolved_rotation = self._geometry.plan_linear(
                 measured, goal, tolerance, rotation, reference=reference,
-                step_m=step_m, step_rad=step_rad, parameterization="uniform")
+                step_m=step_m, step_rad=step_rad, parameterization=lin_param)
             join_reference = None
             spline_knots = knots
             if not np.array_equal(reference, knots[0]) and len(knots) >= 2:
@@ -662,19 +714,22 @@ class PolicyIK:
                 n_blend = min(len(knots), max(6, len(knots) // 4))
                 fade = (1. - np.linspace(0., 1., n_blend)) ** 3
                 joined[:n_blend] = joined[:n_blend] + fade[:, None] * (reference - knots[0])
-                if self._geometry.verify_spline(joined, parameterization="uniform"):
+                if self._geometry.verify_spline(joined, parameterization=lin_param):
                     join_reference = reference
                     spline_knots = joined
+            lin_shaper, lin_min_ramp = self._resolve_trajectory_shaper(
+                spline_knots, override=DEFAULT_LINEAR_SHAPER, linear=True)
             if not refine:
                 exec_knots = (spline_knots if join_reference is not None
                               else (knots if np.max(np.abs(knots[0] - reference)) <= 1e-6
                                     else np.vstack([reference, knots])))
                 if (exec_knots is not spline_knots
-                        and not self._geometry.verify_spline(exec_knots, parameterization="uniform")):
+                        and not self._geometry.verify_spline(exec_knots, parameterization=lin_param)):
                     raise MotionRejected("Linear spline start bridge violates joint limits or collision model")
+                lin_shaper = self._verify_or_drop_shaper(exec_knots, use_speed, lin_param, lin_shaper, lin_min_ramp)
                 motion = ContinuousTrajectoryMotion(
                     self._geometry, self._policy, exec_knots, use_speed, goal, resolved_rotation,
-                    parameterization="uniform")
+                    parameterization=lin_param, input_shaper=lin_shaper, min_ramp_s=lin_min_ramp)
                 with self._changed:
                     self._check_can_move()
                     if self._session != session:
@@ -738,6 +793,8 @@ class PolicyIK:
                     spline_knots = self._geometry.smooth_path(effective_route)
                 else:
                     path = list(knots)
+                    lin_shaper = self._verify_or_drop_shaper(
+                        spline_knots, use_speed, lin_param, lin_shaper, lin_min_ramp)
                 retry = False
                 with self._changed:
                     self._check_can_move()
@@ -754,7 +811,9 @@ class PolicyIK:
                         path, use_speed, goal, join_reference=join_reference,
                         rotation=resolved_rotation, spline_knots=spline_knots,
                         fallback_spline_knots=knots if attempt == 0 else None,
-                        spline_parameterization="uniform" if attempt == 0 else "chord")
+                        spline_parameterization=lin_param if attempt == 0 else "chord",
+                        input_shaper=lin_shaper if attempt == 0 else None,
+                        min_ramp_s=lin_min_ramp if attempt == 0 else 0.)
                     if trace is not None:
                         trace.motion = self._motion
                     self._goal, self._tolerance = goal, tolerance
@@ -870,7 +929,12 @@ class PolicyIK:
             goal, rotation, _ = self._policy.fk(knots[-1])
             if not self._geometry.verify_spline(knots):
                 raise MotionRejected("Spline interior violates joint limits or collision model")
-            motion = ContinuousTrajectoryMotion(self._geometry, self._policy, knots, use_speed, goal, rotation)
+            traj_shaper, traj_min_ramp = self._resolve_trajectory_shaper(
+                knots, override=DEFAULT_TRAJ_SHAPER, linear=False)
+            traj_shaper = self._verify_or_drop_shaper(knots, use_speed, "uniform", traj_shaper, traj_min_ramp)
+            motion = ContinuousTrajectoryMotion(
+                self._geometry, self._policy, knots, use_speed, goal, rotation,
+                input_shaper=traj_shaper, min_ramp_s=traj_min_ramp)
             use_timeout = motion.timeout if timeout is None else float(timeout)
             if not np.isfinite(use_timeout) or use_timeout <= 0:
                 raise ValueError("timeout must be positive")
@@ -1004,6 +1068,13 @@ class PolicyIK:
                     join_reference = reference
                 effective_route = [join_reference, *path[1:]] if join_reference is not None else path
                 spline_knots = self._geometry.smooth_path(effective_route)
+                pose_shaper = None
+                pose_min_ramp = 0.
+                if spline_knots is not None and attempt == 0:
+                    pose_shaper, pose_min_ramp = self._resolve_trajectory_shaper(
+                        spline_knots, override=DEFAULT_TRAJ_SHAPER, linear=False)
+                    pose_shaper = self._verify_or_drop_shaper(
+                        spline_knots, self._speed, "chord", pose_shaper, pose_min_ramp)
                 retry = False
                 with self._changed:
                     self._check_can_move()
@@ -1015,7 +1086,8 @@ class PolicyIK:
                         return False
                     self._hold_reason = self._hold_notice = None
                     self._motion = self._install_path(path, self._speed, goal, join_reference=join_reference,
-                                                      rotation=rotation, spline_knots=spline_knots)
+                                                      rotation=rotation, spline_knots=spline_knots,
+                                                      input_shaper=pose_shaper, min_ramp_s=pose_min_ramp)
                     if trace is not None:
                         trace.motion = self._motion
                     self._goal, self._tolerance = goal, tolerance
@@ -1062,8 +1134,47 @@ class PolicyIK:
                 # The detached trace can be formatted without holding the servo lock.
                 diagnostics.update(trace.report(goal, rotation))
 
+    def _resolve_trajectory_shaper(self, knots, *, override="auto", linear=False):
+        """Resolve pose-scheduled EI/ZVD input shaper and minimum ramp duration for a spline."""
+        if override is None:
+            return None, 0.
+        if override != "auto":
+            return override, 0.
+        ms = self.hardware_config.modal_shaper
+        if ms is not None:
+            pts = np.asarray(knots, dtype=float)
+            idx = np.unique(np.linspace(0, len(pts) - 1, min(24, len(pts)), dtype=int))
+            freqs = []
+            zetas = []
+            for k in idx:
+                xyz, _, _ = self._policy.fk(pts[k])
+                fn_k, zt_k = ms.query(float(np.hypot(xyz[0], xyz[1])))
+                freqs.append(fn_k)
+                zetas.append(zt_k)
+            # Bias slightly toward the lowest-frequency (farther reach) end; EI's notch naturally
+            # extends higher so one shaper suppresses the full reach span of the segment.
+            fn_eff = 0.65 * float(np.min(freqs)) + 0.35 * float(np.median(freqs))
+            zt_eff = float(np.median(zetas))
+            shaper = (make_ei_shaper(fn_eff, zt_eff, ms.v_tol) if ms.shaper_type == "ei"
+                      else make_zvd_shaper(fn_eff, zt_eff))
+            return shaper, ms.min_ramp_s
+        if linear:
+            return make_zvd_shaper(6.0 if self.hardware_config.arm == "dm" else 6.8, zeta=0.15), 0.
+        return None, 0.
+
+    def _verify_or_drop_shaper(self, knots, speed, parameterization, shaper, min_ramp_s):
+        """Verify collision/limit clearance of a shaped spline, falling back to unshaped if tight."""
+        if shaper is None or knots is None or len(knots) < 2:
+            return None
+        from .motion import JointTrajectorySegment
+        seg = JointTrajectorySegment(
+            knots, speed, parameterization=parameterization,
+            input_shaper=shaper, min_ramp_s=min_ramp_s)
+        return shaper if self._geometry.verify_shaped_segment(seg) else None
+
     def _install_path(self, path, speed, goal, *, join_reference=None, rotation=None,
-                      spline_knots=None, fallback_spline_knots=None, spline_parameterization="chord"):
+                      spline_knots=None, fallback_spline_knots=None, spline_parameterization="chord",
+                      input_shaper=None, min_ramp_s=0.):
         # Called under _changed with the newest encoder frame. Bridge the small
         # drift during planning explicitly, before accepting the planned route.
         self._bus.require_fresh(self._stamp, "After motion planning")
@@ -1085,7 +1196,9 @@ class PolicyIK:
         return PlannedMotion(self._geometry, self._policy, path, speed, goal, rotation,
                              fine_speed=self._fine_speed, pose_blend=self._pose_blend,
                              spline_knots=spline_knots,
-                             spline_parameterization=spline_parameterization)
+                             spline_parameterization=spline_parameterization,
+                             input_shaper=input_shaper,
+                             min_ramp_s=min_ramp_s)
 
     def _read_joints(self, after=None):
         sample = self._bus.feedback(after=after)
@@ -1117,6 +1230,8 @@ class PolicyIK:
         q, stamp = self._previous_q, self._stamp
         try:
             self._gravity = self._compute_gravity(q)
+            if self._geometry.hand_guiding or self._hold_reason is not None:
+                self._rs_vel_lpf = None
             if self._policy.tracking is not None and self._ready and not self._geometry.hand_guiding and elapsed > 0:
                 velocity, _ = self._tracking_derivatives()
                 self._policy.tracking.update_integral(q, self._policy.reference, velocity, elapsed)
@@ -1161,12 +1276,12 @@ class PolicyIK:
 
     def _update_ripple_guard(self, q, elapsed):
         tracking = self._policy.tracking
-        if tracking is not None and tracking.urdf_ripple is not None and np.any(np.asarray(tracking.ripple_scale) > 0.):
+        if tracking is not None and tracking.has_active_ripple():
             guard = tracking.ripple_guard
-            unscaled = tracking.ripple_torque(q)
-        elif self._policy.urdf_ripple is not None and np.any(np.asarray(self._policy.urdf_ripple.ripple_scale) > 0.):
+            unscaled = tracking.ripple_torque(q) * tracking.urdf_ripple.active_axes_mask()
+        elif self._policy.urdf_ripple is not None and self._policy.urdf_ripple.has_active_scale():
             guard = self._policy.urdf_ripple.ripple_guard
-            unscaled = self._policy.urdf_ripple.unscaled_torque(q)
+            unscaled = self._policy.urdf_ripple.unscaled_torque(q) * self._policy.urdf_ripple.active_axes_mask()
         else:
             return
         vel = self._velocity if self._motor_velocity is None else self._motor_velocity
@@ -1314,12 +1429,35 @@ class PolicyIK:
                 # Evaluate high-order magnetic cogging at the extrapolated physical rotor angle
                 # (measured angle + smooth reference velocity * sample age) so tracking lag never
                 # shifts k=126/240 ripple feedforward out of phase.
-                age = np.clip(now - self._axis_stamps, 0., .02) if smooth_ff else 0.
+                age = (np.clip(now - self._axis_stamps, 0., .02)
+                       + np.asarray(self.hardware_config.ripple_lead_s, dtype=float)) if smooth_ff else 0.
                 q_rotor = self._previous_q + velocity * age
-                fric_acc = acceleration if isinstance(motion, ContinuousTrajectoryMotion) else None
-                friction = self._policy.tracking.friction_torque(velocity, acceleration=fric_acc)
+                rip_vel = velocity if smooth_ff else None
+                fric_acc = _midpath_friction_accel(motion, acceleration)
+                rs_strib = RS_STRIBECK_BOOST if smooth_ff else None
+                friction = self._policy.tracking.friction_torque(
+                    velocity, acceleration=fric_acc, stribeck_boost=rs_strib)
                 tau = self._policy.tracking_torque(q_ff, self._policy.reference, velocity, acceleration,
-                                                   ripple_q=q_rotor, friction_acceleration=fric_acc)
+                                                   ripple_q=q_rotor, ripple_velocity=rip_vel,
+                                                   friction_acceleration=fric_acc, stribeck_boost=rs_strib)
+                # RobStride rs-00 MIT protocol clamps wire kd to 5.0 Nm*s/rad; apply any configured
+                # rs-00 kd > 5.0 as 250 Hz low-pass smoothed host-side viscous damping (cutting drive
+                # velocity-quantization chatter while supporting higher wrist kp against stick-slip).
+                if self._motor_velocity is not None:
+                    if self._rs_vel_lpf is None:
+                        self._rs_vel_lpf = self._motor_velocity.copy()
+                    else:
+                        alpha_rs = 1. - np.exp(-send_period / DM_DAMPING_VEL_LPF_TAU)
+                        self._rs_vel_lpf = self._rs_vel_lpf + alpha_rs * (self._motor_velocity - self._rs_vel_lpf)
+                    rs_kd_extra = np.array([
+                        max(0., j.kd - 5.0) if j.model == "rs-00" else 0.
+                        for j in self.hardware_config.joints
+                    ])
+                    if np.any(rs_kd_extra > 0.):
+                        v_ref_rs = velocity if smooth_ff else np.zeros(6)
+                        damping = np.clip(rs_kd_extra * (v_ref_rs - self._rs_vel_lpf), -2.5, 2.5)
+                        limits = self._policy.model.effortLimit[:6]
+                        tau = np.clip(tau + damping, -limits, limits)
                 self._bus.send(self._policy.reference, tau, self._stamp, velocity=vel_ff)
             elif self._guide_origin is None:
                 tau = self._gravity
@@ -1329,9 +1467,10 @@ class PolicyIK:
                         # eliminates 100 Hz gravity staircases and unloads inertial lag from the MIT spring.
                         tau = self._policy.dynamic_torque(
                             self._policy.reference, self._policy.reference, velocity, acceleration)
-                        # Only apply reversal accel lead on continuous cyclic sweeps; during PlannedMotion
-                        # deceleration into a stop (a < 0), accel lead prematurely cuts friction FF.
-                        fric_acc = acceleration if isinstance(motion, ContinuousTrajectoryMotion) else None
+                        # Apply reversal accel lead on cyclic sweeps and interior cruise of C2 splines
+                        # (e.g. Cartesian linear moves where J2/J3/J4 cross v=0 mid-path), while omitting
+                        # it during terminal deceleration into a stop so friction FF is not cut early.
+                        fric_acc = _midpath_friction_accel(motion, acceleration)
                         stribeck = DM_STRIBECK_BOOST if self.hardware_config.arm == "dm" else None
                         v_fric = velocity
                         if (self.hardware_config.arm == "dm"
@@ -1359,9 +1498,11 @@ class PolicyIK:
                             tau = tau + friction
                     limits = self._policy.model.effortLimit[:6]
                     if self._policy.urdf_ripple is not None:
-                        age = np.clip(now - self._axis_stamps, 0., .02) if smooth_ff else 0.
+                        age = (np.clip(now - self._axis_stamps, 0., .02)
+                               + np.asarray(self.hardware_config.ripple_lead_s, dtype=float)) if smooth_ff else 0.
                         q_rotor = self._previous_q + velocity * age
-                        tau = tau + self._policy.urdf_ripple_torque(q_rotor)
+                        tau = tau + self._policy.urdf_ripple_torque(
+                            q_rotor, velocity=(velocity if smooth_ff else None))
                     # Damiao MIT firmware clamps wire kd to 5.0 Nm*s/rad; apply any configured kd > 5.0
                     # as 200 Hz low-pass smoothed host-side viscous damping plus gentle static-friction integral.
                     if self.hardware_config.arm == "dm":

@@ -29,6 +29,7 @@ from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, JOINTS, config_pa
 from rebot_policyik_sdk.mit_autotune import (
     MOTOR_SPECS,
     analyze_friction_sweep,
+    analyze_ripple_pair,
     check_trial_safety_sample,
     combine_trial_metrics,
     estimate_initial_mit,
@@ -122,7 +123,7 @@ def _move_to_joint_pose(policy, q_target, *, speed_deg_s=25.0):
 
 
 def _record_sweep(policy, waypoints, *, speed_rad_s, j_idx, effort_limit, monitor_safety=True):
-    """Execute one C2 spline sweep while recording telemetry at ~100 Hz with live safety guard."""
+    """Execute one C2 spline sweep while recording telemetry at ~200 Hz with live safety guard."""
     ts, q_refs, q_meass, dqs, taus = [], [], [], [], []
     stop_evt = Event()
     abort_reason = []
@@ -150,7 +151,7 @@ def _record_sweep(policy, waypoints, *, speed_rad_s, j_idx, effort_limit, monito
                 prev_tau = float(tau_m[j_idx])
             except Exception:
                 pass
-            sleep(0.01)
+            sleep(0.005)
 
     t_thread = Thread(target=_sampler, daemon=True)
     t_thread.start()
@@ -170,6 +171,165 @@ def _record_sweep(policy, waypoints, *, speed_rad_s, j_idx, effort_limit, monito
         np.asarray(taus, dtype=float),
         abort_reason[0] if abort_reason else "",
     )
+
+
+def _effective_ripple_scale(item):
+    if isinstance(item, (list, tuple, np.ndarray)):
+        return float(np.mean([float(v) for v in item])) if len(item) else 0.0
+    return float(item)
+
+
+def _fmt_rscale_item(item):
+    if isinstance(item, (list, tuple, np.ndarray)):
+        return "[" + ", ".join(f"{float(v):.2f}" for v in item) + "]"
+    return f"{float(item):.2f}"
+
+
+def run_stage_2a(policy, cfg, est, q_anchor, selected, preset, *,
+                 fscale_init, rscale_init, rlead_init, dyn_model, dyn_data,
+                 record_sweep_fn=_record_sweep, settle_s=0.08, verbose=True):
+    """Execute Stage 2A per-axis two-point cogging lock-in + phase-lead + Coulomb friction check."""
+    rip_obj = (
+        policy._policy.tracking.urdf_ripple
+        if policy._policy.tracking is not None and policy._policy.tracking.urdf_ripple is not None
+        else policy._policy.urdf_ripple
+    )
+    has_ripple = rip_obj is not None
+    axis_scales = list(fscale_init)
+    ripple_scales = [list(v) if isinstance(v, (list, tuple)) else float(v) for v in rscale_init]
+    ripple_leads = [float(v) for v in rlead_init]
+    friction_results = {}
+    ripple_results = {}
+    warnings = []
+
+    if verbose:
+        print("\n=== 阶段 2A：真机分轴摩擦与运行态齿槽比例校验 / Stage 2A Live Friction & Ripple Scale Check ===")
+
+    for j_idx in selected:
+        amp_rad = radians(preset["friction_amp_deg"][j_idx])
+        spec = MOTOR_SPECS[cfg.joints[j_idx].model]
+        pts = _make_single_axis_sweep(q_anchor, j_idx, amp_rad, cycles=1)
+        harms = rip_obj.joint_harmonics(j_idx) if has_ripple else []
+        joint_ripple = bool(harms) and sqrt(0.5 * sum(c * c + s * s for _, c, s in harms)) >= 0.03
+        t_all, q_all, dq_all, tau_all, g_all = [], [], [], [], []
+        r_msg = ""
+
+        def _gravity_vec(qm_arr):
+            out = []
+            for qi in qm_arr:
+                q_vec = q_anchor.copy()
+                q_vec[j_idx] = qi
+                out.append(float(pin.computeGeneralizedGravity(dyn_model, dyn_data, q_vec)[j_idx]))
+            return out
+
+        if joint_ripple:
+            # Zero both scale and phase lead on j_idx during r=0 and r=1 sweeps for idempotent lock-in.
+            lead_zero = list(ripple_leads)
+            lead_zero[j_idx] = 0.0
+            policy.set_ripple_lead_s(lead_zero)
+
+            r_zero = list(ripple_scales)
+            r_zero[j_idx] = 0.0
+            policy.set_ripple_scale(r_zero)
+            if settle_s > 0.0:
+                sleep(settle_s)
+            _, ts0, qr0, qm0, dq0, tau0, abort0 = record_sweep_fn(
+                policy, pts, speed_rad_s=radians(15.0), j_idx=j_idx,
+                effort_limit=spec.effort_limit, monitor_safety=True,
+            )
+            if abort0:
+                warnings.append(f"{JOINTS[j_idx]} 摩擦扫动触发安全告警: {abort0}")
+
+            r_one = list(ripple_scales)
+            r_one[j_idx] = 1.0
+            policy.set_ripple_scale(r_one)
+            if settle_s > 0.0:
+                sleep(settle_s)
+            _, ts1, qr1, qm1, dq1, tau1, abort1 = record_sweep_fn(
+                policy, pts, speed_rad_s=radians(15.0), j_idx=j_idx,
+                effort_limit=spec.effort_limit, monitor_safety=True,
+            )
+            if abort1:
+                warnings.append(f"{JOINTS[j_idx]} 齿槽校验扫动触发安全告警: {abort1}")
+
+            rfit = analyze_ripple_pair(ts0, qr0, qm0, ts1, qr1, qm1, harms, j_idx)
+            ripple_results[j_idx] = rfit
+            warnings.extend(rfit.warnings)
+            if rfit.valid:
+                ripple_scales[j_idx] = (
+                    list(rfit.recommended_scale)
+                    if isinstance(rfit.recommended_scale, tuple)
+                    else rfit.recommended_scale
+                )
+                ripple_leads[j_idx] = rfit.recommended_lead_s
+                lead_tag = f" lead={rfit.recommended_lead_s * 1000.0:.1f}ms" if rfit.recommended_lead_s > 0.0 else ""
+                r_msg = (
+                    f" · ripple r*={rfit.alpha:+.2f} cos={rfit.corr:+.2f} "
+                    f"({rfit.err0_deg:.3f}°→{rfit.err_opt_deg:.3f}°) -> rscale={_fmt_rscale_item(rfit.recommended_scale)}{lead_tag}"
+                )
+            policy.set_ripple_scale(ripple_scales)
+            policy.set_ripple_lead_s(ripple_leads)
+            if settle_s > 0.0:
+                sleep(settle_s)
+
+            # Reuse cleaner 15 deg/s sweep for fast friction, then run 6 deg/s with fitted ripple active.
+            if _effective_ripple_scale(ripple_scales[j_idx]) >= 0.5:
+                ts_f, qm_f, dq_f, tau_f = ts1, qm1, dq1, tau1
+            else:
+                ts_f, qm_f, dq_f, tau_f = ts0, qm0, dq0, tau0
+            _, ts_s, _, qm_s, dq_s, tau_s, abort_s = record_sweep_fn(
+                policy, pts, speed_rad_s=radians(6.0), j_idx=j_idx,
+                effort_limit=spec.effort_limit, monitor_safety=True,
+            )
+            if abort_s:
+                warnings.append(f"{JOINTS[j_idx]} 摩擦扫动触发安全告警: {abort_s}")
+            for ts_i, qm_i, dq_i, tau_i in ((ts_s, qm_s, dq_s, tau_s), (ts_f, qm_f, dq_f, tau_f)):
+                g_all.extend(_gravity_vec(qm_i))
+                t_all.extend(ts_i.tolist())
+                q_all.extend(qm_i.tolist())
+                dq_all.extend(dq_i.tolist())
+                tau_all.extend(tau_i.tolist())
+        else:
+            for spd in (6.0, 20.0):
+                _, ts, _, qm, dq, tau, abort = record_sweep_fn(
+                    policy, pts, speed_rad_s=radians(spd), j_idx=j_idx,
+                    effort_limit=spec.effort_limit, monitor_safety=True,
+                )
+                if abort:
+                    warnings.append(f"{JOINTS[j_idx]} 摩擦扫动触发安全告警: {abort}")
+                g_all.extend(_gravity_vec(qm))
+                t_all.extend(ts.tolist())
+                q_all.extend(qm.tolist())
+                dq_all.extend(dq.tolist())
+                tau_all.extend(tau.tolist())
+
+        fit = analyze_friction_sweep(
+            t_all, q_all, dq_all, tau_all, g_all,
+            est.joints[j_idx].fc_model, j_idx, spec.effort_limit,
+        )
+        friction_results[j_idx] = fit
+        warnings.extend(fit.warnings)
+        if fit.valid:
+            axis_scales[j_idx] = fit.recommended_scale
+            if verbose:
+                print(
+                    f"  J{j_idx + 1}: Fc_meas={fit.fc_mean:.3f} Nm (slow={fit.fc_slow:.2f}, fast={fit.fc_fast:.2f}) "
+                    f"bias={fit.bias_nm:+.2f} Nm · URDF_Fc={est.joints[j_idx].fc_model:.3f} -> fscale={fit.recommended_scale:.2f}{r_msg}"
+                )
+        elif verbose:
+            print(f"  J{j_idx + 1}: 摩擦回归无效，保持原比例{r_msg}")
+
+    policy.set_friction_scale(axis_scales)
+    if verbose:
+        print(f"已应用新摩擦前馈比例 / Active friction_scale: {axis_scales}")
+    if has_ripple:
+        policy.set_ripple_scale(ripple_scales)
+        policy.set_ripple_lead_s(ripple_leads)
+        if verbose:
+            print(f"已应用新运行态齿槽比例 / Active ripple_scale: {ripple_scales}")
+            if any(v > 0.0 for v in ripple_leads):
+                print(f"已应用齿槽相位提前量 / Active ripple_lead_s: {[round(v, 4) for v in ripple_leads]}")
+    return axis_scales, ripple_scales, ripple_leads, friction_results, ripple_results, warnings
 
 
 def _print_offline_table(cfg, est):
@@ -261,17 +421,30 @@ def _main():
     # Initialize working parameters
     kp_cur = [float(j.kp) for j in cfg.joints]
     kd_cur = [float(j.kd) for j in cfg.joints]
-    kp_work = [kp_cur[i] if (args.from_current or i not in selected) else est.kp[i] for i in range(6)]
-    kd_work = [kd_cur[i] if (args.from_current or i not in selected) else est.kd[i] for i in range(6)]
+    kp_work = [kp_cur[i] if (args.from_current or args.skip_gains or i not in selected) else est.kp[i] for i in range(6)]
+    kd_work = [kd_cur[i] if (args.from_current or args.skip_gains or i not in selected) else est.kd[i] for i in range(6)]
     if isinstance(cfg.friction_scale, tuple):
         fscale_work = list(cfg.friction_scale)
     else:
         fscale_work = [float(cfg.friction_scale)] * 6
+    if isinstance(cfg.ripple_scale, tuple):
+        rscale_work = [list(v) if isinstance(v, tuple) else float(v) for v in cfg.ripple_scale]
+    else:
+        rscale_work = [float(cfg.ripple_scale)] * 6
+    if isinstance(cfg.ripple_lead_s, tuple):
+        rlead_work = [float(v) for v in cfg.ripple_lead_s]
+    else:
+        rlead_work = [float(cfg.ripple_lead_s)] * 6
+    has_ripple = (
+        (policy._policy.tracking is not None and policy._policy.tracking.urdf_ripple is not None)
+        or (policy._policy.urdf_ripple is not None)
+    )
 
     dyn_model = pin.buildModelFromUrdf(str(cfg.gravity_urdf))
     dyn_data = dyn_model.createData()
     all_warnings = list(est.warnings)
     friction_results = {}
+    ripple_results = {}
     gain_results = {}
 
     def _run():
@@ -285,56 +458,26 @@ def _main():
         sleep(0.25)
         q_anchor = policy._policy.reference.copy()
 
-        # ---- Stage 2A: Live Friction Verification ----
-        nonlocal fscale_work
+        # ---- Stage 2A: Live Friction & Operating-Speed Ripple Scale Verification ----
+        nonlocal fscale_work, rscale_work, rlead_work
         if not args.skip_friction:
-            print("\n=== 阶段 2A：真机分轴摩擦与阻力校验 / Stage 2A Live Friction Check ===")
-            axis_scales = list(fscale_work)
-            for j_idx in selected:
-                amp_rad = radians(preset["friction_amp_deg"][j_idx])
-                spec = MOTOR_SPECS[cfg.joints[j_idx].model]
-                pts = _make_single_axis_sweep(q_anchor, j_idx, amp_rad, cycles=1)
-                # Run slow (6 deg/s) and medium (20 deg/s) sweeps
-                t_all, q_all, dq_all, tau_all, g_all = [], [], [], [], []
-                for spd in (6.0, 20.0):
-                    ok, ts, _, qm, dq, tau, abort = _record_sweep(
-                        policy, pts, speed_rad_s=radians(spd), j_idx=j_idx,
-                        effort_limit=spec.effort_limit, monitor_safety=True,
-                    )
-                    if abort:
-                        all_warnings.append(f"{JOINTS[j_idx]} 摩擦扫动触发安全告警: {abort}")
-                    for qi in qm:
-                        q_vec = q_anchor.copy()
-                        q_vec[j_idx] = qi
-                        g_all.append(float(pin.computeGeneralizedGravity(dyn_model, dyn_data, q_vec)[j_idx]))
-                    t_all.extend(ts.tolist())
-                    q_all.extend(qm.tolist())
-                    dq_all.extend(dq.tolist())
-                    tau_all.extend(tau.tolist())
-
-                fit = analyze_friction_sweep(
-                    t_all, q_all, dq_all, tau_all, g_all,
-                    est.joints[j_idx].fc_model, j_idx, spec.effort_limit,
-                )
-                friction_results[j_idx] = fit
-                all_warnings.extend(fit.warnings)
-                if fit.valid:
-                    axis_scales[j_idx] = fit.recommended_scale
-                    print(
-                        f"  J{j_idx + 1}: Fc_meas={fit.fc_mean:.3f} Nm (slow={fit.fc_slow:.2f}, fast={fit.fc_fast:.2f}) "
-                        f"bias={fit.bias_nm:+.2f} Nm · URDF_Fc={est.joints[j_idx].fc_model:.3f} -> scale={fit.recommended_scale:.2f}"
-                    )
-                else:
-                    print(f"  J{j_idx + 1}: 摩擦回归无效，保持原比例")
-
-            fscale_work = axis_scales
-            policy.set_friction_scale(fscale_work)
-            print(f"已应用新摩擦前馈比例 / Active friction_scale: {fscale_work}")
+            fscale_work, rscale_work, rlead_work, f_res, r_res, w_2a = run_stage_2a(
+                policy, cfg, est, q_anchor, selected, preset,
+                fscale_init=fscale_work, rscale_init=rscale_work, rlead_init=rlead_work,
+                dyn_model=dyn_model, dyn_data=dyn_data,
+            )
+            friction_results.update(f_res)
+            ripple_results.update(r_res)
+            all_warnings.extend(w_2a)
 
         # ---- Stage 2B: Per-Axis Closed-Loop Safe Gain Search ----
         if not args.skip_gains:
             slow_deg_s = 8.0 if cfg.arm == "rs" else 6.0
-            mode_tag = f"{args.speed_deg_s:.0f}°/s" if args.single_speed else f"J1–J3 双速 {slow_deg_s:.0f}+{args.speed_deg_s:.0f}°/s / J4–J6 {args.speed_deg_s:.0f}°/s"
+            mode_tag = (
+                f"{args.speed_deg_s:.0f}°/s"
+                if args.single_speed
+                else f"J1–J3 双速 {slow_deg_s:.0f}+{args.speed_deg_s:.0f}°/s / J5 双速 12+28°/s / J4,J6 {args.speed_deg_s:.0f}°/s"
+            )
             print(f"\n=== 阶段 2B：真机闭环 MIT 增益自动寻优 / Stage 2B Closed-Loop MIT Search ({mode_tag}) ===")
             policy.set_mit_gains(kp_work, kd_work)
             sleep(0.15)
@@ -345,10 +488,17 @@ def _main():
                 amp_rad = radians(preset["gain_amp_deg"][j_idx])
                 pts_med = _make_single_axis_sweep(q_anchor, j_idx, amp_rad, cycles=1)
                 spd_med = radians(args.speed_deg_s)
-                use_dual = (not args.single_speed) and (j_idx < 3)
+                use_dual = (not args.single_speed) and (j_idx < 3 or j_idx == 4)
                 if use_dual:
-                    pts_slow = _make_single_axis_sweep(q_anchor, j_idx, radians(min(6.0, preset["gain_amp_deg"][j_idx])), cycles=1)
-                    spd_slow = radians(slow_deg_s)
+                    if j_idx == 4:
+                        # J5 counter-rotates J1 at up to 40 deg/s on linear Y sweeps; test 12 + 28 deg/s
+                        # so Stage 2B never over-softens J5 into yaw-tracking lag.
+                        pts_slow = _make_single_axis_sweep(q_anchor, j_idx, radians(min(12.0, preset["gain_amp_deg"][j_idx])), cycles=1)
+                        spd_slow = radians(12.0)
+                        spd_med = radians(28.0)
+                    else:
+                        pts_slow = _make_single_axis_sweep(q_anchor, j_idx, radians(min(6.0, preset["gain_amp_deg"][j_idx])), cycles=1)
+                        spd_slow = radians(slow_deg_s)
 
                 def _zeta(kp_v, kd_v):
                     return kd_v / (2.0 * sqrt(max(kp_v * jest.inertia_eff, 1e-6)))
@@ -468,6 +618,12 @@ def _main():
         print(f"  kp: {[round(v, 1) for v in kp_cur]}  ->  {[round(v, 1) for v in kp_work]}")
         print(f"  kd: {[round(v, 1) for v in kd_cur]}  ->  {[round(v, 1) for v in kd_work]}")
         print(f"  friction_scale: {cfg.friction_scale}  ->  {fscale_work}")
+        if has_ripple and not args.skip_friction:
+            print(f"  ripple_scale: {cfg.ripple_scale}  ->  {rscale_work}")
+            if any(v > 0.0 for v in rlead_work) or (
+                isinstance(cfg.ripple_lead_s, tuple) and any(v > 0.0 for v in cfg.ripple_lead_s)
+            ) or (isinstance(cfg.ripple_lead_s, (int, float)) and cfg.ripple_lead_s > 0.0):
+                print(f"  ripple_lead_s: {cfg.ripple_lead_s}  ->  {[round(v, 4) for v in rlead_work]}")
         if all_warnings:
             print("  诊断提示 / Diagnostics:")
             for w in all_warnings:
@@ -481,6 +637,8 @@ def _main():
                 kp=kp_work,
                 kd=kd_work,
                 friction_scale=fscale_work,
+                ripple_scale=(rscale_work if has_ripple and not args.skip_friction else None),
+                ripple_lead_s=(rlead_work if has_ripple and not args.skip_friction else None),
                 backup=not args.no_backup,
             )
             print(f"\n已写入最优 MIT 参数 / Saved tuned MIT config to: {target_yaml}")

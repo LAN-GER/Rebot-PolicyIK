@@ -203,8 +203,8 @@ def main(argv=None):
                         help="圆锥/圆周连续圈数 / Continuous loops (default: 2)")
     parser.add_argument("--cycles", type=int, default=1,
                         help="总轮数（0 为循环直到 Ctrl+C）/ Cycles, 0 to loop until Ctrl+C (default: 1)")
-    parser.add_argument("--max-joint-speed-deg-s", type=float, default=DEFAULT_SPEED_DEG_S, metavar="DEG/S",
-                        help="每轴路径速度上限 / Joint speed limit (°/s, default: %(default)g)")
+    parser.add_argument("--max-joint-speed-deg-s", type=float, default=None, metavar="DEG/S",
+                        help=f"每轴路径速度上限 / Joint speed limit (°/s, default: YAML or {DEFAULT_SPEED_DEG_S:g})")
     parser.add_argument("--details", action="store_true", help="显示逐段运动诊断 / Show detailed motion diagnostics")
     parser.add_argument("--log-csv", type=Path, default=None, metavar="PATH",
                         help="按 100 Hz 记录参考/实测角度、速度与力矩 CSV")
@@ -219,6 +219,10 @@ def main(argv=None):
     if (args.tilt_deg <= 0 or args.roll_deg <= 0 or args.radius <= 0
             or args.samples_per_loop < 16 or args.loops < 1 or args.cycles < 0):
         parser.error("倾角/半径/圈数须为正数，每圈采样点至少 16，轮数须非负")
+    if args.max_joint_speed_deg_s is None:
+        from rebot_policyik_sdk.hardware_config import load_config
+        cfg_default = load_config(args.config).default_max_joint_speed_deg_s
+        args.max_joint_speed_deg_s = DEFAULT_SPEED_DEG_S if cfg_default is None else cfg_default
     if not 0. < args.max_joint_speed_deg_s <= MAX_JOINT_SPEED_DEG_S:
         parser.error(f"--max-joint-speed-deg-s 有效范围 / Range: 0 < v ≤ {MAX_JOINT_SPEED_DEG_S:g}°/s")
 

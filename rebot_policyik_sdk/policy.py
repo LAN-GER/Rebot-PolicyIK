@@ -153,9 +153,12 @@ class JointPolicy:
         self.reference = target
         self.previous_velocity = velocity.copy()
 
-    def tracking_torque(self, q, reference, velocity, acceleration, *, ripple_q=None, friction_acceleration=None):
+    def tracking_torque(self, q, reference, velocity, acceleration, *, ripple_q=None, ripple_velocity=None,
+                        friction_acceleration=None, stribeck_boost=None):
         tau = six(self.tracking.torque(q, reference, velocity, acceleration,
-                                       ripple_q=ripple_q, friction_acceleration=friction_acceleration))
+                                       ripple_q=ripple_q, ripple_velocity=ripple_velocity,
+                                       friction_acceleration=friction_acceleration,
+                                       stribeck_boost=stribeck_boost))
         limits = self.model.effortLimit[:6]
         return np.clip(tau, -limits, limits)
 
@@ -167,10 +170,10 @@ class JointPolicy:
         limits = self.model.effortLimit[:6]
         return np.clip(tau, -limits, limits)
 
-    def urdf_ripple_torque(self, q_rotor):
+    def urdf_ripple_torque(self, q_rotor, *, velocity=None):
         if self.urdf_ripple is None:
             return np.zeros(6)
-        return six(self.urdf_ripple.torque(six(q_rotor)))
+        return six(self.urdf_ripple.torque(six(q_rotor), velocity=velocity))
 
     def urdf_friction_torque(self, velocity, *, acceleration=None, stribeck_boost=None):
         if self.feedforward is None:

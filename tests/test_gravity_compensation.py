@@ -191,7 +191,8 @@ class HandGuiding(unittest.TestCase):
                     self.assertTrue(arm.homed_and_disabled)
                     for m, joint in zip(motors, config.joints):
                         self.assertTrue(m.disabled)
-                        self.assertEqual(m.packets[-1][2:4], (joint.kp, joint.kd))
+                        kd_wire = min(joint.kd, 5.0) if joint.model == "rs-00" else joint.kd
+                        self.assertEqual(m.packets[-1][2:4], (joint.kp, kd_wire))
                     np.testing.assert_allclose([m.reference for m in motors], np.deg2rad(config.home_deg))
                 finally:
                     arm.end(home=False)
@@ -278,7 +279,8 @@ class HandGuiding(unittest.TestCase):
                             self.assertAlmostEqual(joint.reference, dropped[0])
                             self.assertIsNone(arm._guide_origin)
                             for m, profile in zip(motors, arm.hardware_config.joints):
-                                self.assertEqual(m.packets[-1][2:4], (profile.kp, profile.kd))
+                                kd_wire = min(profile.kd, 5.0) if profile.model == "rs-00" else profile.kd
+                                self.assertEqual(m.packets[-1][2:4], (profile.kp, kd_wire))
                                 self.assertFalse(m.disabled)
                     if persistent:
                         with self.assertRaisesRegex(ControlFault, "无法维持六轴保持"):

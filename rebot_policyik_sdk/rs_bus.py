@@ -142,7 +142,8 @@ class RSBus:
                 guide = self.config.gravity_compensation
                 kp += guide_blend * (guide.kp - kp)
                 kd += guide_blend * (guide.kd - kd)
-            m.send_mit(float(p), 0. if velocity is None else float(velocity[i]), kp, kd, float(tau))
+            kd_wire = min(kd, 5.0) if j.model == "rs-00" else kd
+            m.send_mit(float(p), 0. if velocity is None else float(velocity[i]), kp, kd_wire, float(tau))
 
     def close(self):
         errors = []

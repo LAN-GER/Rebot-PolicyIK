@@ -177,7 +177,9 @@ class MemoryMotor:
 
     def get_state(self):
         return SimpleNamespace(pos=self.robstride_get_param_f32(0x7019, 100),
-                               vel=float(self.plant.data.qvel[self.i]), status_code=int(self.enabled), fault_code=0)
+                               vel=float(self.plant.data.qvel[self.i]),
+                               torq=float(self.plant.data.actuator_force[self.plant.ids[self.i]]),
+                               status_code=int(self.enabled), fault_code=0)
 
     def get_state_snapshot(self):
         return SimpleNamespace(state=self.get_state(), feedback_age_s=0., feedback_sequence=self.sequence)

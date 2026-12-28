@@ -1,0 +1,17 @@
+# 离线 H30MINI IMU 姿态模态标定表（运行时零 IMU 依赖）
+shaper_type: ei
+v_tol: 0.05
+min_ramp_s: 0.9
+points:
+- reach_m: 0.22
+  freq_hz: 7.23
+  zeta: 0.144
+- reach_m: 0.3
+  freq_hz: 7.42
+  zeta: 0.06
+- reach_m: 0.38
+  freq_hz: 7.32
+  zeta: 0.06
+- reach_m: 0.438
+  freq_hz: 6.64
+  zeta: 0.075
