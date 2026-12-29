@@ -157,6 +157,10 @@ Sample `--details` output
 # Example 12: Continuous TCP-pivot orientation & cone-orbit demo (RS / DM)
 .venv-hardware/bin/python examples/12_tcp_point_orbit.py
 .venv-hardware/bin/python examples/12_tcp_point_orbit.py --config rebotarm_dm.yaml --max-joint-speed-deg-s 45
+
+# Example 15: Cartesian linear (lin) square drawing on front (YZ) & base (XY, vertical downward) planes (--cycles 0 loops until Ctrl+C)
+.venv-hardware/bin/python examples/15_cartesian_square_lin.py --check-only
+.venv-hardware/bin/python examples/15_cartesian_square_lin.py --planes front base --cycles 0
 ```
 
 [Compare staged and blended control offline](docs/development-notes.en.md#identified-mujoco-simulation) with the identified URDF and a simulated 100 g payload on each arm.
@@ -266,6 +270,7 @@ rebot-PolicyIK/
 │   ├── 12_tcp_point_orbit.py       # Example 12: Continuous TCP-pivot orientation & cone orbit
 │   ├── 13_ripple_calibrate.py      # Example 13: RS / DM single-unit cogging ripple calibration
 │   ├── 14_mit_autotune.py          # Example 14: Two-stage automatic MIT gain & friction tuner
+│   ├── 15_cartesian_square_lin.py  # Example 15: Cartesian linear (lin) front & base square drawing
 │   └── policyik_xyz.py             # Free-orientation XYZ position control example
 ├── rebot_policyik_sdk/         # Standalone hardware control SDK (pip install -e)
 │   ├── controller.py           # 250/200 Hz fixed-phase, send-first MIT control loop

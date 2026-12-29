@@ -157,6 +157,10 @@ RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scal
 # 示例 12：围绕固定 TCP 定点的连续姿态摆动与圆锥轨道测试（RS / DM 均支持）
 .venv-hardware/bin/python examples/12_tcp_point_orbit.py
 .venv-hardware/bin/python examples/12_tcp_point_orbit.py --config rebotarm_dm.yaml --max-joint-speed-deg-s 45
+
+# 示例 15：笛卡尔直线（lin）在正面（YZ）与基座面（XY 垂直朝下）画正方形（--cycles 0 一直画，Ctrl+C 回零）
+.venv-hardware/bin/python examples/15_cartesian_square_lin.py --check-only
+.venv-hardware/bin/python examples/15_cartesian_square_lin.py --planes front base --cycles 0
 ```
 
 无需连接机械臂即可用辨识 URDF [对比分阶段精调和连续融合](docs/development-notes.md#使用辨识参数的-mujoco-仿真)。以下命令分别给 RS 和 DM 末端附加 100 g 仿真负载。
@@ -268,6 +272,7 @@ rebot-PolicyIK/
 │   ├── 12_tcp_point_orbit.py       # 示例 12：围绕固定 TCP 定点连续摆动/圆锥轨道
 │   ├── 13_ripple_calibrate.py      # 示例 13：RS / DM 单机多谐波齿槽转矩标定
 │   ├── 14_mit_autotune.py          # 示例 14：两阶段自动 MIT 增益与摩擦调参
+│   ├── 15_cartesian_square_lin.py  # 示例 15：笛卡尔直线（lin）正面与基座面画正方形
 │   └── policyik_xyz.py             # 自由姿态纯 XYZ 位置控制示例
 ├── rebot_policyik_sdk/         # 独立可安装的真机控制 SDK（pip install -e）
 │   ├── controller.py           # 250/200 Hz 固定相位发送优先 MIT 主控循环

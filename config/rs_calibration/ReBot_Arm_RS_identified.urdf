@@ -312,8 +312,8 @@
     <limit lower="-2.8" upper="2.8" effort="36" velocity="50" />
     <dynamics damping="0.000000" friction="0.842026" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="126" cos_nm="-0.566911" sin_nm="0.377674" />
-      <harmonic order="252" cos_nm="-0.063607" sin_nm="-0.057371" />
+      <harmonic order="126" cos_nm="0.460153" sin_nm="-0.421529" />
+      <harmonic order="252" cos_nm="-0.049137" sin_nm="-0.027270" />
     </torque_ripple>
   </joint>
   <joint name="joint2" type="revolute">
@@ -324,7 +324,7 @@
     <limit lower="0" upper="3.14" effort="36" velocity="50" />
     <dynamics damping="0.000000" friction="0.231757" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="126" cos_nm="-0.272593" sin_nm="-0.140406" />
+      <harmonic order="126" cos_nm="-0.167426" sin_nm="0.307129" />
     </torque_ripple>
   </joint>
   <joint name="joint3" type="revolute">
@@ -335,7 +335,7 @@
     <limit lower="0" upper="3.14" effort="36" velocity="50" />
     <dynamics damping="0.000000" friction="0.262252" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="126" cos_nm="-0.146582" sin_nm="0.764413" />
+      <harmonic order="126" cos_nm="0.006465" sin_nm="0.738077" />
     </torque_ripple>
   </joint>
   <joint name="joint4" type="revolute">
@@ -346,8 +346,8 @@
     <limit lower="-1.8" upper="1.57" effort="14" velocity="40" />
     <dynamics damping="0.000000" friction="0.141079" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="140" cos_nm="-0.023735" sin_nm="-0.142935" />
-      <harmonic order="240" cos_nm="0.003731" sin_nm="0.070927" />
+      <harmonic order="140" cos_nm="0.006001" sin_nm="-0.100544" />
+      <harmonic order="240" cos_nm="-0.009763" sin_nm="0.078413" />
     </torque_ripple>
   </joint>
   <joint name="joint5" type="revolute">
@@ -358,7 +358,7 @@
     <limit lower="-1.57" upper="1.57" effort="14" velocity="40" />
     <dynamics damping="0.000000" friction="0.121220" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="240" cos_nm="0.012120" sin_nm="0.125041" />
+      <harmonic order="240" cos_nm="-0.118288" sin_nm="-0.040186" />
     </torque_ripple>
   </joint>
   <joint name="joint6" type="revolute">
@@ -369,8 +369,8 @@
     <limit lower="-1.57" upper="1.57" effort="14" velocity="40" />
     <dynamics damping="0.000000" friction="0.162245" />
     <torque_ripple offset_nm="0.0">
-      <harmonic order="140" cos_nm="-0.177682" sin_nm="-0.116803" />
-      <harmonic order="240" cos_nm="0.043374" sin_nm="0.049624" />
+      <harmonic order="140" cos_nm="-0.189888" sin_nm="0.048062" />
+      <harmonic order="240" cos_nm="0.036017" sin_nm="0.056858" />
     </torque_ripple>
   </joint>
   <joint name="end_joint" type="fixed">
