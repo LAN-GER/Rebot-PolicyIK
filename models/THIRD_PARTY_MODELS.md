@@ -1,8 +1,8 @@
 # B601 模型来源 / Model provenance
 
-RS 和 DM 的运动学 URDF、外观和碰撞 STL 均取自 Seeed 官方提交 `131dcf2c252802be54903e3f14c3222e16ce4125`。本项目按型号存放网格，URDF 中的网格路径相对于同目录的 `meshes/`。正运动学和 Pinocchio 对比均读取所选配置中的 URDF。[官方模型 / Official assets](https://github.com/Seeed-Projects/reBotArm_control_py/tree/131dcf2c252802be54903e3f14c3222e16ce4125/urdf)
+RS 和 DM 的运动学 URDF 与引用的网格来自 [Seeed-Projects/reBot-DevArm / Rebot_Arm_description](https://github.com/Seeed-Projects/reBot-DevArm/tree/12bd0fb5fc7aeb0eb3539bb0bf3e4b8de6fb0b4e/Rebot_Arm_description)（[CERN-OHL-W-2.0](LICENSE-reBot-DevArm)）。打包时仅将 URDF 的网格路径改成同目录的 `meshes/`。下述训练场景保留本项目的接触和伺服设置。
 
-Each profile selects a kinematic URDF for forward kinematics and the Pinocchio baseline. The STL files match the pinned Seeed revision. Mesh paths are relative to the packaged URDF directory. When loading geometry with Pinocchio, pass that directory in `package_dirs`. [RS URDF](rs/b601_rs.urdf) · [DM URDF](dm/b601_dm.urdf)
+The [RS](rs/b601_rs.urdf) and [DM](dm/b601_dm.urdf) kinematics and referenced meshes are pinned to the Seeed revision linked above. When loading geometry with Pinocchio, pass the URDF directory in `package_dirs`. The arm-specific identified dynamics and learned weights remain tied to their original experiments.
 
 RS 的实测辨识 URDF 位于 [config/rs_calibration](../config/rs_calibration/)，DM 的实测辨识 URDF 位于 [config/dm_calibration](../config/dm_calibration/)，均由上游动力学参数辨识仓库 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) 辨识完成后导出。SDK 直接用 Pinocchio 读取这些文件并计算前馈力矩。
 
@@ -10,9 +10,11 @@ The calibrated RS and DM URDFs under [config/rs_calibration](../config/rs_calibr
 
 ## B601-RS
 
-RS 的 URDF 总质量为 6.5503 kg，每侧手指质量为 55.9 g，行程为 0–50 mm。MuJoCo 使用相同的连杆质量、质心、惯量和关节范围。训练场景保留位置伺服和夹爪联动，SDK 将指部碰撞凸包沿两侧完整行程扫掠。更新 RS 场景后，可从仓库根目录运行 `python tools/build_sdk_collision.py` 重建避碰模型。[训练场景](rs/rs_arm.xml) · [避碰模型](rs/rs_collision.xml)
+RS 的 URDF 总质量为 6.5503 kg，每侧手指质量为 55.9 g，行程为 0–50 mm。MuJoCo 使用相同的连杆质量、质心、惯量和关节范围。训练场景保留位置伺服和夹爪联动，SDK 将指部碰撞凸包沿两侧完整行程扫掠。更新 RS 场景后，可从仓库根目录运行 `python tools/sync_rs_scene.py` 重建避碰模型。[训练场景](rs/rs_arm.xml) · [避碰模型](rs/rs_collision.xml)
 
 The MuJoCo scene uses the official link dynamics and joint frames. The project-specific position servos, gripper coupling, contact exclusions, floor and goal marker derive from the [RS Web simulation](https://github.com/LAN-GER/reBot-B601-RS-for-mujoco_sim). The auxiliary slide uses joint armature for numerical inertia. The SDK collision model sweeps the finger parts across their full travel. The bundled PPO retains its training observation scales. Commands use the intersection of the policy range and the physical joint limits.
+
+The RS scene follows the STEP frame correction and visuals. Its existing convex contact proxies remain in use, with the link1 hull re-expressed at the new origin. The massless display pinion is fixed at its closed position. Run `python tools/sync_rs_scene.py` to refresh both RS scenes. For pre-STEP weights and identified gravity only, the SDK also verifies the original frames on a copy if every revised placement matches. Runtime FK, planning and joint limits always use the configured model.
 
 ## B601-DM
 

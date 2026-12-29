@@ -109,7 +109,7 @@ def build(mesh_dir):
     ET.SubElement(contact, "exclude", body1="base_link", body2="link1")
     ET.SubElement(bodies["end_link"], "site", name="tcp", size=".003", rgba="1 0 0 1")
     ET.indent(model)
-    ET.ElementTree(model).write(ROOT / "models/dm/dm_arm.xml", encoding="utf-8")
+    (ROOT / "models/dm/dm_arm.xml").write_bytes(ET.tostring(model, encoding="utf-8"))
 
 
 if __name__ == "__main__":
