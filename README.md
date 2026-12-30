@@ -160,8 +160,40 @@ RS 的 MIT 增益（`joints[].kp/kd`）与低速平顺性参数（`friction_scal
 
 # 示例 15：笛卡尔直线（lin）在正面（YZ）与基座面（XY 垂直朝下）画正方形（--cycles 0 一直画，Ctrl+C 回零）
 .venv-hardware/bin/python examples/15_cartesian_square_lin.py --check-only
+.venv-hardware/bin/python examples/15_cartesian_square_lin.py --log-csv runs/square.csv
+.venv-hardware/bin/python examples/15_cartesian_square_lin.py --wrist-240 on --log-csv runs/square_240_on.csv
+.venv-hardware/bin/python examples/15_cartesian_square_lin.py --wrist-240 off --log-csv runs/square_240_off.csv
+.venv-hardware/bin/python examples/15_cartesian_square_lin.py --j5-240-lead-ms 3 --j6-240-scale 0.75 --check-only
 .venv-hardware/bin/python examples/15_cartesian_square_lin.py --planes front base --cycles 0
 ```
+
+示例 15 用 `--log-csv` 随新反馈记录六轴数据（运动中约 100 Hz）。前 26 列与示例 11、12 一致。`t_s` 是记录线程读取快照的时刻，`step` 标记平面、起点或边及轮次，例如 `FRONT_START (c1)`、`BASE_E3 (c1)`。`q_ref` 是快照时的参考角，`q_meas` 是实测角。角度单位为 rad，`dq` 为 rad/s，`tau` 为 N·m。日志不含回零，`--check-only` 不写文件。
+
+`--wrist-240 on` 沿用 J5、J6 各自的 240 阶参数，`off` 仅在本次运行中屏蔽这两项。显式指定开关要求两轴都有已启用的 240 阶辨识项。省略开关时，可以只调一轴。单轴参数可与 `on` 同用，不能与 `off` 同用。
+
+- `--j5-240-scale`、`--j6-240-scale` 分别设置高频衰减前的幅值比例，范围 0–1。0 关闭该轴 240 阶，1 使用 URDF 辨识幅值。
+- `--j5-240-lead-ms`、`--j6-240-lead-ms` 分别设置该阶的绝对提前量，范围 0–25 ms。填 0 仍保留反馈帧龄补偿。
+
+未指定的值沿用配置。140 阶、其余关节、高频衰减、相位保护和限幅逻辑不变。可先用 `--check-only` 核对启动时打印的比例和提前量。参数只对本次进程生效，CSV 列保持原顺序，建议在文件名中标明试验参数。
+
+各轴列名后缀 `i` 为 1–6。时间均用主机单调时钟，以记录开始为零点，单位为秒。前 56 列保持原顺序，新增力矩列与 `q_ref_sync_i` 取自同一次发送，按反馈频率采样，不对力矩插值。
+
+| 列名 | 含义 |
+| --- | --- |
+| `t_feedback_s_i` | SDK 根据 MotorBridge 帧龄还原的主机收帧时刻，电机内部采样时刻未知 |
+| `feedback_seq_i` | 单轴反馈帧序号。同一轴序号重复表示复用上一帧 |
+| `t_ref_s_i` | 截至该轴收帧时，最近一次成功调用 MIT 发送接口的返回时刻 |
+| `q_ref_sync_i` | 该次发送的参考角 |
+| `q_ref_interp_i` | 按相邻两次发送时刻对参考角线性插值，估计收帧时的连续轨迹 |
+| `tau_cmd_i` | 传给 MIT 发送接口的最终力矩指令（N·m），电机反馈力矩另见 `tau_i` |
+| `tau_ripple_i` | 波纹补偿总贡献（含偏置，N·m） |
+| `tau_ripple_140_i`、`tau_ripple_240_i` | 140、240 阶各自的指令贡献（N·m），包含相位提前、频率衰减、保护和软件限幅的影响 |
+| `ripple_guard_i` | 该次实际使用的波纹保护倍率，未走波纹补偿时为 0 |
+| `tau_limited_i` | 该轴本次总力矩触发软件限幅为 1，否则为 0 |
+
+每项贡献按同一拍保留和去掉该项时最终指令的差值计算。饱和时各阶贡献未必相加等于总贡献。日志只反映主机发送接口，无法测得驱动器内部的量化和限幅。
+
+例如分析 J5，按 `feedback_seq_5` 去重，以 `t_feedback_s_5` 为时间轴，计算 `q_ref_sync_5 - q_meas_5`。对比连续轨迹时可改用 `q_ref_interp_5`。缺少所需发送记录时对应字段为 `nan`，例如末帧可能缺少用于插值的下一次发送。同步未扣除总线传输或电机响应延迟。
 
 无需连接机械臂即可用辨识 URDF [对比分阶段精调和连续融合](docs/development-notes.md#使用辨识参数的-mujoco-仿真)。以下命令分别给 RS 和 DM 末端附加 100 g 仿真负载。
 

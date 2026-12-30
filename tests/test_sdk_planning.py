@@ -457,6 +457,7 @@ class HardwarePaths(unittest.TestCase):
             work.start()
             try:
                 self.assertTrue(entered.wait(1.))
+                self.assertEqual(self.arm._feedback_dt(), .01)
                 ticks = self.motors[-1].sequence
                 with self.arm._changed:
                     self.assertTrue(self.arm._changed.wait_for(lambda: self.motors[-1].sequence >= ticks + 10, .5))
@@ -465,8 +466,48 @@ class HardwarePaths(unittest.TestCase):
                 release.set()
                 work.join(5.)
         self.assertTrue(rejected)
+        self.assertEqual(self.arm._feedback_dt(), CONTROL_DT)
         self.assertFalse(any(m.disabled for m in self.motors))
         np.testing.assert_array_equal([m.reference for m in self.motors], self.q)
+
+    def test_sweep_aborts_on_expired_feedback_during_spline_verification(self):
+        from pathlib import Path
+        import runpy
+        from types import SimpleNamespace
+
+        main = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/11_tcp_6axis_sweep.py"))["main"]
+        arm = self.arm
+        verify = arm._geometry.verify_spline
+        fresh = arm._bus.require_fresh
+        expire = Event()
+
+        def inject_once(stamp, stage):
+            if expire.is_set() and stage == "Before MIT output to joint6":
+                expire.clear()
+                stamp = monotonic() - .0708
+            fresh(stamp, stage)
+
+        def check_while_holding(knots):
+            with arm._changed:
+                epoch = arm._hold_epoch
+                expire.set()
+                self.assertTrue(arm._changed.wait_for(lambda: arm._hold_epoch != epoch, 1.))
+            return verify(knots)
+
+        knots = np.linspace(self.q, self.q + [.01, 0., 0., 0., 0., 0.], 8)
+        with patch.dict(main.__globals__, RebotArm=lambda *a, **kw: SimpleNamespace(policy=arm),
+                        _build_axis_trajectories=lambda *a, **kw: [("Y", knots), ("ROLL", knots)]), \
+                patch.object(arm, "move_to_pose", return_value=True), \
+                patch.object(arm._bus, "require_fresh", inject_once), \
+                patch.object(arm._geometry, "verify_spline", side_effect=check_while_holding) as planning, \
+                patch("rebot_policyik_sdk.console._resolve_hold") as recover:
+            self.assertEqual(main(["--max-joint-speed-deg-s", "10"]), 1)
+            planning.assert_called_once()
+            recover.assert_called_once()
+            self.assertIn("Before MIT output to joint6: pose age", str(recover.call_args.args[1]))
+            self.assertIsNone(arm._goal)
+            self.assertTrue(arm._running)
+            self.assertFalse(any(m.disabled for m in self.motors))
 
     def test_no_home_path_never_falls_back_to_direct_zero(self):
         self.arm.start()

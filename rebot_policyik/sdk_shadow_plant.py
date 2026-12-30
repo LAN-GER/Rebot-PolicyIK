@@ -17,6 +17,7 @@ from rebot_policyik_sdk.policy import JOINTS
 from rebot_policyik_sdk.servo_io import DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
 import mujoco
 import numpy as np
+import pinocchio as pin
 from motorbridge import Mode
 
 
@@ -161,8 +162,19 @@ class Plant:
         self._step_after_send(i)
 
     def _motor_load(self):
-        if self.ripple is not None:
-            self.data.qfrc_applied[:] = -self.ripple(self.data.qpos)
+        dyn = self.dynamics
+        fused = dyn is not None and dyn.static_fit is not None
+        if self.ripple is None and not fused:
+            return
+        q = self.data.qpos
+        load = self.data.qfrc_applied
+        load[:] = -self.ripple(q) if self.ripple is not None else 0.
+        if fused:
+            # MuJoCo already subtracts the gravity of the dynamic inertias.
+            # Replace only the bare arm's gravity with the independent static
+            # fit (including offsets), leaving velocity terms and payload intact.
+            load += pin.computeGeneralizedGravity(dyn.model, dyn.data, q)
+            load -= dyn.gravity(q)
 
     def _step_after_send(self, i):
         if i == 5:

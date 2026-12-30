@@ -160,8 +160,40 @@ Sample `--details` output
 
 # Example 15: Cartesian linear (lin) square drawing on front (YZ) & base (XY, vertical downward) planes (--cycles 0 loops until Ctrl+C)
 .venv-hardware/bin/python examples/15_cartesian_square_lin.py --check-only
+.venv-hardware/bin/python examples/15_cartesian_square_lin.py --log-csv runs/square.csv
+.venv-hardware/bin/python examples/15_cartesian_square_lin.py --wrist-240 on --log-csv runs/square_240_on.csv
+.venv-hardware/bin/python examples/15_cartesian_square_lin.py --wrist-240 off --log-csv runs/square_240_off.csv
+.venv-hardware/bin/python examples/15_cartesian_square_lin.py --j5-240-lead-ms 3 --j6-240-scale 0.75 --check-only
 .venv-hardware/bin/python examples/15_cartesian_square_lin.py --planes front base --cycles 0
 ```
+
+Example 15 accepts `--log-csv` to record all six joints on new feedback (about 100 Hz during motion). The first 26 columns match examples 11 and 12. `t_s` is the logger's snapshot time. `step` identifies the plane, approach or edge, and cycle, e.g. `FRONT_START (c1)` or `BASE_E3 (c1)`. `q_ref` is the reference at snapshot time and `q_meas` is the measured angle. Angles are in rad, `dq` in rad/s, and `tau` in N·m. Logging stops before homing. `--check-only` writes no CSV.
+
+`--wrist-240 on` uses the J5/J6 profile settings for order 240. `off` masks just those two terms for this run. Both explicit modes require identified, enabled order 240 terms on both joints. Omit the switch to tune just one joint. Per-joint options also work with `on` and conflict with `off`.
+
+- `--j5-240-scale` and `--j6-240-scale` set absolute gains before high-frequency roll-off, from 0 (mute this order) to 1 (full URDF amplitude).
+- `--j5-240-lead-ms` and `--j6-240-lead-ms` set absolute lead times for this order from 0 to 25 ms. Zero preserves feedback age compensation.
+
+Omitted values keep their profile settings. Order 140, other joints, roll-off, phase protection and torque limits stay unchanged. Use `--check-only` to inspect the startup summary offline. Overrides apply to this process only. CSV columns are unchanged, so include the test settings in the filename.
+
+Joint columns use suffixes `i` from 1 to 6. All timestamps use the host monotonic clock in seconds since logging started. The first 56 columns retain their order. The additional torque fields use the same send as `q_ref_sync_i`, sampled at feedback rate without torque interpolation.
+
+| Column | Meaning |
+| --- | --- |
+| `t_feedback_s_i` | Host receipt time reconstructed by the SDK from MotorBridge frame age. The motor's internal sample time is unknown |
+| `feedback_seq_i` | Per-joint feedback sequence. Repeated values indicate a cached sample |
+| `t_ref_s_i` | Completion time of the last successful MIT send call for this joint at or before feedback receipt |
+| `q_ref_sync_i` | Reference angle sent in that call |
+| `q_ref_interp_i` | Continuous trajectory estimate at feedback receipt, linearly interpolated between adjacent sends |
+| `tau_cmd_i` | Final torque argument to the MIT send call in N·m. See `tau_i` for feedback torque |
+| `tau_ripple_i` | Total ripple contribution including offset in N·m |
+| `tau_ripple_140_i`, `tau_ripple_240_i` | Individual contributions in N·m including lead, roll-off, guard and software limits |
+| `ripple_guard_i` | Guard multiplier used on this send, zero when ripple calculation is bypassed |
+| `tau_limited_i` | 1 if software clipped the total torque for this joint, 0 otherwise |
+
+Each contribution is the difference in final command with and without the term on the same tick. Under saturation, individual contributions may no longer sum to the total. Drive-side quantization and limits are outside the host log.
+
+For J5, deduplicate by `feedback_seq_5` and plot `q_ref_sync_5 - q_meas_5` against `t_feedback_s_5`. Use `q_ref_interp_5` to compare with the continuous trajectory. Missing history produces `nan` in the affected fields. For example, the last sample may lack a later send for interpolation. This alignment preserves bus and motor response delays.
 
 [Compare staged and blended control offline](docs/development-notes.en.md#identified-mujoco-simulation) with the identified URDF and a simulated 100 g payload on each arm.
 

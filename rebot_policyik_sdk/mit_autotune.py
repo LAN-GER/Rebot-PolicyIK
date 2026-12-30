@@ -14,7 +14,7 @@ Stage 2 (on-hardware closed-loop helpers):
 """
 
 from dataclasses import dataclass, field
-from math import isfinite, pi, sqrt
+from math import ceil, floor, isfinite, pi, sqrt
 from pathlib import Path
 import re
 from shutil import copyfile
@@ -23,6 +23,7 @@ import numpy as np
 import pinocchio as pin
 import yaml
 
+from .dynamics import CalibratedDynamics
 from .hardware_config import JOINTS, load_config
 
 
@@ -96,6 +97,7 @@ class JointOfflineEstimate:
     kd: float
     fn_hz: float
     zeta: float
+    gain_feasible: bool
 
 
 @dataclass(frozen=True)
@@ -187,8 +189,10 @@ def _sample_workspace_poses(kin_model, arm, *, count=24):
 
 def _load_identified_dynamics(config):
     """Return (dyn_model, armature_6, fc_6) from the calibrated URDF."""
-    dyn_model = pin.buildModelFromUrdf(str(config.gravity_urdf))
-    armature = np.array([MOTOR_SPECS[j.model].default_armature for j in config.joints], dtype=float)
+    dynamics = CalibratedDynamics(config.gravity_urdf)
+    dyn_model = dynamics.model
+    armature = (np.zeros(6) if dynamics.static_fit is not None else
+                np.array([MOTOR_SPECS[j.model].default_armature for j in config.joints], dtype=float))
     fc = np.asarray(dyn_model.friction[:6], dtype=float).copy()
     return dyn_model, armature, fc
 
@@ -253,10 +257,14 @@ def estimate_initial_mit(config=None):
         # 3. Damping from target damping ratio + Stribeck negative-damping margin for 40:1 joints,
         #    clamped inside the physical [min_zeta, max_zeta] window to prevent wrist chatter.
         kd_ideal = 2.0 * spec.target_zeta * sqrt(kp * i_eff) + spec.stribeck_kd_per_nm * fc_i
-        kd_lo_z = max(spec.kd_min, 2.0 * spec.min_zeta * sqrt(kp * i_eff))
-        kd_hi_z = min(kd_max_safe, 2.0 * spec.max_zeta * sqrt(kp * i_eff))
-        kd_hi_z = max(kd_lo_z, kd_hi_z)
-        kd = _round_gain(np.clip(kd_ideal, kd_lo_z, kd_hi_z), step=0.5 if kd_ideal >= 5.0 else 0.1)
+        kd = _bounded_kd(kd_ideal, kp, i_eff, spec, step=0.5 if kd_ideal >= 5.0 else 0.1)
+        # Do not raise stiffness just to make the damping window look feasible.
+        feasible = kd is not None and i_link + i_arm >= 0.002
+        if not feasible:
+            reason = (f"惯量 {i_link + i_arm:.6f} 低于估算下限 0.002"
+                      if i_link + i_arm < 0.002 else f"初始 Kp={kp:g} 下无可用的舍入后 Kd")
+            warnings.append(f"{joint.name}: {reason}，跳过增益寻优，表中保留配置值")
+            kp, kd = joint.kp, joint.kd
 
         fn_hz = sqrt(kp / i_eff) / (2.0 * pi)
         zeta = kd / (2.0 * sqrt(kp * i_eff))
@@ -266,7 +274,7 @@ def estimate_initial_mit(config=None):
             name=joint.name, model=joint.model,
             inertia_link=i_link, armature=i_arm, inertia_eff=i_eff,
             lever_m=lever, fc_model=fc_i,
-            kp=kp, kd=kd, fn_hz=fn_hz, zeta=zeta,
+            kp=kp, kd=kd, fn_hz=fn_hz, zeta=zeta, gain_feasible=feasible,
         ))
     return OfflineTuneResult(
         arm=config.arm,
@@ -434,29 +442,31 @@ def _extract_multiharmonic_lockin(t, q_ref, q_meas, harmonics, *, min_speed_deg_
 
 def analyze_ripple_pair(t0, q_ref0, q_meas0, t1, q_ref1, q_meas1, harmonics,
                         joint_index, *, min_speed_deg_s=8.0, min_rms_nm=0.03,
-                        min_delta_deg=0.0015, max_lead_s=0.005):
+                        min_delta_deg=0.0015, max_lead_s=0.005, probe_scale=1.0):
     """Stage 2A: Model-free multi-harmonic two-point lock-in + phase-lead calibration.
 
-    Projects detrended encoder tracking error ``q_meas - q_ref`` from ``r=0`` and ``r=1``
+    Projects detrended encoder tracking error ``q_meas - q_ref`` from ``r=0`` and ``r=probe_scale``
     constant-speed sweeps onto each URDF ``(order, cos_nm, sin_nm)`` harmonic and its 90-degree
     quadrature partner simultaneously. Jointly solves per-harmonic amplitude scales ``r_m in [0, 1]``
     and an optional per-axis bus/actuation phase lead ``tau_j in [0, max_lead_s]`` (using opposite
     forward/reverse phase rotations ``k_m * v * tau_j`` so static angle errors never masquerade as
     time delay).
     """
+    if not 0.0 < probe_scale <= 1.0:
+        raise ValueError("probe_scale must be in (0, 1]")
     harms = [(float(k), float(c), float(s)) for k, c, s in harmonics if float(k) > 0.0]
     if not harms:
         return RippleFitResult(
             joint_index=joint_index, alpha=0.0, corr=0.0, err0_deg=0.0, err_opt_deg=0.0,
-            delta_deg=0.0, ripple_rms_nm=0.0, recommended_scale=1.0, valid=False,
+            delta_deg=0.0, ripple_rms_nm=0.0, recommended_scale=0.0, valid=False,
         )
     slot_rms = [sqrt(0.5 * (c * c + s * s)) for _, c, s in harms]
     rms_tot = sqrt(sum(r * r for r in slot_rms))
     if rms_tot < min_rms_nm:
         return RippleFitResult(
             joint_index=joint_index, alpha=0.0, corr=0.0, err0_deg=0.0, err_opt_deg=0.0,
-            delta_deg=0.0, ripple_rms_nm=rms_tot, recommended_scale=1.0, valid=False,
-            harmonic_scales=tuple(1.0 for _ in harms),
+            delta_deg=0.0, ripple_rms_nm=rms_tot, recommended_scale=0.0, valid=False,
+            harmonic_scales=tuple(0.0 for _ in harms),
         )
 
     meas_indices = [i for i, r in enumerate(slot_rms) if r >= 0.015]
@@ -467,16 +477,16 @@ def analyze_ripple_pair(t0, q_ref0, q_meas0, t1, q_ref1, q_meas1, harmonics,
     c0, v0 = _extract_multiharmonic_lockin(t0, q_ref0, q_meas0, meas_harms, min_speed_deg_s=min_speed_deg_s)
     c1, v1 = _extract_multiharmonic_lockin(t1, q_ref1, q_meas1, meas_harms, min_speed_deg_s=min_speed_deg_s)
     common_dirs = [sgn for sgn in (1.0, -1.0) if sgn in c0 and sgn in c1]
-    if not common_dirs:
+    if len(common_dirs) != 2:
         return RippleFitResult(
             joint_index=joint_index, alpha=0.0, corr=0.0, err0_deg=0.0, err_opt_deg=0.0,
-            delta_deg=0.0, ripple_rms_nm=rms_tot, recommended_scale=1.0, valid=False,
-            harmonic_scales=tuple(1.0 for _ in harms),
+            delta_deg=0.0, ripple_rms_nm=rms_tot, recommended_scale=0.0, valid=False,
+            harmonic_scales=tuple(0.0 for _ in harms),
         )
     v_med = {sgn: 0.5 * (v0[sgn] + v1[sgn]) for sgn in common_dirs}
     dir_norm = sqrt(float(len(common_dirs)))
 
-    # Filter measurable harmonic slots whose r=0->1 excitation produces detectable encoder motion.
+    # Check the measured response before normalizing by the applied probe scale.
     fit_local = []
     for loc_i in range(len(meas_harms)):
         dy0 = np.concatenate([c1[s][2 * loc_i:2 * loc_i + 2] - c0[s][2 * loc_i:2 * loc_i + 2] for s in common_dirs]) / dir_norm
@@ -485,8 +495,8 @@ def analyze_ripple_pair(t0, q_ref0, q_meas0, t1, q_ref1, q_meas1, harmonics,
     if not fit_local:
         return RippleFitResult(
             joint_index=joint_index, alpha=0.0, corr=0.0, err0_deg=0.0, err_opt_deg=0.0,
-            delta_deg=0.0, ripple_rms_nm=rms_tot, recommended_scale=1.0, valid=False,
-            harmonic_scales=tuple(1.0 for _ in harms),
+            delta_deg=0.0, ripple_rms_nm=rms_tot, recommended_scale=0.0, valid=False,
+            harmonic_scales=tuple(0.0 for _ in harms),
         )
 
     def _eval_at_lead(lead_s, custom_scales=None):
@@ -500,7 +510,7 @@ def analyze_ripple_pair(t0, q_ref0, q_meas0, t1, q_ref1, q_meas1, harmonics,
             y0_parts, dy_parts = [], []
             for sgn in common_dirs:
                 u0 = c0[sgn][2 * loc_i:2 * loc_i + 2]
-                du = c1[sgn][2 * loc_i:2 * loc_i + 2] - u0
+                du = (c1[sgn][2 * loc_i:2 * loc_i + 2] - u0) / probe_scale
                 th = k_ord * v_med[sgn] * lead_s
                 ct, st = np.cos(th), np.sin(th)
                 du_rot = np.array([ct * du[0] - st * du[1], st * du[0] + ct * du[1]])
@@ -532,7 +542,7 @@ def analyze_ripple_pair(t0, q_ref0, q_meas0, t1, q_ref1, q_meas1, harmonics,
 
     j0, y0_sq, dy_sq, dot0, info0 = _eval_at_lead(0.0)
     err0_deg = float(np.rad2deg(sqrt(y0_sq)))
-    delta_deg = float(np.rad2deg(sqrt(dy_sq)))
+    delta_deg = float(np.rad2deg(sqrt(dy_sq))) * probe_scale
     best_lead = 0.0
     best_j, best_dot, best_info = j0, dot0, info0
 
@@ -553,14 +563,8 @@ def analyze_ripple_pair(t0, q_ref0, q_meas0, t1, q_ref1, q_meas1, harmonics,
     for loc_i, d in best_info.items():
         rounded_local[loc_i] = 0.0 if d["r"] <= 0.0 else round(round(float(np.clip(d["r"], 0.0, 1.0)) / 0.05) * 0.05, 2)
 
-    # Energy-weighted fallback scale for any weak unmeasurable secondary harmonic slots
-    w_sum = sum(slot_rms[meas_indices[loc_i]] ** 2 for loc_i in fit_local)
-    fallback_r = (
-        sum(rounded_local[loc_i] * (slot_rms[meas_indices[loc_i]] ** 2) for loc_i in fit_local) / max(w_sum, 1e-12)
-    )
-    fallback_r = round(round(float(np.clip(fallback_r, 0.0, 1.0)) / 0.05) * 0.05, 2)
-
-    full_scales = [fallback_r] * len(harms)
+    # A weak or unobservable slot has no evidence supporting compensation.
+    full_scales = [0.0] * len(harms)
     for loc_i, r_val in rounded_local.items():
         full_scales[meas_indices[loc_i]] = r_val
     if all(v == 0.0 for v in full_scales):
@@ -753,24 +757,36 @@ def combine_trial_metrics(metrics_list, weights=None):
 
 
 def _kd_bounds(kp, inertia_eff, spec):
-    kd_max_safe = min(spec.kd_max, spec.wire_kd_max + spec.host_kd_extra_max)
-    if inertia_eff is None or inertia_eff <= 0.0:
-        return spec.kd_min, kd_max_safe
-    kd_lo = max(spec.kd_min, 2.0 * spec.min_zeta * sqrt(max(kp, 1e-3) * inertia_eff))
-    kd_hi = min(kd_max_safe, 2.0 * spec.max_zeta * sqrt(max(kp, 1e-3) * inertia_eff))
-    if kd_lo > kd_hi:
-        kd_lo = min(kd_max_safe, kd_lo)
-        kd_hi = kd_lo
-    return kd_lo, kd_hi
+    kd_max = min(spec.kd_max, spec.wire_kd_max + spec.host_kd_extra_max)
+    if inertia_eff is None:
+        return spec.kd_min, kd_max
+    if not isfinite(inertia_eff) or inertia_eff <= 0 or not spec.kp_min <= kp <= spec.kp_max:
+        return float("inf"), -float("inf")
+    critical = 2.0 * sqrt(kp * inertia_eff)
+    return max(spec.kd_min, critical * spec.min_zeta), min(kd_max, critical * spec.max_zeta)
+
+
+def gain_allowed(kp, kd, estimate):
+    lo, hi = _kd_bounds(kp, estimate.inertia_eff, MOTOR_SPECS[estimate.model])
+    return estimate.gain_feasible and kd is not None and lo <= kd <= hi
+
+
+def _bounded_kd(value, kp, inertia_eff, spec, step):
+    # Round inward: rounding after clipping can cross either damping limit.
+    lo, hi = _kd_bounds(kp, inertia_eff, spec)
+    if lo > hi:
+        return None
+    first, last = ceil(lo / step - 1e-10), floor(hi / step + 1e-10)
+    if first > last:
+        return None
+    kd = round(min(last, max(first, round(value / step))) * step, 2)
+    return kd if lo <= kd <= hi else None
 
 
 def scale_kd_for_kp(kd, kp_old, kp_new, motor_model, *, inertia_eff=None):
-    """Scale kd by sqrt(kp_new / kp_old) when probing kp while respecting [min_zeta, max_zeta]."""
-    spec = MOTOR_SPECS[motor_model]
-    kd_lo, kd_hi = _kd_bounds(kp_new, inertia_eff, spec)
-    step = 0.5 if kd >= 5.0 else 0.2
-    ratio = sqrt(max(kp_new, 1e-3) / max(kp_old, 1e-3))
-    return _round_gain(np.clip(kd * ratio, kd_lo, kd_hi), step)
+    """Return a feasible rounded damping gain or None if the window is empty."""
+    value = kd * sqrt(kp_new / kp_old)
+    return _bounded_kd(value, kp_new, inertia_eff, MOTOR_SPECS[motor_model], 0.1)
 
 
 def plan_kp_candidates(kp0, motor_model, *, inertia_eff=None):
@@ -795,13 +811,20 @@ def plan_kp_candidates(kp0, motor_model, *, inertia_eff=None):
     for v in (high1, high2):
         if abs(v - kp0_c) >= step and all(abs(v - h) >= step for h in highs):
             highs.append(v)
-    return lows, highs
+
+    def feasible(candidates):
+        return [k for k in candidates if spec.kp_min <= k <= spec.kp_max
+                and _bounded_kd(spec.kd_min, k, inertia_eff, spec, .1) is not None]
+
+    return feasible(lows), feasible(highs)
 
 
 def plan_kd_candidates(kd0, kp_best, inertia_eff, motor_model):
-    """Return (lower, higher) safe kd candidates around kd0 inside [min_zeta, max_zeta]."""
+    """Return only rounded candidates inside the physical and damping limits."""
     spec = MOTOR_SPECS[motor_model]
     kd_lo, kd_hi = _kd_bounds(kp_best, inertia_eff, spec)
+    if kd_lo > kd_hi:
+        return [], []
     step = 0.5 if kd0 >= 5.0 else 0.2
     kd0_c = _round_gain(np.clip(kd0, kd_lo, kd_hi), step)
     low1 = _round_gain(np.clip(0.82 * kd0_c, kd_lo, kd_hi), step)
@@ -824,7 +847,8 @@ def plan_kd_candidates(kd0, kp_best, inertia_eff, motor_model):
                 lows.append(kd_target)
             elif kd_target > kd0_c and all(abs(kd_target - h) >= step for h in highs):
                 highs.append(kd_target)
-    return lows, highs
+    return ([k for k in lows if kd_lo <= k <= kd_hi],
+            [k for k in highs if kd_lo <= k <= kd_hi])
 
 
 def _format_num(value):

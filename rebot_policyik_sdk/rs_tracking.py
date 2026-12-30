@@ -4,7 +4,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-from .hardware_config import JOINTS
+from .hardware_config import JOINTS, MAX_RIPPLE_LEAD_S
 
 
 KI = np.array([35., 60., 55., 18., 10., 8.])
@@ -164,6 +164,34 @@ def ripple_scale_active(ripple_scale):
     return False
 
 
+class RippleTrace:
+    """Optional, single-send diagnostics. Never feed these values back into the controller."""
+
+    def __init__(self):
+        self.parts = np.zeros((3, 6))  # all ripple (including offset), k=140, k=240
+        self.guard = np.zeros(6)
+        self.limited = np.zeros(6, dtype=bool)
+
+    def add_term(self, orders, term):
+        # The same URDF slot can have different orders on different axes.
+        self.parts[1] += np.where(orders == 140, term, 0.)
+        self.parts[2] += np.where(orders == 240, term, 0.)
+
+    def apply_guard(self, total, scale):
+        self.guard[:] = scale
+        self.parts[0] = total
+        self.parts *= scale
+
+    def apply_limits(self, before, after, limits):
+        # Marginal effect of removing each term at this tick, through every clip
+        # (including the second RS clip after host damping). No change to 'after'.
+        self.limited |= before != after
+        self.parts = after - np.clip(before - self.parts, -limits, limits)
+
+    def axis(self, i):
+        return (*self.parts[:, i], self.guard[i], int(self.limited[i]))
+
+
 class RSTracking:
     def __init__(self, compensator, urdf_path, mode, *, friction_scale=.5, ki_scale=1., ripple_scale=1.):
         self.compensator = compensator
@@ -215,12 +243,13 @@ class RSTracking:
             acceleration=acceleration, stribeck_boost=stribeck_boost)
 
     def torque(self, q, reference, velocity, acceleration, *, ripple_q=None, ripple_velocity=None,
-               friction_acceleration=None, stribeck_boost=None):
+               friction_acceleration=None, stribeck_boost=None, ripple_trace=None):
         tau = self.compensator.compute(q, reference, velocity, acceleration)
         tau = tau + self.friction_torque(velocity, acceleration=friction_acceleration, stribeck_boost=stribeck_boost)
         if self.has_active_ripple():
             q_rip = reference if ripple_q is None else ripple_q
-            tau = tau + self.ripple_guard.scale * self.urdf_ripple.scaled_torque(q_rip, velocity=ripple_velocity)
+            tau = tau + self.urdf_ripple.torque(q_rip, velocity=ripple_velocity,
+                                                guard=self.ripple_guard, ripple_trace=ripple_trace)
         return tau + self.integral
 
     def ripple_torque(self, q_rip):
@@ -257,6 +286,7 @@ class UrdfRipple:
     @ripple_scale.setter
     def ripple_scale(self, value):
         n_slots = len(self.harmonics)
+        self._phase_lead_delta = None  # per-slot order * (override - axis lead), in seconds
         if isinstance(value, (int, float, np.floating)):
             s = float(value)
             self._ripple_scale = s
@@ -299,6 +329,35 @@ class UrdfRipple:
     def active_axes_mask(self):
         return self._active_axes
 
+    def harmonic_scale(self, j_idx, order):
+        """Effective gain for an identified order, or None if the order is absent."""
+        for scale, (orders, c, s) in zip(self._harmonic_scales, self.harmonics):
+            if orders[j_idx] == order and (c[j_idx] or s[j_idx]):
+                return float(scale[j_idx])
+        return None
+
+    def mute_harmonic(self, j_idx, order):
+        """Mask just this order until the next scale load. Preserve DC and the guard model."""
+        self.override_harmonic(j_idx, order, scale=0.)
+
+    def override_harmonic(self, j_idx, order, *, scale=None, lead_s=None, axis_lead_s=None):
+        """Override a single order before startup. A profile scale reload clears overrides."""
+        if scale is not None and not 0. <= scale <= 1.:
+            raise ValueError("Harmonic scale must be in [0, 1]")
+        if lead_s is not None and (axis_lead_s is None or not 0. <= axis_lead_s <= MAX_RIPPLE_LEAD_S
+                                   or not 0. <= lead_s <= MAX_RIPPLE_LEAD_S):
+            raise ValueError(f"Harmonic and axis leads must be in [0, {MAX_RIPPLE_LEAD_S}] seconds")
+        for slot, (orders, _, _) in enumerate(self.harmonics):
+            if orders[j_idx] == order:
+                if scale is not None:
+                    self._harmonic_scales[slot][j_idx] = scale
+                if lead_s is not None:
+                    if self._phase_lead_delta is None:
+                        self._phase_lead_delta = np.zeros((len(self.harmonics), len(JOINTS)))
+                    # The controller already extrapolates q by feedback age + axis lead.
+                    # Replace only the axis lead for this order, preserving the age term.
+                    self._phase_lead_delta[slot, j_idx] = order * (lead_s - axis_lead_s)
+
     def joint_harmonics(self, j_idx):
         """Return ``[(order, cos_nm, sin_nm), ...]`` for active harmonic slots of ``j_idx`` in URDF order."""
         out = []
@@ -323,25 +382,34 @@ class UrdfRipple:
             quad = quad - cosines * np.sin(phase) + sines * np.cos(phase)
         return quad
 
-    def scaled_torque(self, q, *, velocity=None):
+    def scaled_torque(self, q, *, velocity=None, ripple_trace=None):
         """Per-axis / per-harmonic scaled ripple torque with optional high-frequency ZOH roll-off."""
         if not self._has_active:
             return np.zeros(6)
         v_abs = None if velocity is None else np.abs(np.asarray(velocity, dtype=float))
         ripple = self._offset_scale * self.offsets
-        for h_scale, (orders, cosines, sines) in zip(self._harmonic_scales, self.harmonics):
+        for slot, (orders, cosines, sines) in enumerate(self.harmonics):
+            h_scale = self._harmonic_scales[slot]
             phase = orders * q
+            if self._phase_lead_delta is not None and velocity is not None:
+                phase += self._phase_lead_delta[slot] * velocity  # signed, including reverse motion
             term = h_scale * (cosines * np.cos(phase) + sines * np.sin(phase))
             if v_abs is not None:
                 freq_hz = (orders * v_abs) * (0.5 / np.pi)
                 term = term / (1.0 + (freq_hz / RIPPLE_HF_CUTOFF_HZ) ** 4)
+            if ripple_trace is not None:
+                ripple_trace.add_term(orders, term)
             ripple = ripple + term
         return ripple
 
-    def torque(self, q, *, velocity=None):
+    def torque(self, q, *, velocity=None, guard=None, ripple_trace=None):
         if not self._has_active:
             return np.zeros(6)
-        return self.ripple_guard.scale * self.scaled_torque(q, velocity=velocity)
+        scale = (self.ripple_guard if guard is None else guard).scale
+        total = self.scaled_torque(q, velocity=velocity, ripple_trace=ripple_trace)
+        if ripple_trace is not None:
+            ripple_trace.apply_guard(total, scale)
+        return scale * total
 
 
 def load_urdf_ripple(urdf_path, *, ripple_scale=1.):

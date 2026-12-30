@@ -158,13 +158,16 @@ class JointPolicy:
         self.previous_velocity = velocity.copy()
 
     def tracking_torque(self, q, reference, velocity, acceleration, *, ripple_q=None, ripple_velocity=None,
-                        friction_acceleration=None, stribeck_boost=None):
+                        friction_acceleration=None, stribeck_boost=None, ripple_trace=None):
         tau = six(self.tracking.torque(q, reference, velocity, acceleration,
                                        ripple_q=ripple_q, ripple_velocity=ripple_velocity,
                                        friction_acceleration=friction_acceleration,
-                                       stribeck_boost=stribeck_boost))
+                                       stribeck_boost=stribeck_boost, ripple_trace=ripple_trace))
         limits = self.model.effortLimit[:6]
-        return np.clip(tau, -limits, limits)
+        clipped = np.clip(tau, -limits, limits)
+        if ripple_trace is not None:
+            ripple_trace.apply_limits(tau, clipped, limits)
+        return clipped
 
     def dynamic_torque(self, q, reference, velocity, acceleration):
         """Full URDF RNEA (gravity + Coriolis + link inertia) feedforward torque (N·m)."""
@@ -174,10 +177,10 @@ class JointPolicy:
         limits = self.model.effortLimit[:6]
         return np.clip(tau, -limits, limits)
 
-    def urdf_ripple_torque(self, q_rotor, *, velocity=None):
+    def urdf_ripple_torque(self, q_rotor, *, velocity=None, ripple_trace=None):
         if self.urdf_ripple is None:
             return np.zeros(6)
-        return six(self.urdf_ripple.torque(six(q_rotor), velocity=velocity))
+        return six(self.urdf_ripple.torque(six(q_rotor), velocity=velocity, ripple_trace=ripple_trace))
 
     def urdf_friction_torque(self, velocity, *, acceleration=None, stribeck_boost=None):
         if self.feedforward is None:

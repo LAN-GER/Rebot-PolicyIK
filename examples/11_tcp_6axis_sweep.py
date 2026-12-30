@@ -113,6 +113,8 @@ def _print_result(policy, label, reached, error, report, *, details, stats):
     if paced:
         parts.append(f"pace={paced}")
     gap_ms = report.get("max_path_send_gap_ms") or 0.
+    if details and "max_send_pose_age_ms" in report:
+        parts.append(f"发送完成时反馈最大时差 {report['max_send_pose_age_ms']:.2f} ms")
     gap_warn_ms = max(4.0, 1500.0 / policy.hardware_config.rate)
     if gap_ms > gap_warn_ms:
         parts.append(f"gap={gap_ms:.1f}ms")
@@ -295,7 +297,7 @@ def main(argv=None):
                         error = "目标超时"
                 _print_result(policy, "CENTER", reached, error, report, details=args.details, stats=stats)
                 if not reached:
-                    return 1
+                    raise MotionRejected(f"CENTER · {error}")
 
                 # Pre-solve all continuous per-axis splines anchored at FK(q_center) so static
                 # MIT gravity offset between q_center and center_xyz never injects a Z step at k=0/-1.
@@ -324,6 +326,9 @@ def main(argv=None):
                             if not ok:
                                 err = "目标超时"
                         _print_result(policy, label, ok, err, rep, details=args.details, stats=stats)
+                        if not ok:
+                            # Let the SDK hold for operator recovery; never try the next axis.
+                            raise MotionRejected(f"{label} · {err}")
                         if args.hold_s > 0:
                             sleep(args.hold_s)
                 active_step[0] = "HOME"
@@ -339,7 +344,7 @@ def main(argv=None):
         if stats["total"]:
             print(f"汇总/Summary · 到位 {stats['reached']}/{stats['total']} · "
                   f"最大位置误差 {stats['max_pos_mm']:.2f} mm · 最大姿态误差 {stats['max_rot_deg']:.2f}° · "
-                  f"最大跟踪误差 {stats['max_track_deg']:.2f}°", flush=True)
+                  f"各成功段末最大跟踪误差 {stats['max_track_deg']:.2f}°", flush=True)
 
 
 if __name__ == "__main__":

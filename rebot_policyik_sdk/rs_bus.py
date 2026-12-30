@@ -1,5 +1,7 @@
 """Six-axis MotorBridge transport for RobStride SocketCAN and the Damiao serial bridge."""
 
+from collections import deque
+from contextlib import contextmanager
 import socket
 from time import monotonic, sleep
 
@@ -27,6 +29,8 @@ class RSBus:
         self.motors, self.enabled = [], []
         self.sequences = None
         self.sample_times = None
+        self._sent_references = None
+        self.recording_torque = False
 
     def connect(self):
         # Competing instances of this SDK cannot claim the same SocketCAN channel.
@@ -133,8 +137,24 @@ class RSBus:
         motor_velocity = np.asarray(velocities, dtype=float)
         return stamp, six(positions), motor_velocity if np.isfinite(motor_velocity).all() else None
 
-    def send(self, reference, gravity, stamp, *, guide_blend=0., velocity=None):
+    @contextmanager
+    def record_sent_references(self, *, include_torque=False):
+        """Record successful sends, optionally with MIT torque and same-tick ripple diagnostics."""
+        if self._sent_references is not None:
+            raise RuntimeError("Reference recording already active")
+        # Half a second covers the feedback age limits of both transports.
+        history = [deque(maxlen=max(32, int(self.rate * .5))) for _ in self.joints]
+        self._sent_references = history
+        self.recording_torque = include_torque
+        try:
+            yield history
+        finally:
+            self.recording_torque = False
+            self._sent_references = None
+
+    def send(self, reference, gravity, stamp, *, guide_blend=0., velocity=None, ripple_trace=None):
         # Same per-axis MIT packet as Seeed JointGroup; propagate individual send errors.
+        history = self._sent_references
         for i, (m, j, p, tau) in enumerate(zip(self.enabled, self.joints, reference, gravity)):
             self.require_fresh(stamp, f"Before MIT output to {j.name}")
             kp, kd = j.kp, j.kd
@@ -144,6 +164,13 @@ class RSBus:
                 kd += guide_blend * (guide.kd - kd)
             kd_wire = min(kd, 5.0) if j.model == "rs-00" else kd
             m.send_mit(float(p), 0. if velocity is None else float(velocity[i]), kp, kd_wire, float(tau))
+            if history is not None:
+                entry = (monotonic(), float(p))
+                if self.recording_torque:
+                    # Hold and guide sends bypass tracking. Never reuse an earlier tick's ripple.
+                    parts = ripple_trace.axis(i) if ripple_trace is not None else (0., 0., 0., 0., 0)
+                    entry += (float(tau), *parts)
+                history[i].append(entry)
 
     def close(self):
         errors = []
