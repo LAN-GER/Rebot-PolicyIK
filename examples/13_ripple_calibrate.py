@@ -10,7 +10,8 @@
 from math import isfinite, radians
 from pathlib import Path
 from shutil import copyfile
-from threading import Event, Thread
+from tempfile import NamedTemporaryFile
+from datetime import datetime
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -18,6 +19,7 @@ import numpy as np
 from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli
 from rebot_policyik_sdk.console import print_device, run_console_session
+from rebot_policyik_sdk.dynamics import CalibratedDynamics, checked_identification, identification_digest
 from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, JOINTS
 from rebot_policyik_sdk.servo_io import add_zero_tolerance_arguments
 
@@ -57,6 +59,11 @@ def _wrap_deg(angle_deg):
     return (angle_deg + 180.0) % 360.0 - 180.0
 
 
+def _rejected(order, reason):
+    return dict(order=order, cos_nm=0., sin_nm=0., amp=0., r2=0., ph_fwd=0., ph_bwd=0.,
+                ph_diff=180., extra=[], accepted=False, reason=reason)
+
+
 def _fit_joint_harmonic(q, dq, res, orders, max_amp):
     """Simultaneously fit multiple bidirectional zero-phase harmonics on moving samples."""
     q = np.asarray(q, dtype=float)
@@ -65,14 +72,13 @@ def _fit_joint_harmonic(q, dq, res, orders, max_amp):
     finite = np.isfinite(q) & np.isfinite(dq) & np.isfinite(res)
     q, dq, res = q[finite], dq[finite], res[finite]
     if len(q) < 40:
-        return dict(order=orders[0], cos_nm=0.0, sin_nm=0.0, amp=0.0, r2=0.0,
-                    ph_fwd=0.0, ph_bwd=0.0, ph_diff=180.0, extra=[], accepted=False, reason="有效采样不足")
+        return _rejected(orders[0], "有效采样不足")
     speed_thresh = max(np.deg2rad(1.5), 0.4 * float(np.median(np.abs(dq))))
     mv = np.abs(dq) >= speed_thresh
-    if mv.sum() < 40:
-        return dict(order=orders[0], cos_nm=0.0, sin_nm=0.0, amp=0.0, r2=0.0,
-                    ph_fwd=0.0, ph_bwd=0.0, ph_diff=180.0, extra=[], accepted=False, reason="有效采样不足")
     qm, dqm, rm = q[mv], dq[mv], res[mv]
+    fwd, bwd = dqm > 0, dqm < 0
+    if min(fwd.sum(), bwd.sum()) < 20:
+        return _rejected(orders[0], "正反向各需至少 20 个有效样本")
     sdir = np.sign(dqm)
     q0 = float(np.mean(qm))
     A0 = np.column_stack([np.ones(len(qm)), qm - q0, sdir])
@@ -87,24 +93,23 @@ def _fit_joint_harmonic(q, dq, res, orders, max_amp):
     A_all = np.column_stack(cols)
     c_all, *_ = np.linalg.lstsq(A_all, rm, rcond=None)
 
-    fwd = dqm > 0
-    bwd = dqm < 0
     accepted_terms = []
     all_terms = []
     for idx, k in enumerate(orders):
         cos_nm = float(c_all[3 + 2 * idx])
         sin_nm = float(c_all[4 + 2 * idx])
         amp = float(np.hypot(cos_nm, sin_nm))
-        ph_fwd = ph_bwd = 0.0
-        ph_diff = 0.0
-        if fwd.sum() >= 20 and bwd.sum() >= 20:
-            Af = np.column_stack([np.ones(fwd.sum()), qm[fwd] - q0, np.cos(k * qm[fwd]), np.sin(k * qm[fwd])])
-            Ab = np.column_stack([np.ones(bwd.sum()), qm[bwd] - q0, np.cos(k * qm[bwd]), np.sin(k * qm[bwd])])
-            cf, *_ = np.linalg.lstsq(Af, rm[fwd], rcond=None)
-            cb, *_ = np.linalg.lstsq(Ab, rm[bwd], rcond=None)
-            ph_fwd = float(np.rad2deg(np.arctan2(cf[3], cf[2])))
-            ph_bwd = float(np.rad2deg(np.arctan2(cb[3], cb[2])))
-            ph_diff = abs(_wrap_deg(ph_fwd - ph_bwd))
+
+        def phase(mask):
+            design = np.column_stack([np.ones(mask.sum()), qm[mask] - q0,
+                                      np.cos(k * qm[mask]), np.sin(k * qm[mask])])
+            coeff, _, rank, _ = np.linalg.lstsq(design, rm[mask], rcond=None)
+            if rank < 4:
+                return np.nan
+            return float(np.rad2deg(np.arctan2(coeff[3], coeff[2])))
+
+        ph_fwd, ph_bwd = phase(fwd), phase(bwd)
+        ph_diff = abs(_wrap_deg(ph_fwd - ph_bwd))
         term = dict(order=float(k), cos_nm=cos_nm, sin_nm=sin_nm, amp=amp,
                     ph_fwd=ph_fwd, ph_bwd=ph_bwd, ph_diff=ph_diff)
         all_terms.append(term)
@@ -131,6 +136,12 @@ def _fit_joint_harmonic(q, dq, res, orders, max_amp):
         pred += t["cos_nm"] * np.cos(t["order"] * qm) + t["sin_nm"] * np.sin(t["order"] * qm)
     r_after = r_base - pred
     r2 = 1.0 - float(np.sum(r_after**2)) / max(ss_tot, 1e-12)
+    # Reject noise fits and harmonics that improve one direction at the expense of the other.
+    if (not np.isfinite(r2) or r2 < 0.10
+            or any(np.linalg.norm(r_after[m]) >= np.linalg.norm(r_base[m]) for m in (fwd, bwd))):
+        return dict(_rejected(orders[0], "R² < 0.10 或单向误差未改善"), r2=r2,
+                    rmse_before=float(np.sqrt(np.mean(r_base**2))),
+                    rmse_after=float(np.sqrt(np.mean(r_after**2))))
     primary = accepted_terms[0]
     extras = [
         {"harmonic_order": float(t["order"]), "cos_nm": round(t["cos_nm"], 6), "sin_nm": round(t["sin_nm"], 6)}
@@ -149,7 +160,9 @@ def _write_ripple_urdf(urdf_path: Path, results_by_joint):
     if not backup.exists():
         copyfile(urdf_path, backup)
         print(f"已备份原文件 / Backed up original URDF: {backup}", flush=True)
-    root = ET.fromstring(urdf_path.read_text(encoding="utf-8"))
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    root = ET.parse(urdf_path, parser=parser).getroot()
+    ext = checked_identification(root)
     by_name = {joint.attrib.get("name"): joint for joint in root.findall("joint")}
     for j, res in sorted(results_by_joint.items()):
         name = JOINTS[j]
@@ -173,8 +186,18 @@ def _write_ripple_urdf(urdf_path: Path, results_by_joint):
                 sin_nm=f"{round(float(extra['sin_nm']), 6):.6f}",
             )
     ET.indent(root, space="  ")
-    urdf_path.write_text('<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n",
-                         encoding="utf-8")
+    if ext is not None:
+        ext.set("sha256", identification_digest(root, ext))
+    # Do not leave the only calibration file half-written on an interrupted save.
+    with NamedTemporaryFile(dir=urdf_path.parent, suffix=".tmp", delete=False) as stream:
+        tmp = Path(stream.name)
+    try:
+        tmp.write_bytes(ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n")
+        CalibratedDynamics(tmp)
+        tmp.chmod(urdf_path.stat().st_mode & 0o777)
+        tmp.replace(urdf_path)
+    finally:
+        tmp.unlink(missing_ok=True)
     print(f"已写入单机多谐波齿槽参数到 URDF / Saved <torque_ripple> to: {urdf_path}", flush=True)
 
 
@@ -192,6 +215,23 @@ def _check_offline(arm, q_base, amps_rad):
                 and planner.edge_valid(q_hi, q_base)):
             raise RuntimeError(f"J{j + 1} 标定扫动区间碰撞或超限")
     print("离线校验通过 / Offline calibration sweeps verified (J1–J6 collision-free)", flush=True)
+
+
+def _run_and_record(policy, log_dir, knots, joint_idx, speed, direction):
+    samples = []
+
+    def sample(stamp, ref, q, vel, tau, gravity):
+        samples.append((stamp, ref[joint_idx], q[joint_idx], vel[joint_idx],
+                        tau[joint_idx], gravity[joint_idx]))
+
+    ok = False
+    try:
+        ok = policy.follow_joint_trajectory(knots, speed=speed, _on_feedback=sample)
+    finally:
+        t, qr, q, dq, tau, g = np.asarray(samples, dtype=float).reshape(-1, 6).T
+        np.savez(log_dir / f"J{joint_idx + 1}_{direction}.npz", time_s=t, reference_rad=qr,
+                 q_rad=q, dq_rad_s=dq, torque_nm=tau, gravity_nm=g, completed=ok, speed_rad_s=speed)
+    return ok, q, dq, tau, g
 
 
 def main(argv=None):
@@ -241,36 +281,9 @@ def main(argv=None):
     sweep_speed = radians(args.speed_deg_s)
     move_speed = radians(30.0)
 
-    def _run_and_record(knots, joint_idx, speed):
-        stop = Event()
-        qs, dqs, taus, gravs = [], [], [], []
-
-        def sample():
-            while not stop.is_set():
-                try:
-                    with policy._changed:
-                        if policy._ready:
-                            q = policy._previous_q.copy()
-                            vel = (policy._velocity if policy._motor_velocity is None
-                                   else policy._motor_velocity).copy()
-                            tau = policy._bus.torques.copy()
-                            g = policy._policy.gravity(q)
-                            qs.append(q[joint_idx])
-                            dqs.append(vel[joint_idx])
-                            taus.append(tau[joint_idx])
-                            gravs.append(g[joint_idx])
-                except Exception:
-                    pass
-                stop.wait(0.01)
-
-        thread = Thread(target=sample, name="ripple-cal-logger", daemon=True)
-        thread.start()
-        try:
-            ok = policy.follow_joint_trajectory(knots, speed=speed)
-        finally:
-            stop.set()
-            thread.join(timeout=1.0)
-        return ok, np.asarray(qs), np.asarray(dqs), np.asarray(taus), np.asarray(gravs)
+    log_dir = Path("runs/ripple") / datetime.now().strftime(f"{cfg.arm}_%Y%m%d_%H%M%S_%f")
+    log_dir.mkdir(parents=True)
+    print(f"原始采样 / Raw sweeps: {log_dir.resolve()}", flush=True)
 
     def session():
         with policy:
@@ -303,7 +316,7 @@ def main(argv=None):
             q_anchor = policy._policy.reference.copy()
 
             results_by_joint = {}
-            for j_num in args.joints:
+            for j_num in dict.fromkeys(args.joints):
                 j = j_num - 1
                 amp = amps_rad[j]
                 q_lo = q_anchor.copy(); q_lo[j] -= amp
@@ -311,21 +324,23 @@ def main(argv=None):
                 print(f"\n[J{j_num}/6] 双向慢速扫动 ±{sweep_amp_deg[j]:g}° ({args.speed_deg_s:g}°/s)...", flush=True)
                 if not policy.follow_joint_trajectory(np.linspace(q_anchor, q_lo, 20), speed=move_speed):
                     return 1
-                ok1, q1, dq1, t1, g1 = _run_and_record(np.linspace(q_lo, q_hi, 40), j, sweep_speed)
+                ok1, q1, dq1, t1, g1 = _run_and_record(policy, log_dir, np.linspace(q_lo, q_hi, 40), j, sweep_speed, "forward")
                 if not ok1:
                     return 1
-                ok2, q2, dq2, t2, g2 = _run_and_record(np.linspace(q_hi, q_lo, 40), j, sweep_speed)
+                ok2, q2, dq2, t2, g2 = _run_and_record(policy, log_dir, np.linspace(q_hi, q_lo, 40), j, sweep_speed, "reverse")
                 if not ok2:
                     return 1
                 if not policy.follow_joint_trajectory(np.linspace(q_lo, q_anchor, 20), speed=move_speed):
                     return 1
 
-                q_all = np.concatenate([q1, q2])
-                dq_all = np.concatenate([dq1, dq2])
-                res_all = np.concatenate([t1 - g1, t2 - g2])
+                # Do not count a velocity reversal or noise in one pass as the opposite pass.
+                forward, reverse = dq1 > 0, dq2 < 0
+                q_all = np.concatenate([q1[forward], q2[reverse]])
+                dq_all = np.concatenate([dq1[forward], dq2[reverse]])
+                res_all = np.concatenate([(t1 - g1)[forward], (t2 - g2)[reverse]])
                 fit = _fit_joint_harmonic(q_all, dq_all, res_all, candidate_orders[j], max_ripple_amp_nm[j])
                 results_by_joint[j] = fit
-                tag = "生效/OK" if fit["accepted"] else f"置零/Skip ({fit['reason']})"
+                tag = "生效/OK" if fit["accepted"] else f"拒绝/Rejected ({fit['reason']})"
                 extra_s = ""
                 if fit.get("extra"):
                     extra_s = " + " + ", ".join(
@@ -345,11 +360,14 @@ def main(argv=None):
                 print(f"  joint{j + 1}: order={fit['order']:5.1f}  cos_nm={fit['cos_nm']:+.6f}  sin_nm={fit['sin_nm']:+.6f}  "
                       f"(amp={fit['amp']:.3f} Nm{ex}, R²={fit['r2']:.2f})", flush=True)
 
+            if not all(fit["accepted"] for fit in results_by_joint.values()):
+                print("有轴未通过拟合检查，整批未写入。重标零点后请勿使用旧齿槽参数。", flush=True)
+                return 1
             if args.dry_run:
                 print("\n(--dry-run 模式：未修改 URDF 文件)", flush=True)
             else:
                 _write_ripple_urdf(cfg.gravity_urdf, results_by_joint)
-                print(f"下次运行 rebotarm_{cfg.arm}.yaml 将自动从 URDF 加载多谐波齿槽前馈！", flush=True)
+                print(f"齿槽标定完成，请在示例 14 使用相同配置 {args.config}", flush=True)
 
             print("\n标定完成，正在安全回零 / Calibration finished, homing...", flush=True)
             return 0

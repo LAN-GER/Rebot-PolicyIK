@@ -5,6 +5,9 @@ from threading import Lock
 
 import mujoco
 import numpy as np
+# Load the spline backend before motor takeover. Importing SciPy on the first
+# trajectory can starve the Python servo thread during planning.
+from scipy.interpolate import CubicSpline
 
 from .motion_planner import EDGE_RESOLUTION, JointPlanner, ROTATION_WEIGHT, rotation_error
 from .pose_io import FINE_RESPONSE_TIME, POSE_STEP
@@ -164,8 +167,6 @@ class HardwareGeometry:
 
     def _verify_spline_locked(self, planner, knots, *, parameterization="uniform"):
         """Verify joint limits and collision clearance along a cubic spline."""
-        from scipy.interpolate import CubicSpline
-
         pts = np.asarray(knots, dtype=float)
         if pts.ndim != 2 or pts.shape[1] != 6 or len(pts) < 2 or not np.isfinite(pts).all():
             return False
@@ -967,8 +968,6 @@ class JointTrajectorySegment:
                  waypoint_tolerance=HANDOFF_JOINT_TOLERANCE, rest_speed=HANDOFF_SPEED,
                  home_tolerance=HOME_TOLERANCE, parameterization="uniform", input_shaper=None,
                  min_ramp_s=0.):
-        from scipy.interpolate import CubicSpline
-
         if max_accel is None:
             max_accel = MAX_JOINT_ACCEL
 

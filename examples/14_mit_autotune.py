@@ -3,7 +3,7 @@
 阶段 1（纯离线物理初值，`--offline-only` 可独立运行）：
   根据单辨识 URDF 与电机型号规格，自动计算等效惯量 I_eff、末端雅可比力臂、
   库仑摩擦抗扰下界与临界阻尼比（含 Stribeck 阻尼裕度与阻尼比上下界保护），
-  生成零风险初始 kp / kd、friction_scale 与锁相频率。
+  生成候选初始 kp / kd、friction_scale 与锁相频率。
 
 阶段 2（真机安全闭环寻优，默认连机执行）：
   2A. 分轴双向多速摩擦校验：实测每轴真实库仑/Stribeck 摩擦与重力偏置，
@@ -16,15 +16,14 @@
 
 from math import radians, sqrt
 from pathlib import Path
-from threading import Event, Thread
-from time import monotonic, sleep
+from time import sleep
 
 import numpy as np
-import pinocchio as pin
 
 from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli
 from rebot_policyik_sdk.console import print_device, run_console_session
+from rebot_policyik_sdk.dynamics import CalibratedDynamics
 from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, JOINTS, config_path as resolve_config_path, load_config
 from rebot_policyik_sdk.mit_autotune import (
     MOTOR_SPECS,
@@ -34,6 +33,7 @@ from rebot_policyik_sdk.mit_autotune import (
     combine_trial_metrics,
     estimate_initial_mit,
     evaluate_trial_telemetry,
+    gain_allowed,
     plan_kd_candidates,
     plan_kp_candidates,
     scale_kd_for_kp,
@@ -123,60 +123,31 @@ def _move_to_joint_pose(policy, q_target, *, speed_deg_s=25.0):
 
 
 def _record_sweep(policy, waypoints, *, speed_rad_s, j_idx, effort_limit, monitor_safety=True):
-    """Execute one C2 spline sweep while recording telemetry at ~200 Hz with live safety guard."""
-    ts, q_refs, q_meass, dqs, taus = [], [], [], [], []
-    stop_evt = Event()
-    abort_reason = []
+    """Record fresh feedback and interrupt the current motion on a guard violation."""
+    samples = []
+    tracking = policy._policy.tracking
+    source = tracking if tracking is not None and tracking.urdf_ripple is not None else policy._policy.urdf_ripple
+    guard = getattr(source, "ripple_guard", None)
 
-    def _sampler():
-        t0 = monotonic()
-        prev_tau = None
-        while not stop_evt.is_set():
-            try:
-                q_m, dq_m, tau_m = policy.get_joint_state()
-                with policy._changed:
-                    q_r = policy._policy.reference.copy()
-                now = monotonic() - t0
-                ts.append(now)
-                q_refs.append(float(q_r[j_idx]))
-                q_meass.append(float(q_m[j_idx]))
-                dqs.append(float(dq_m[j_idx]))
-                taus.append(float(tau_m[j_idx]))
-                if monitor_safety and not abort_reason:
-                    ok, why = check_trial_safety_sample(
-                        float(dq_m[j_idx]), float(tau_m[j_idx]), prev_tau, speed_rad_s, effort_limit
-                    )
-                    if not ok:
-                        abort_reason.append(why)
-                prev_tau = float(tau_m[j_idx])
-            except Exception:
-                pass
-            sleep(0.005)
+    def sample(stamp, ref, q, vel, tau, gravity):
+        v, torque = float(vel[j_idx]), float(tau[j_idx])
+        if monitor_safety:
+            ok, why = check_trial_safety_sample(
+                v, torque, samples[-1][-1] if samples else None, speed_rad_s, effort_limit,
+            )
+            if not ok:
+                raise RuntimeError(f"{JOINTS[j_idx]} 扫动中止 · {why}")
+            if guard is not None and guard.muted.any():
+                raise RuntimeError("检测到齿槽补偿错相，停止调参")
+        samples.append((stamp, ref[j_idx], q[j_idx], v, torque))
 
-    t_thread = Thread(target=_sampler, daemon=True)
-    t_thread.start()
-    try:
-        ok = policy.follow_joint_trajectory(
-            waypoints, speed=speed_rad_s, timeout=40.0,
-        )
-    finally:
-        stop_evt.set()
-        t_thread.join(timeout=1.0)
-    return (
-        ok,
-        np.asarray(ts, dtype=float),
-        np.asarray(q_refs, dtype=float),
-        np.asarray(q_meass, dtype=float),
-        np.asarray(dqs, dtype=float),
-        np.asarray(taus, dtype=float),
-        abort_reason[0] if abort_reason else "",
+    ok = policy.follow_joint_trajectory(
+        waypoints, speed=speed_rad_s, timeout=40.0, _on_feedback=sample,
     )
-
-
-def _effective_ripple_scale(item):
-    if isinstance(item, (list, tuple, np.ndarray)):
-        return float(np.mean([float(v) for v in item])) if len(item) else 0.0
-    return float(item)
+    if not ok or not samples:
+        raise RuntimeError(f"{JOINTS[j_idx]} 轨迹未完成或无反馈")
+    t, qr, qm, dq, tau = np.asarray(samples, dtype=float).T
+    return ok, t - t[0], qr, qm, dq, tau, ""
 
 
 def _fmt_rscale_item(item):
@@ -186,9 +157,9 @@ def _fmt_rscale_item(item):
 
 
 def run_stage_2a(policy, cfg, est, q_anchor, selected, preset, *,
-                 fscale_init, rscale_init, rlead_init, dyn_model, dyn_data,
+                 fscale_init, rscale_init, rlead_init, dynamics,
                  record_sweep_fn=_record_sweep, settle_s=0.08, verbose=True):
-    """Execute Stage 2A per-axis two-point cogging lock-in + phase-lead + Coulomb friction check."""
+    """Execute Stage 2A per-axis progressive cogging lock-in + phase-lead + Coulomb friction check."""
     rip_obj = (
         policy._policy.tracking.urdf_ripple
         if policy._policy.tracking is not None and policy._policy.tracking.urdf_ripple is not None
@@ -219,89 +190,62 @@ def run_stage_2a(policy, cfg, est, q_anchor, selected, preset, *,
             for qi in qm_arr:
                 q_vec = q_anchor.copy()
                 q_vec[j_idx] = qi
-                out.append(float(pin.computeGeneralizedGravity(dyn_model, dyn_data, q_vec)[j_idx]))
+                out.append(float(dynamics.gravity(q_vec)[j_idx]))
             return out
 
+        def sweep(speed_deg_s):
+            if settle_s > 0.0:
+                sleep(settle_s)
+            ok, ts, qr, qm, dq, tau, abort = record_sweep_fn(
+                policy, pts, speed_rad_s=radians(speed_deg_s), j_idx=j_idx,
+                effort_limit=spec.effort_limit, monitor_safety=True,
+            )
+            if abort or not ok:
+                raise RuntimeError(f"{JOINTS[j_idx]} 扫动中止 · {abort or '轨迹未完成'}")
+            return ts, qr, qm, dq, tau
+
         if joint_ripple:
-            # Zero both scale and phase lead on j_idx during r=0 and r=1 sweeps for idempotent lock-in.
-            lead_zero = list(ripple_leads)
-            lead_zero[j_idx] = 0.0
-            policy.set_ripple_lead_s(lead_zero)
-
-            r_zero = list(ripple_scales)
-            r_zero[j_idx] = 0.0
-            policy.set_ripple_scale(r_zero)
-            if settle_s > 0.0:
-                sleep(settle_s)
-            _, ts0, qr0, qm0, dq0, tau0, abort0 = record_sweep_fn(
-                policy, pts, speed_rad_s=radians(15.0), j_idx=j_idx,
-                effort_limit=spec.effort_limit, monitor_safety=True,
-            )
-            if abort0:
-                warnings.append(f"{JOINTS[j_idx]} 摩擦扫动触发安全告警: {abort0}")
-
-            r_one = list(ripple_scales)
-            r_one[j_idx] = 1.0
-            policy.set_ripple_scale(r_one)
-            if settle_s > 0.0:
-                sleep(settle_s)
-            _, ts1, qr1, qm1, dq1, tau1, abort1 = record_sweep_fn(
-                policy, pts, speed_rad_s=radians(15.0), j_idx=j_idx,
-                effort_limit=spec.effort_limit, monitor_safety=True,
-            )
-            if abort1:
-                warnings.append(f"{JOINTS[j_idx]} 齿槽校验扫动触发安全告警: {abort1}")
-
-            rfit = analyze_ripple_pair(ts0, qr0, qm0, ts1, qr1, qm1, harms, j_idx)
-            ripple_results[j_idx] = rfit
-            warnings.extend(rfit.warnings)
-            if rfit.valid:
-                ripple_scales[j_idx] = (
-                    list(rfit.recommended_scale)
-                    if isinstance(rfit.recommended_scale, tuple)
-                    else rfit.recommended_scale
-                )
-                ripple_leads[j_idx] = rfit.recommended_lead_s
-                lead_tag = f" lead={rfit.recommended_lead_s * 1000.0:.1f}ms" if rfit.recommended_lead_s > 0.0 else ""
-                r_msg = (
-                    f" · ripple r*={rfit.alpha:+.2f} cos={rfit.corr:+.2f} "
-                    f"({rfit.err0_deg:.3f}°→{rfit.err_opt_deg:.3f}°) -> rscale={_fmt_rscale_item(rfit.recommended_scale)}{lead_tag}"
-                )
+            ripple_leads[j_idx] = ripple_scales[j_idx] = 0.0
             policy.set_ripple_scale(ripple_scales)
             policy.set_ripple_lead_s(ripple_leads)
-            if settle_s > 0.0:
-                sleep(settle_s)
-
-            # Reuse cleaner 15 deg/s sweep for fast friction, then run 6 deg/s with fitted ripple active.
-            if _effective_ripple_scale(ripple_scales[j_idx]) >= 0.5:
-                ts_f, qm_f, dq_f, tau_f = ts1, qm1, dq1, tau1
-            else:
-                ts_f, qm_f, dq_f, tau_f = ts0, qm0, dq0, tau0
-            _, ts_s, _, qm_s, dq_s, tau_s, abort_s = record_sweep_fn(
-                policy, pts, speed_rad_s=radians(6.0), j_idx=j_idx,
-                effort_limit=spec.effort_limit, monitor_safety=True,
-            )
-            if abort_s:
-                warnings.append(f"{JOINTS[j_idx]} 摩擦扫动触发安全告警: {abort_s}")
-            for ts_i, qm_i, dq_i, tau_i in ((ts_s, qm_s, dq_s, tau_s), (ts_f, qm_f, dq_f, tau_f)):
-                g_all.extend(_gravity_vec(qm_i))
-                t_all.extend(ts_i.tolist())
-                q_all.extend(qm_i.tolist())
-                dq_all.extend(dq_i.tolist())
-                tau_all.extend(tau_i.tolist())
-        else:
-            for spd in (6.0, 20.0):
-                _, ts, _, qm, dq, tau, abort = record_sweep_fn(
-                    policy, pts, speed_rad_s=radians(spd), j_idx=j_idx,
-                    effort_limit=spec.effort_limit, monitor_safety=True,
+            baseline = fast = sweep(15.0)
+            for level in (0.25, 0.50, 0.75, 1.00):
+                probe = list(ripple_scales)
+                probe[j_idx] = level
+                if verbose:
+                    print(f"  J{j_idx + 1} 齿槽试探 r={level:.2f}", flush=True)
+                policy.set_ripple_scale(probe)
+                trial = sweep(15.0)
+                rfit = analyze_ripple_pair(
+                    *baseline[:3], *trial[:3], harms, j_idx, probe_scale=level,
                 )
-                if abort:
-                    warnings.append(f"{JOINTS[j_idx]} 摩擦扫动触发安全告警: {abort}")
-                g_all.extend(_gravity_vec(qm))
-                t_all.extend(ts.tolist())
-                q_all.extend(qm.tolist())
-                dq_all.extend(dq.tolist())
-                tau_all.extend(tau.tolist())
+                ripple_results[j_idx] = rfit
+                warnings.extend(rfit.warnings)
+                if not rfit.valid or rfit.corr < 0.25 or rfit.err_opt_deg >= rfit.err0_deg:
+                    warnings.append(f"{JOINTS[j_idx]} 双向响应不足或错相，关闭该轴齿槽补偿")
+                    break
+                scales = rfit.harmonic_scales
+                # A scalar probe excites every slot. Never increase it if any slot is muted.
+                if min(scales) > 0 and max(scales) > level and level < 1.0:
+                    continue
+                bounded = [min(level, value) for value in scales]
+                ripple_scales[j_idx] = bounded[0] if len(set(bounded)) == 1 else bounded
+                ripple_leads[j_idx] = rfit.recommended_lead_s
+                if np.mean(bounded) >= level / 2:
+                    fast = trial
+                break
+            policy.set_ripple_scale(ripple_scales)
+            policy.set_ripple_lead_s(ripple_leads)
+            r_msg = f" · rscale={_fmt_rscale_item(ripple_scales[j_idx])} lead={ripple_leads[j_idx] * 1000:.1f}ms"
+            sweeps = (sweep(6.0), fast)
+        else:
+            sweeps = (sweep(6.0), sweep(20.0))
+        for ts, _, qm, dq, tau in sweeps:
+            g_all.extend(_gravity_vec(qm))
+            t_all.extend(ts)
+            q_all.extend(qm)
+            dq_all.extend(dq)
+            tau_all.extend(tau)
 
         fit = analyze_friction_sweep(
             t_all, q_all, dq_all, tau_all, g_all,
@@ -385,10 +329,29 @@ def _main():
     est = estimate_initial_mit(cfg)
     _print_offline_table(cfg, est)
 
+    selected = sorted(set(j - 1 for j in args.joints))
+    gain_axes = []
+    if not args.skip_gains:
+        for i in selected:
+            joint, estimate = cfg.joints[i], est.joints[i]
+            cur_ok = gain_allowed(joint.kp, joint.kd, estimate)
+            if not estimate.gain_feasible or (args.from_current and not cur_ok):
+                print(f"  J{i + 1} 跳过 2B，保留原增益，未验证其安全性")
+                continue
+            if not cur_ok:
+                print(f"  J{i + 1} 当前增益超出窗口，跳过当前基线，仅从离线估算起步")
+            gain_axes.append(i)
+    print(f"阶段 2B 增益寻优关节 / Gain search: {[i + 1 for i in gain_axes]}")
+
     if args.offline_only:
-        if args.apply and not args.dry_run:
+        if args.apply and not args.dry_run and not args.check_only:
+            if len(gain_axes) != len(selected):
+                raise ValueError("所选关节中有增益未通过检查，未写入离线估算")
+
             update_profile_yaml(
-                target_yaml, kp=est.kp, kd=est.kd,
+                target_yaml,
+                kp=[est.kp[i] if i in gain_axes else j.kp for i, j in enumerate(cfg.joints)],
+                kd=[est.kd[i] if i in gain_axes else j.kd for i, j in enumerate(cfg.joints)],
                 friction_scale=est.friction_scale, rate=est.recommended_rate,
                 backup=not args.no_backup,
             )
@@ -397,7 +360,8 @@ def _main():
 
     preset = ARM_TUNE_PRESETS[cfg.arm]
     q_base = np.deg2rad(preset["base_pose_deg"])
-    selected = sorted(set(j - 1 for j in args.joints))
+    if not args.check_only and args.skip_friction and not gain_axes:
+        raise ValueError("没有可执行的调参步骤，未连接机械臂")
 
     quiet_planner()
     arm = RebotArm(
@@ -415,14 +379,13 @@ def _main():
     print(f"目标配置文件 / Target YAML: {target_yaml}")
     print(f"基准安全姿态 / Base pose: {preset['base_pose_deg']}° · 关节 / Joints: {[j + 1 for j in selected]}")
     if args.check_only:
-        print("离线校验通过 / Offline autotune sweeps verified (collision-free)")
+        print("模型内扫动轨迹碰撞检查通过，不代表增益或实机验证通过")
         return
 
     # Initialize working parameters
     kp_cur = [float(j.kp) for j in cfg.joints]
     kd_cur = [float(j.kd) for j in cfg.joints]
-    kp_work = [kp_cur[i] if (args.from_current or args.skip_gains or i not in selected) else est.kp[i] for i in range(6)]
-    kd_work = [kd_cur[i] if (args.from_current or args.skip_gains or i not in selected) else est.kd[i] for i in range(6)]
+    kp_work, kd_work = kp_cur.copy(), kd_cur.copy()
     if isinstance(cfg.friction_scale, tuple):
         fscale_work = list(cfg.friction_scale)
     else:
@@ -440,8 +403,8 @@ def _main():
         or (policy._policy.urdf_ripple is not None)
     )
 
-    dyn_model = pin.buildModelFromUrdf(str(cfg.gravity_urdf))
-    dyn_data = dyn_model.createData()
+    # Keep the regression workspace separate from the live servo thread.
+    dynamics = CalibratedDynamics(cfg.gravity_urdf)
     all_warnings = list(est.warnings)
     friction_results = {}
     ripple_results = {}
@@ -452,6 +415,12 @@ def _main():
             _run_body()
 
     def _run_body():
+        nonlocal fscale_work, rscale_work, rlead_work
+        if has_ripple and not args.skip_friction:
+            for i in selected:
+                rscale_work[i] = rlead_work[i] = 0.0
+            policy.set_ripple_scale(rscale_work)
+            policy.set_ripple_lead_s(rlead_work)
         print("\n移动到安全调参姿态 / Moving to safe autotune posture...")
         if not _move_to_joint_pose(policy, q_base, speed_deg_s=25.0):
             raise RuntimeError("未能到达安全调参姿态 / Failed to reach base pose")
@@ -459,29 +428,26 @@ def _main():
         q_anchor = policy._policy.reference.copy()
 
         # ---- Stage 2A: Live Friction & Operating-Speed Ripple Scale Verification ----
-        nonlocal fscale_work, rscale_work, rlead_work
         if not args.skip_friction:
             fscale_work, rscale_work, rlead_work, f_res, r_res, w_2a = run_stage_2a(
                 policy, cfg, est, q_anchor, selected, preset,
                 fscale_init=fscale_work, rscale_init=rscale_work, rlead_init=rlead_work,
-                dyn_model=dyn_model, dyn_data=dyn_data,
+                dynamics=dynamics,
             )
             friction_results.update(f_res)
             ripple_results.update(r_res)
             all_warnings.extend(w_2a)
 
         # ---- Stage 2B: Per-Axis Closed-Loop Safe Gain Search ----
-        if not args.skip_gains:
+        if gain_axes:
             slow_deg_s = 8.0 if cfg.arm == "rs" else 6.0
             mode_tag = (
                 f"{args.speed_deg_s:.0f}°/s"
                 if args.single_speed
-                else f"J1–J3 双速 {slow_deg_s:.0f}+{args.speed_deg_s:.0f}°/s / J5 双速 12+28°/s / J4,J6 {args.speed_deg_s:.0f}°/s"
+                else f"中速 {args.speed_deg_s:.0f}°/s，按轴选择速度"
             )
             print(f"\n=== 阶段 2B：真机闭环 MIT 增益自动寻优 / Stage 2B Closed-Loop MIT Search ({mode_tag}) ===")
-            policy.set_mit_gains(kp_work, kd_work)
-            sleep(0.15)
-            for j_idx in selected:
+            for j_idx in gain_axes:
                 joint = cfg.joints[j_idx]
                 spec = MOTOR_SPECS[joint.model]
                 jest = est.joints[j_idx]
@@ -504,6 +470,8 @@ def _main():
                     return kd_v / (2.0 * sqrt(max(kp_v * jest.inertia_eff, 1e-6)))
 
                 def _eval_pair(kp_try, kd_try, baseline=None):
+                    if not gain_allowed(kp_try, kd_try, jest):
+                        raise ValueError(f"{joint.name} 增益超出允许窗口 ({kp_try}, {kd_try})")
                     kp_trial = list(kp_work)
                     kd_trial = list(kd_work)
                     kp_trial[j_idx] = float(kp_try)
@@ -518,12 +486,7 @@ def _main():
                             effort_limit=spec.effort_limit, monitor_safety=True,
                         )
                         if abort or not ok:
-                            policy.set_mit_gains(kp_work, kd_work)
-                            reason = abort or "轨迹未完成"
-                            return evaluate_trial_telemetry(
-                                [], [], [], [], [], jest.lever_m, j_idx, joint.model,
-                                kp=kp_try, kd=kd_try, baseline=baseline,
-                            ), False, reason
+                            raise RuntimeError(f"{joint.name} 扫动中止 · {abort or '轨迹未完成'}")
                         m_i = evaluate_trial_telemetry(
                             ts, qr, qm, dq, tau, jest.lever_m, j_idx, joint.model,
                             kp=kp_try, kd=kd_try, baseline=baseline,
@@ -535,14 +498,17 @@ def _main():
                     m = combine_trial_metrics(sub_metrics, weights=[0.55, 0.45]) if len(sub_metrics) == 2 else sub_metrics[0]
                     return m, m.safe, m.safety_reason
 
-                print(f"\n[J{j_idx + 1}/6 · {joint.model}] 评估当前参数 kp={kp_cur[j_idx]:.1f}, kd={kd_cur[j_idx]:.1f} (ζ={_zeta(kp_cur[j_idx], kd_cur[j_idx]):.2f}) 与起点 kp={kp_work[j_idx]:.1f}, kd={kd_work[j_idx]:.1f} (ζ={_zeta(kp_work[j_idx], kd_work[j_idx]):.2f})...")
-                cur_m, cur_ok, cur_why = _eval_pair(kp_cur[j_idx], kd_cur[j_idx], baseline=None)
+                start = (kp_cur[j_idx], kd_cur[j_idx]) if args.from_current else (jest.kp, jest.kd)
+                print(f"\n[J{j_idx + 1}/6 · {joint.model}] 起点 kp={start[0]:.1f}, kd={start[1]:.1f} (ζ={_zeta(*start):.2f})...")
+                cur_m, cur_ok, cur_why = None, False, "当前增益超出允许窗口"
+                if gain_allowed(kp_cur[j_idx], kd_cur[j_idx], jest):
+                    cur_m, cur_ok, cur_why = _eval_pair(kp_cur[j_idx], kd_cur[j_idx])
                 if cur_ok:
                     print(f"  cur   kp={cur_m.kp:5.1f} kd={cur_m.kd:4.1f} ζ={_zeta(cur_m.kp, cur_m.kd):.2f} | tcp={cur_m.tcp_total_mm:.3f}mm (lo={cur_m.tcp_lo_mm:.3f} mid={cur_m.tcp_mid_mm:.3f} hi={cur_m.tcp_hi_mm:.3f}) err={cur_m.track_rms_deg:.2f}° cost={cur_m.cost:.3f}")
-                if abs(kp_work[j_idx] - kp_cur[j_idx]) < 1e-3 and abs(kd_work[j_idx] - kd_cur[j_idx]) < 1e-3:
+                if start == (kp_cur[j_idx], kd_cur[j_idx]):
                     base_m, base_ok, base_why = cur_m, cur_ok, cur_why
                 else:
-                    base_m, base_ok, base_why = _eval_pair(kp_work[j_idx], kd_work[j_idx], baseline=cur_m if cur_ok else None)
+                    base_m, base_ok, base_why = _eval_pair(*start, baseline=cur_m if cur_ok else None)
                     if base_ok:
                         print(f"  est   kp={base_m.kp:5.1f} kd={base_m.kd:4.1f} ζ={_zeta(base_m.kp, base_m.kd):.2f} | tcp={base_m.tcp_total_mm:.3f}mm (lo={base_m.tcp_lo_mm:.3f} mid={base_m.tcp_mid_mm:.3f} hi={base_m.tcp_hi_mm:.3f}) err={base_m.track_rms_deg:.2f}° cost={base_m.cost:.3f}")
                 if not base_ok and not cur_ok:
@@ -554,6 +520,9 @@ def _main():
 
                 ref_m = cur_m if (cur_ok and (not base_ok or cur_m.cost <= base_m.cost)) else base_m
                 best_m = ref_m
+
+                # Restore this valid baseline on rejection, even if the YAML pair was out of bounds.
+                kp_work[j_idx], kd_work[j_idx] = ref_m.kp, ref_m.kd
 
                 # Phase 1: symmetric coupled (kp, kd) search respecting [min_zeta, max_zeta]
                 kp_lows, kp_highs = plan_kp_candidates(best_m.kp, joint.model, inertia_eff=jest.inertia_eff)
@@ -578,7 +547,7 @@ def _main():
                     else:
                         break
 
-                kp_work[j_idx] = best_m.kp
+                kp_work[j_idx], kd_work[j_idx] = best_m.kp, best_m.kd
                 # Phase 2: pure kd coordinate search inside [min_zeta, max_zeta]
                 kd_lows, kd_highs = plan_kd_candidates(best_m.kd, best_m.kp, jest.inertia_eff, joint.model)
                 for kd_try in kd_lows:
@@ -646,8 +615,8 @@ def _main():
                 print(f"已保留备份 / Backup preserved at: {target_yaml.with_suffix(target_yaml.suffix + '.bak')}")
         print("\n调参完成，正在安全回零 / Auto-tune finished, homing...")
 
-    run_console_session(policy, _run)
+    return run_console_session(policy, _run)
 
 
 if __name__ == "__main__":
-    run_cli(_main)
+    raise SystemExit(run_cli(_main))

@@ -11,11 +11,13 @@ from uuid import uuid4
 from rebot_policyik_sdk import PolicyIK, __version__
 from rebot_policyik_sdk.cli import quiet_planner, run_cli
 from rebot_policyik_sdk.dynamics import CalibratedDynamics
+from rebot_policyik_sdk import kinematics
 from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
 from rebot_policyik_sdk.policy import JOINTS
 from rebot_policyik_sdk.servo_io import DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
 import mujoco
 import numpy as np
+import pinocchio as pin
 from motorbridge import Mode
 
 
@@ -41,6 +43,26 @@ def _calibrated_model(xml, config, payload_kg):
     model = spec.compile()
     if list(rigid.names)[1:] != JOINTS or [model.joint(i).name for i in range(model.njnt)] != JOINTS:
         raise ValueError("Expected six calibrated joints in J1–J6 order")
+    # A pre-STEP fit must be simulated in its original dynamics frames.
+    # This changes only the private, calibrated plant. Check the *entire*
+    # revision pair and retain the original axis/frame checks below.
+    legacy_reference = getattr(kinematics, "legacy_rs_reference", None)
+    if rs and legacy_reference is not None:
+        current = kinematics.arm_model(config.urdf)
+        legacy = legacy_reference(current)
+        if legacy is not None and all(legacy.jointPlacements[i].isApprox(
+                rigid.jointPlacements[i], 1e-9) for i in range(1, 7)):
+            for i, name in enumerate(JOINTS, 1):
+                body = model.body(model.joint(name).bodyid[0])
+                rotation = np.empty(9)
+                mujoco.mju_quat2Mat(rotation, body.quat)
+                original = current.jointPlacements[i]
+                if (not np.allclose(body.pos, original.translation, atol=1e-9, rtol=0)
+                        or not np.allclose(rotation.reshape(3, 3), original.rotation, atol=1e-9, rtol=0)):
+                    raise ValueError(f"Unexpected STEP scene frame at {name}")
+                place = legacy.jointPlacements[i]
+                body.pos[:] = place.translation
+                mujoco.mju_mat2Quat(body.quat, np.ascontiguousarray(place.rotation).ravel())
     for i, name in enumerate(JOINTS):
         joint = model.joint(name)
         body = model.body(joint.bodyid[0])
@@ -138,8 +160,19 @@ class Plant:
         self._step_after_send(i)
 
     def _motor_load(self):
-        if self.ripple is not None:
-            self.data.qfrc_applied[:] = -self.ripple(self.data.qpos)
+        dyn = self.dynamics
+        fused = dyn is not None and dyn.static_fit is not None
+        if self.ripple is None and not fused:
+            return
+        q = self.data.qpos
+        load = self.data.qfrc_applied
+        load[:] = -self.ripple(q) if self.ripple is not None else 0.
+        if fused:
+            # MuJoCo already subtracts the gravity of the dynamic inertias.
+            # Replace only the bare arm's gravity with the independent static
+            # fit (including offsets), leaving velocity terms and payload intact.
+            load += pin.computeGeneralizedGravity(dyn.model, dyn.data, q)
+            load -= dyn.gravity(q)
 
     def _step_after_send(self, i):
         if i == 5:

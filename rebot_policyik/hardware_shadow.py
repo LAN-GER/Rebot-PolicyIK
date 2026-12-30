@@ -74,11 +74,22 @@ def evaluate_capture(live, config, reader, actor, *, j2_zero_tolerance_deg=DEFAU
                    sdk_rehearsal_fault=fault,
                    min_simulated_z_displacement_mm=(min(0., min(r["xyz_displacement_mm"][2] for r in trace))
                                                     if trace else None),
+                   max_simulated_z_displacement_mm=(max(0., max(r["xyz_displacement_mm"][2] for r in trace))
+                                                    if trace else None),
                    final_simulated_tail_max_mm=(max(r["error_mm"] for r in trace[-round(setup["rate"]):])
                                                 if trace and fault is None else None),
                    median_register_sweep_ms=float(np.median([r["read_s"] for r in live])*1000),
                    checks=checks, passed=all(checks.values()))
     return summary, trace
+
+
+def _format_limit_failure(axis, samples):
+    low, high = axis["measured_deg"]
+    allowed_low, allowed_high = axis["allowed_deg"]
+    excess = max(allowed_low - low, high - allowed_high, 0.)
+    return (f"J{axis['joint']} 实测/Measured {low:.6f}…{high:.6f}° · "
+            f"允许/Allowed {allowed_low:.6f}…{allowed_high:.6f}° · "
+            f"越界帧数 {axis['outside_frames']}/{samples} · 最大越界 {excess:.6f}°")
 
 
 def main():
@@ -131,8 +142,16 @@ def main():
         print(json.dumps(summary, ensure_ascii=False))
     else:
         status = "通过/Passed" if summary["passed"] else "失败/Failed"
-        print(f"预检/Preflight {status} · 采样/Samples {len(live)} · 真机指令/Physical setpoints 0")
+        source = "离线回放/Replay" if args.from_capture else "实时只读/Live read-only"
+        print(f"预检/Preflight {status} · {source} · 采样/Samples {len(live)} · 真机指令/Physical setpoints 0")
+        if summary["final_simulated_tail_max_mm"] is not None:
+            print(f"仿真最大上移 {summary['max_simulated_z_displacement_mm']:.3f} mm · "
+                  f"最后一秒最大误差 {summary['final_simulated_tail_max_mm']:.3f} mm")
         failed = [name for name, passed in summary["checks"].items() if not passed]
+        skipped = summary["sdk_rehearsal_fault"] == "measured_joints_outside_limits"
+        if skipped:
+            # Report the initial rejection once. No simulated motion was attempted.
+            failed = [name for name in failed if name != "sdk_rehearsal_complete"]
         if failed:
             labels = {
                 "joints_within_feedback_limits": "关节反馈/Joint limits",
@@ -147,11 +166,10 @@ def main():
             }
             print("未通过/Failed ·", ", ".join(labels[name] for name in failed))
         for axis in summary["outside_joint_details"]:
-            low, high = axis["measured_deg"]
-            allowed_low, allowed_high = axis["allowed_deg"]
-            print(f"J{axis['joint']} 实测/Measured {low:.3f}…{high:.3f}° · "
-                  f"允许/Allowed {allowed_low:.3f}…{allowed_high:.3f}°")
-        if summary["sdk_rehearsal_fault"]:
+            print(_format_limit_failure(axis, len(live)))
+        if skipped:
+            print("起始反馈越界，已跳过 5 mm 仿真 / Lift replay skipped due to joint limits")
+        elif summary["sdk_rehearsal_fault"]:
             print("回放故障/Replay fault ·", short_reason(summary["sdk_rehearsal_fault"]))
         print("报告/Report ·", args.output)
     if not summary["passed"]:

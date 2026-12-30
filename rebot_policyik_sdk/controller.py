@@ -19,6 +19,7 @@ from .motion import (ContinuousTrajectoryMotion, HardwareGeometry, HOME_REST_SPE
                      WAYPOINT_TOLERANCE, make_ei_shaper, make_zvd_shaper)
 from .motion_planner import rotation_error
 from .rs_bus import DMBus, DriveFeedbackFault, RSBus
+from .rs_tracking import RippleTrace
 from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
 
 
@@ -125,6 +126,7 @@ class _MoveTrace:
         self.handoff_samples = deque()
         self.last_path_send = None
         self.max_path_send_gap = 0.
+        self.max_send_pose_age = 0.
         self.reapproaches = 0
         self.started = monotonic()
         self.observe(q, ref, xyz, rotation, velocity, motor_velocity)
@@ -177,6 +179,7 @@ class _MoveTrace:
         result.update(path_feedback_frames=self.path_samples, tracking_limited_frames=self.paced_samples,
                       tracking_limited_frames_by_joint=self.paced_by_axis.copy(),
                       max_path_send_gap_ms=1000 * self.max_path_send_gap,
+                      max_send_pose_age_ms=1000 * self.max_send_pose_age,
                       reapproaches=self.reapproaches)
         if target_rotation is not None:
             result["rotation_error_deg"] = float(np.rad2deg(np.linalg.norm(rotation_error(target_rotation, self.rotation))))
@@ -364,9 +367,11 @@ class PolicyIK:
                                                             initial_contact_pairs=folded_contacts)
                 self._gravity = self._compute_gravity(q)
                 torque = self._gravity
+                trace = RippleTrace() if self._bus.recording_torque else None
                 if self._policy.tracking is not None and not self._geometry.hand_guiding:
-                    torque = self._policy.tracking_torque(q, self._policy.reference, np.zeros(6), np.zeros(6))
-                self._bus.send(self._policy.reference, torque, stamp)
+                    torque = self._policy.tracking_torque(q, self._policy.reference, np.zeros(6), np.zeros(6),
+                                                          ripple_trace=trace)
+                self._bus.send(self._policy.reference, torque, stamp, ripple_trace=trace)
             if folded_start:
                 stamp, q = self._finish_folded_start(readers, stamp, q, folded_contacts, j3_lead)
         self._previous_q, self._stamp = q, stamp
@@ -858,7 +863,7 @@ class PolicyIK:
                         self._move_trace = None
                 diagnostics.update(trace.report(goal, resolved_rotation))
 
-    def follow_joint_trajectory(self, waypoints, *, speed=None, timeout=None, diagnostics=None):
+    def follow_joint_trajectory(self, waypoints, *, speed=None, timeout=None, diagnostics=None, _on_feedback=None):
         """Stream a continuous, collision-verified 6-joint spline without stopping at interior knots."""
         if not self._request.acquire(blocking=False):
             raise RuntimeError("A move is already active")
@@ -869,7 +874,7 @@ class PolicyIK:
                     raise MotionRejected("请先停止拖动 / End hand guiding before moving")
                 session = self._session
             try:
-                return self._execute_trajectory(waypoints, speed, timeout, diagnostics, session)
+                return self._execute_trajectory(waypoints, speed, timeout, diagnostics, session, _on_feedback)
             except ControlFault:
                 raise
             except Exception as exc:
@@ -883,7 +888,7 @@ class PolicyIK:
         finally:
             self._request.release()
 
-    def _execute_trajectory(self, waypoints, speed, timeout, diagnostics, session):
+    def _execute_trajectory(self, waypoints, speed, timeout, diagnostics, session, on_feedback):
         if diagnostics is not None:
             if not isinstance(diagnostics, dict):
                 raise TypeError("diagnostics must be a dict")
@@ -935,6 +940,7 @@ class PolicyIK:
             motion = ContinuousTrajectoryMotion(
                 self._geometry, self._policy, knots, use_speed, goal, rotation,
                 input_shaper=traj_shaper, min_ramp_s=traj_min_ramp)
+            motion.on_feedback = on_feedback
             use_timeout = motion.timeout if timeout is None else float(timeout)
             if not np.isfinite(use_timeout) or use_timeout <= 0:
                 raise ValueError("timeout must be positive")
@@ -1359,6 +1365,12 @@ class PolicyIK:
                 self._changed.notify_all()
                 return
             motion = self._motion
+            # Calibration callbacks only collect samples or raise. Run in the
+            # servo loop so _try_advance enters verified hold on the same tick.
+            if not sending and getattr(motion, "on_feedback", None) is not None:
+                velocity = self._velocity if self._motor_velocity is None else self._motor_velocity
+                motion.on_feedback(stamp, self._policy.reference, self._previous_q, velocity,
+                                   self._bus.torques, self._gravity)
         # Walk the checked joint-space edge at the MIT send rate. Arrival,
         # transfer to the next waypoint and policy inference require new feedback.
         if motion.traversing and not sending and motion.goal is not None:
@@ -1417,6 +1429,7 @@ class PolicyIK:
         self._try_advance(step_dt, now, sending=True)
         if self._hold_epoch == epoch:  # Entering hold already sent its verified reference.
             friction = damping = None
+            trace = RippleTrace() if self._bus.recording_torque else None
             tracking = not self._geometry.hand_guiding and self._hold_reason is None
             if tracking:
                 velocity, acceleration = self._tracking_derivatives()
@@ -1439,7 +1452,8 @@ class PolicyIK:
                     velocity, acceleration=fric_acc, stribeck_boost=rs_strib)
                 tau = self._policy.tracking_torque(q_ff, self._policy.reference, velocity, acceleration,
                                                    ripple_q=q_rotor, ripple_velocity=rip_vel,
-                                                   friction_acceleration=fric_acc, stribeck_boost=rs_strib)
+                                                   friction_acceleration=fric_acc, stribeck_boost=rs_strib,
+                                                   ripple_trace=trace)
                 # RobStride rs-00 MIT protocol clamps wire kd to 5.0 Nm*s/rad; apply any configured
                 # rs-00 kd > 5.0 as 250 Hz low-pass smoothed host-side viscous damping (cutting drive
                 # velocity-quantization chatter while supporting higher wrist kp against stick-slip).
@@ -1457,8 +1471,11 @@ class PolicyIK:
                         v_ref_rs = velocity if smooth_ff else np.zeros(6)
                         damping = np.clip(rs_kd_extra * (v_ref_rs - self._rs_vel_lpf), -2.5, 2.5)
                         limits = self._policy.model.effortLimit[:6]
-                        tau = np.clip(tau + damping, -limits, limits)
-                self._bus.send(self._policy.reference, tau, self._stamp, velocity=vel_ff)
+                        before = tau + damping
+                        tau = np.clip(before, -limits, limits)
+                        if trace is not None:
+                            trace.apply_limits(before, tau, limits)
+                self._bus.send(self._policy.reference, tau, self._stamp, velocity=vel_ff, ripple_trace=trace)
             elif self._guide_origin is None:
                 tau = self._gravity
                 if tracking:
@@ -1502,7 +1519,7 @@ class PolicyIK:
                                + np.asarray(self.hardware_config.ripple_lead_s, dtype=float)) if smooth_ff else 0.
                         q_rotor = self._previous_q + velocity * age
                         tau = tau + self._policy.urdf_ripple_torque(
-                            q_rotor, velocity=(velocity if smooth_ff else None))
+                            q_rotor, velocity=(velocity if smooth_ff else None), ripple_trace=trace)
                     # Damiao MIT firmware clamps wire kd to 5.0 Nm*s/rad; apply any configured kd > 5.0
                     # as 200 Hz low-pass smoothed host-side viscous damping plus gentle static-friction integral.
                     if self.hardware_config.arm == "dm":
@@ -1518,9 +1535,12 @@ class PolicyIK:
                                 v_ref = velocity if smooth_ff else np.zeros(6)
                                 damping = np.clip(kd_extra * (v_ref - self._dm_vel_lpf), -4.0, 4.0)
                                 tau = tau + damping
-                    tau = np.clip(tau, -limits, limits)
+                    before = tau
+                    tau = np.clip(before, -limits, limits)
+                    if trace is not None:
+                        trace.apply_limits(before, tau, limits)
                 self._bus.send(self._policy.reference, tau, self._stamp,
-                               velocity=vel_ff if tracking and smooth_ff else None)
+                               velocity=vel_ff if tracking and smooth_ff else None, ripple_trace=trace)
             else:
                 self._bus.send(self._policy.reference, self._gravity, self._stamp,
                                guide_blend=self._guide_blend)
@@ -1529,7 +1549,10 @@ class PolicyIK:
                 self._move_trace.record_send(monotonic(), self._policy.reference, self._previous_q,
                                              vel_ff, tau, friction, damping)
         if self._move_trace is not None and not self._closing:
-            self._move_trace.path_send(monotonic(), self._motion, read_due)
+            # Include the planning interval, when there is no active motion yet.
+            sent = monotonic()
+            self._move_trace.max_send_pose_age = max(self._move_trace.max_send_pose_age, sent - self._stamp)
+            self._move_trace.path_send(sent, self._motion, read_due)
         return now
 
     def _observe_trace(self):
@@ -1541,7 +1564,8 @@ class PolicyIK:
         if self._guide_origin is not None:
             return GUIDE_DT
         motion = self._home if self._home is not None else (self._motion if self._goal is not None else None)
-        if motion is not None:
+        # The request lock also covers IK, collision checks and spline setup.
+        if motion is not None or self._request.locked():
             return PATH_FEEDBACK_DT
         return CONTROL_DT
 
@@ -1549,12 +1573,15 @@ class PolicyIK:
         try:
             # Only report ready on streamed feedback newer than the register handoff.
             send_period = 1 / self._bus.rate
-            handoff = next_read = next_send = last_send = monotonic()
+            handoff = last_read = next_read = next_send = last_send = monotonic()
             while not self._stop.is_set():
-                tick = monotonic()
                 with self._changed:
                     if self._stop.is_set():
                         break
+                    tick = monotonic()
+                    # Shorten a pending idle interval when planning starts.
+                    # Never postpone a scheduled read or change a sample timestamp.
+                    next_read = min(next_read, last_read + self._feedback_dt())
                     epoch = self._hold_epoch
                     read_due = tick >= next_read
                     send_first = (read_due and self._ready and not self._closing
@@ -1581,6 +1608,7 @@ class PolicyIK:
                         next_read = tick
                         read_due = True
                     if read_due and self._ready:
+                        last_read = tick
                         step_dt = self._feedback_dt()
                         next_read += step_dt
                         if next_read <= tick:

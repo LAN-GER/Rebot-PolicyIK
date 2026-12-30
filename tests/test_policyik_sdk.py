@@ -78,6 +78,27 @@ class PolicyIKTest(TestCase):
         except RuntimeError:
             pass
 
+    def test_sweep_guard_interrupts_active_trajectory_and_holds(self):
+        self.ctrl.start()
+        start = self.ctrl._policy.reference.copy()
+        points = np.linspace(start, start + [.05, 0., 0., 0., 0., 0.], 24)
+        feedback = []
+
+        def guard(stamp, ref, q, vel, tau, gravity):
+            feedback.append(stamp)
+            if len(feedback) == 3:
+                raise RuntimeError("sweep limit")
+
+        with self.assertRaisesRegex(MotionRejected, "sweep limit"):
+            self.ctrl.follow_joint_trajectory(points, speed=.1, timeout=3., _on_feedback=guard)
+        self.assertEqual(len(feedback), 3)
+        self.assertTrue(np.all(np.diff(feedback) > 0))
+        self.assertEqual(self.ctrl._hold_reason, "sweep limit")
+        self.assertIsNone(self.ctrl._motion)
+        self.assertIsNone(self.ctrl._goal)
+        self.assertTrue(self.ctrl._running)
+        self.assertFalse(any(m.disabled for m in self.motors))
+
     def test_two_targets_and_timeout(self):
         self.ctrl = PolicyIK(config_path="rebotarm_rs.yaml", max_joint_speed=np.deg2rad(15.), max_home_speed=np.deg2rad(15.))
         self.ctrl._bus.channel = f"memory-{uuid4().hex}"

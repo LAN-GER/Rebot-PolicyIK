@@ -361,7 +361,7 @@ class MITAutoTuneTests(unittest.TestCase):
         import importlib.util
         from unittest.mock import patch
         from uuid import uuid4
-        import pinocchio as pin
+        from rebot_policyik_sdk.dynamics import CalibratedDynamics
         from rebot_policyik.sdk_shadow_plant import Plant
         from rebot_policyik_sdk.controller import PolicyIK
         from rebot_policyik_sdk.rs_tracking import load_urdf_ripple
@@ -381,8 +381,7 @@ class MITAutoTuneTests(unittest.TestCase):
         true_rip = load_urdf_ripple(rs_cfg.gravity_urdf, ripple_scale=[1.0, 1.0, 0.65, 1.0, 1.0, 1.0])
         plant.ripple = true_rip.torque
 
-        dyn_model = pin.buildModelFromUrdf(str(rs_cfg.gravity_urdf))
-        dyn_data = dyn_model.createData()
+        dynamics = CalibratedDynamics(rs_cfg.gravity_urdf)
         preset = dict(
             base_pose_deg=[0.0, 45.0, 60.0, 0.0, 0.0, 0.0],
             friction_amp_deg=[12.0, 12.0, 14.0, 12.0, 12.0, 12.0],
@@ -411,17 +410,14 @@ class MITAutoTuneTests(unittest.TestCase):
                     fscale_init=[0.4, 0.5, 0.9, 0.8, 0.65, 0.4],
                     rscale_init=[0.8, 0.65, 1.0, 1.0, 0.85, 1.0],
                     rlead_init=[0.0] * 6,
-                    dyn_model=dyn_model, dyn_data=dyn_data,
+                    dynamics=dynamics,
                     settle_s=0.0, verbose=False,
                 )
-                # Verify exact Stage 2A order: r=0 -> r=1 -> apply fitted rscale -> slow friction -> final apply.
-                self.assertGreaterEqual(len(scale_history), 3)
-                self.assertEqual(scale_history[0], 0.0)
-                self.assertEqual(scale_history[1], 1.0)
+                self.assertEqual(scale_history[:4], [0.0, 0.25, 0.50, 0.75])
                 self.assertIn(2, r_res)
                 self.assertTrue(r_res[2].valid)
                 self.assertAlmostEqual(float(rscales[2]), 0.65, delta=0.10)
-                self.assertEqual(scale_history[2], rscales[2])
+                self.assertEqual(scale_history[-1], rscales[2])
                 self.assertIn(2, f_res)
                 self.assertTrue(f_res[2].valid)
                 self.assertGreater(fscales[2], 0.0)

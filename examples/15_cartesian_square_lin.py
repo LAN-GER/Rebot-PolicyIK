@@ -1,19 +1,143 @@
 """B601 笛卡尔直线（lin）正面（YZ）与基座面（XY）画正方形示例 / Draw front (YZ) and base (XY) squares with Cartesian lin."""
 
+import csv
+from bisect import bisect_right
+from contextlib import contextmanager, nullcontext
 from math import isfinite, radians
+from pathlib import Path
+from threading import Event, Thread
+from time import monotonic
+
 import numpy as np
 import pinocchio as pin
 
 from rebot_policyik_sdk.actuator import RebotArm
 from rebot_policyik_sdk.cli import CommandParser, quiet_planner, run_cli
 from rebot_policyik_sdk.console import print_device, run_console_session, short_reason
-from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, load_config
+from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG, MAX_RIPPLE_LEAD_S, load_config
 from rebot_policyik_sdk.servo_io import FINE_SPEED_DEG_S, add_zero_tolerance_arguments
 
 
 MAX_JOINT_SPEED_DEG_S = 90.
 DEFAULT_SPEED_DEG_S = 40.
 HOME_SPEED_DEG_S = 45.
+COMMAND_FIELDS = ("tau_cmd", "tau_ripple", "tau_ripple_140", "tau_ripple_240", "ripple_guard", "tau_limited")
+
+
+def _configure_wrist_240(policy, mode, overrides=None):
+    """Apply per-order settings only to this arm instance before enabling any joint."""
+    if mode is None and not overrides:
+        return
+    overrides = overrides or {}
+    tracking = policy._policy.tracking
+    ripple = tracking.urdf_ripple if tracking is not None else policy._policy.urdf_ripple
+    requested = (4, 5) if mode is not None else overrides.keys()
+    for j in requested:
+        if ripple is None or not ripple.harmonic_scale(j, 240):
+            raise ValueError(f"需要 J{j+1} 已配置有效的 240 阶补偿 / "
+                             f"J{j+1} needs an active 240th harmonic in the profile")
+    leads = np.broadcast_to(policy.hardware_config.ripple_lead_s, (6,))
+    summary = []
+    for j in (4, 5):
+        scale, lead_ms = overrides.get(j, (None, None))
+        axis_lead = float(leads[j])
+        if mode == "off":
+            ripple.mute_harmonic(j, 240)
+        elif j in overrides:
+            ripple.override_harmonic(j, 240, scale=scale, axis_lead_s=axis_lead,
+                                     lead_s=None if lead_ms is None else lead_ms / 1000.)
+        lead_ms = axis_lead * 1000. if lead_ms is None else lead_ms
+        summary.append(f"J{j+1} [140={ripple.harmonic_scale(j, 140) or 0.:g}/{axis_lead*1000:g}ms, "
+                       f"240={ripple.harmonic_scale(j, 240) or 0.:g}/{lead_ms:g}ms]")
+    state = "custom" if overrides else mode
+    print(f"腕部波纹比例/提前量 · Wrist ripple scale/lead · 240={state} · " + " · ".join(summary), flush=True)
+
+
+def _reference_at(history, stamp, origin):
+    """Last successful command at feedback time. Interpolate only the angle."""
+    right = bisect_right(history, (stamp, np.inf))
+    if not right:
+        return (np.nan,) * (3 + len(COMMAND_FIELDS))
+    sent, position, *command = history[right - 1]
+    if stamp == sent:
+        interpolated = position
+    elif right == len(history):
+        interpolated = np.nan  # No later command yet. Never extrapolate.
+    else:
+        after, target = history[right][:2]
+        interpolated = position + (target - position) * ((stamp - sent) / (after - sent))
+    return sent - origin, position, interpolated, *command
+
+
+@contextmanager
+def _record_csv(policy, stream, history):
+    """Record fresh feedback snapshots. Keep the original 56 columns first."""
+    if stream is None:
+        yield lambda label: None
+        return
+
+    writer = csv.writer(stream)
+    fields = ("q_ref", "q_meas", "dq", "tau", "t_feedback_s", "feedback_seq",
+              "t_ref_s", "q_ref_sync", "q_ref_interp", *COMMAND_FIELDS)
+    writer.writerow(["t_s", "step", *(f"{field}_{i}" for field in fields for i in range(1, 7))])
+    stop = Event()
+    step = None
+    count = 0
+    bus = policy._bus
+    with policy._changed:
+        start = monotonic()
+        initial = bus.sequences.copy() if bus.sequences is not None else None
+
+    def set_step(label):
+        nonlocal step
+        with policy._changed:
+            step = label
+
+    def sample():
+        nonlocal count
+        previous = initial
+        pending = None
+
+        def fresh():
+            return (step is not None and policy._ready and bus.sequences is not None
+                    and bus.sequences != previous)
+
+        try:
+            finished = False
+            while not finished or pending is not None:
+                with policy._changed:
+                    policy._changed.wait_for(lambda: stop.is_set() or fresh())
+                    # Delay writing by one feedback tick so a later send can bracket the sample.
+                    row, pending = pending, None
+                    if row is not None:
+                        stamp, label, ref, measured, velocity, torque, times, seq = row
+                        aligned = [_reference_at(axis, ts, start) for axis, ts in zip(history, times)]
+                    if not finished and fresh():
+                        previous = bus.sequences.copy()
+                        speed = policy._velocity if policy._motor_velocity is None else policy._motor_velocity
+                        pending = (monotonic() - start, step, policy._policy.reference.copy(),
+                                   policy._previous_q.copy(), speed.copy(), bus.torques.copy(),
+                                   policy._axis_stamps.copy(), previous)
+                    finished = stop.is_set()
+                if row is not None:
+                    writer.writerow((stamp, label, *ref, *measured, *velocity, *torque,
+                                     *(times - start), *seq, *(value for col in zip(*aligned) for value in col)))
+                    count += 1
+                    if count % 100 == 0:
+                        stream.flush()
+        except Exception as exc:
+            print(f"日志采集中断 / CSV logging stopped · {short_reason(exc)}", flush=True)
+
+    thread = Thread(target=sample, name="square-csv-logger", daemon=True)
+    thread.start()
+    try:
+        yield set_step
+    finally:
+        with policy._changed:
+            stop.set()
+            policy._changed.notify_all()
+        thread.join(timeout=1.)  # A slow disk must not indefinitely delay policy.__exit__.
+        print(f"遥测日志 / Telemetry CSV: {stream.name} ({count} samples)", flush=True)
 
 
 def _square_vertices(plane: str, center: tuple[float, float, float], side: float) -> list[tuple[float, float, float]]:
@@ -42,7 +166,7 @@ def _square_vertices(plane: str, center: tuple[float, float, float], side: float
 
 def _check_offline(arm, planes, front_center, base_center, side, front_rpy_rad, base_rpy_rad, tolerance):
     geom = arm.policy._geometry
-    q_cur = np.zeros(6)
+    q_cur = np.deg2rad(arm.policy.hardware_config.home_deg)
     for plane in planes:
         center = front_center if plane == "front" else base_center
         rpy_rad = front_rpy_rad if plane == "front" else base_rpy_rad
@@ -102,8 +226,31 @@ def main(argv=None):
                         help=f"每轴路径速度上限 / Joint speed limit (°/s, default: YAML or {DEFAULT_SPEED_DEG_S:g})")
     parser.add_argument("--timeout", type=float, default=25.0, help="单段超时时间 (s) / Per-segment timeout (s)")
     parser.add_argument("--check-only", action="store_true", help="仅离线校验直线轨迹与碰撞 / Verify offline")
+    parser.add_argument("--wrist-240", choices=("on", "off"),
+                        help="仅切换 J5/J6 的 240 阶波纹，on 可单独调参，off 置零，140 阶不变 / "
+                             "Use profile gains or mute only J5/J6 order 240 for this run")
+    for joint in (5, 6):
+        parser.add_argument(f"--j{joint}-240-scale", type=float, metavar="GAIN",
+                            help=f"J{joint} 240 阶绝对幅值比例 0–1，默认沿用配置 / Absolute URDF gain before roll-off")
+        parser.add_argument(f"--j{joint}-240-lead-ms", type=float, metavar="MS",
+                            help=f"J{joint} 240 阶绝对提前量 0–{MAX_RIPPLE_LEAD_S*1000:g} ms，默认沿用配置 / "
+                                 "Replace the profile lead for this order only")
+    parser.add_argument("--log-csv", type=Path, metavar="PATH",
+                        help="按反馈帧记录六轴同步遥测、下发力矩及波纹分量 / Log aligned feedback, MIT torque and ripple")
     add_zero_tolerance_arguments(parser)
     args = parser.parse_args(argv)
+    overrides = {}
+    for joint in (5, 6):
+        scale = getattr(args, f"j{joint}_240_scale")
+        lead_ms = getattr(args, f"j{joint}_240_lead_ms")
+        if scale is not None and not 0. <= scale <= 1.:
+            parser.error(f"--j{joint}-240-scale 有效范围 / Range: 0–1")
+        if lead_ms is not None and not 0. <= lead_ms <= MAX_RIPPLE_LEAD_S * 1000.:
+            parser.error(f"--j{joint}-240-lead-ms 有效范围 / Range: 0–{MAX_RIPPLE_LEAD_S*1000:g} ms")
+        if scale is not None or lead_ms is not None:
+            overrides[joint - 1] = (scale, lead_ms)
+    if overrides and args.wrist_240 == "off":
+        parser.error("--wrist-240 off 不能同时设置单轴 240 阶参数 / Cannot tune disabled wrist harmonics")
     quiet_planner()
 
     numerics = (args.side, *args.front_center, *args.base_center,
@@ -124,6 +271,7 @@ def main(argv=None):
                    j2_zero_tolerance_deg=args.j2_zero_tolerance_deg,
                    j3_zero_tolerance_deg=args.j3_zero_tolerance_deg)
     print_device(arm.policy)
+    _configure_wrist_240(arm.policy, args.wrist_240, overrides)
     print(f"平面/Planes={args.planes} · 边长/Side={args.side*1000:.0f} mm · "
           f"正面RPY={args.front_rpy_deg}° · 基座面RPY={args.base_rpy_deg}° · "
           f"速度/Speed={args.max_joint_speed_deg_s:g}°/s · refine={not args.no_refine}", flush=True)
@@ -136,7 +284,14 @@ def main(argv=None):
     policy = arm.policy
 
     def run():
-        with policy:
+        # Open the output before starting the arm, and stop sampling before the return home.
+        output = nullcontext()
+        trace = nullcontext()
+        if args.log_csv is not None:
+            trace = policy._bus.record_sent_references(include_torque=True)
+            args.log_csv.parent.mkdir(parents=True, exist_ok=True)
+            output = args.log_csv.open("w", newline="", encoding="utf-8")
+        with output as stream, trace as history, policy, _record_csv(policy, stream, history) as set_step:
             round_idx = 0
             while args.cycles == 0 or round_idx < args.cycles:
                 round_idx += 1
@@ -152,6 +307,7 @@ def main(argv=None):
 
                     # 单平面连画从第 2 轮起已在闭合起点上，直接续画；首轮或切换平面时先 move_to_pose 到首顶点
                     if round_idx == 1 or len(args.planes) > 1:
+                        set_step(f"{plane.upper()}_START (c{round_idx})")
                         diag = {}
                         err = None
                         try:
@@ -164,6 +320,8 @@ def main(argv=None):
                             raise RuntimeError(f"{plane} 起点移动失败: {err or 'timeout'}")
 
                     for idx, target in enumerate(verts[1:], start=1):
+                        label = f"{plane.upper()}_E{idx} (c{round_idx})"
+                        set_step(label)
                         diag = {}
                         err = None
                         try:
@@ -176,7 +334,7 @@ def main(argv=None):
                             )
                         except Exception as exc:
                             ok, err = False, str(exc)
-                        _print_edge(f"{plane.upper()}_E{idx} (c{round_idx})", ok, err, diag)
+                        _print_edge(label, ok, err, diag)
                         if not ok:
                             raise RuntimeError(f"{plane} 边 {idx} 失败: {err or 'timeout'}")
             print("\n正方形绘制完成，正在回零 / Square demo finished, homing...", flush=True)
@@ -185,4 +343,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    run_cli(main)
+    raise SystemExit(run_cli(main))
