@@ -22,13 +22,14 @@ main = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/15_car
 class SquarePreflightTests(TestCase):
     def test_dm_starts_at_profile_home_and_checks_all_four_edges(self):
         cfg = load_config("rebotarm_dm.yaml")
-        geom = Mock()
+        geom = Mock(home=np.deg2rad(cfg.home_deg))
         q = np.zeros(6)
         geom.plan.return_value = (None, q)
         geom.plan_linear.return_value = ([q, q], q, None)
         arm = SimpleNamespace(policy=SimpleNamespace(hardware_config=cfg, _geometry=geom))
         main.__globals__["_check_offline"](arm, ["front"], (.3, 0., .36), None, .16, q[:3], None, .002)
         np.testing.assert_allclose(geom.plan.call_args.args[0], np.deg2rad(cfg.home_deg))
+        self.assertFalse(np.shares_memory(geom.plan.call_args.args[0], geom.home))
         self.assertEqual(geom.plan_linear.call_count, 4)
 
 

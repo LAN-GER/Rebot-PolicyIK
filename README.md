@@ -334,7 +334,8 @@ rebot-PolicyIK/
 │   └── assets/                 # README 使用的仿真与评估动图
 ├── tests/                      # 离线单元测试与回归验证套件（硬件 SDK + 仿真）
 ├── tools/                      # 离线碰撞 MJCF 构建与可选末端 IMU 诊断工具
-│   ├── build_dm_model.py       # 从 DM URDF/网格生成共享训练与规划 MJCF
+│   ├── build_dm_model.py       # 从 DM URDF 和网格分别生成动态仿真与规划 MJCF
+│   ├── sync_rs_scene.py        # 同步 RS 夹爪、关节与外观并重建 SDK 碰撞模型
 │   ├── build_sdk_collision.py  # 从 RS 网格生成带夹爪包络的 SDK 独立碰撞 MJCF
 │   └── imu_vibration_diag.py   # 可选末端 IMU（H30MINI/N300PRO）离线模态标定、全场景体检与 A/B 出图工具
 ├── compare-ik.sh               # 一键启动 Pinocchio 与 PolicyIK 实时对比脚本

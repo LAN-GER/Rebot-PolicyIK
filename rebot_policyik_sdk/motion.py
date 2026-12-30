@@ -133,9 +133,8 @@ class HardwareGeometry:
             return frozenset()
         reason = "Measured pose or holding reference violates the collision model"
         # The guard stops at the rejected sample. A padded contact can still have a positive gap.
-        if self.guard.in_bounds(reference) and self.guard.probe.ncon:
+        if self.guard.in_bounds(reference) and (contacts := list(self.guard.blocking_contacts())):
             model = self.guard.model
-            contacts = self.guard.probe.contact
             blocked = [c for c in contacts if frozenset(model.geom_bodyid[c.geom]) not in initial_contact_pairs]
             contact = min(blocked or contacts, key=lambda c: c.dist)
             a, b = (model.body(model.geom_bodyid[i]).name for i in contact.geom)
@@ -186,7 +185,15 @@ class HardwareGeometry:
         else:
             arc = np.linspace(0., 1., len(pts))
         spline = CubicSpline(arc, pts, axis=0, bc_type="not-a-knot")
-        # Check knots and dense interior samples with full edge_valid between consecutive samples
+        # A spline can dip past a joint stop between two valid samples.
+        # Check its coordinate extrema analytically, including the knots.
+        if np.any(pts < planner.low) or np.any(pts > planner.high):
+            return False
+        roots = np.concatenate(spline.derivative().roots(extrapolate=False))
+        interior = roots[(roots > 0.) & (roots < 1.)]  # excludes flat-interval NaNs
+        if interior.size and not planner.in_bounds(spline(interior)):
+            return False
+        # Check dense interior samples with full edge_valid between consecutive samples
         # so every EDGE_RESOLUTION substep along the curved spline is collision-verified.
         samples = max(60, len(pts) * 2, min(400, int(np.ceil(total / (3. * EDGE_RESOLUTION))) + 1))
         grid = np.linspace(0., 1., samples)
@@ -212,8 +219,10 @@ class HardwareGeometry:
         with self.plan_lock:
             planner = self.planner
             planner.sync()
-            for blend_frac in (0.30, 0.16, 0.08):
-                knots = _build_corner_blend_knots(filtered, blend_frac)
+            # A short last edge towards a joint stop may need more anchors
+            # to keep the preceding corner from bending the endpoint tangent.
+            for blend_frac, terminal_steps in ((.30, 1), (.16, 1), (.08, 1), (.16, 6)):
+                knots = _build_corner_blend_knots(filtered, blend_frac, terminal_steps)
                 if self._verify_spline_locked(planner, knots, parameterization="chord"):
                     return knots
         return None
@@ -884,7 +893,7 @@ def _scurve(tau, ramp):
     return 1. - vc * r * H, vc * h, -(vc / r) * dh
 
 
-def _build_corner_blend_knots(pts, blend_frac):
+def _build_corner_blend_knots(pts, blend_frac, terminal_steps=1):
     """Build C2-friendly anchor knots along a multi-segment polyline with rounded corners."""
     n = len(pts)
     knots = [pts[0]]
@@ -897,6 +906,8 @@ def _build_corner_blend_knots(pts, blend_frac):
         span = max(0., b - a)
         # Keep long straight edges straight by anchoring every ~0.25 rad.
         substeps = max(1, int(np.ceil(span * edge_len / 0.25)))
+        if i == n - 2:
+            substeps = max(substeps, terminal_steps)
         for k in range(substeps + 1):
             t = a + span * (k / substeps)
             q = p0 + t * edge
@@ -1048,7 +1059,9 @@ class JointTrajectorySegment:
         if t >= self._nominal_duration:
             return self.target
         s, _, _ = _scurve(t / self._nominal_duration, self.ramp)
-        return np.asarray(self.spline(s), dtype=float)
+        # The S-curve can round to 1 before the last tick. Evaluating the
+        # final cubic there can put a zero target a few ulps below its stop.
+        return self.target if s >= 1. else np.asarray(self.spline(s), dtype=float)
 
     def _nominal_vel_acc(self, t, rate_scale=1.0):
         if t <= 0. or t >= self._nominal_duration:
@@ -1089,8 +1102,7 @@ class JointTrajectorySegment:
         if self.spline is None or self.elapsed >= self.duration:
             self.reference = self.target.copy()
         elif self._shaper is None:
-            s, _, _ = _scurve(self.elapsed / self._nominal_duration, self.ramp)
-            self.reference = np.asarray(self.spline(s), dtype=float)
+            self.reference = self._nominal_q(self.elapsed)
         else:
             q_sh = np.zeros(6)
             for amp, delay in zip(*self._shaper):

@@ -166,7 +166,8 @@ def _square_vertices(plane: str, center: tuple[float, float, float], side: float
 
 def _check_offline(arm, planes, front_center, base_center, side, front_rpy_rad, base_rpy_rad, tolerance):
     geom = arm.policy._geometry
-    q_cur = np.deg2rad(arm.policy.hardware_config.home_deg)
+    # DM's all-zero folded pose is not its configured parking pose.
+    q_cur = geom.home.copy()
     for plane in planes:
         center = front_center if plane == "front" else base_center
         rpy_rad = front_rpy_rad if plane == "front" else base_rpy_rad
@@ -339,7 +340,7 @@ def main(argv=None):
                             raise RuntimeError(f"{plane} 边 {idx} 失败: {err or 'timeout'}")
             print("\n正方形绘制完成，正在回零 / Square demo finished, homing...", flush=True)
 
-    run_console_session(policy, run)
+    return run_console_session(policy, run)
 
 
 if __name__ == "__main__":

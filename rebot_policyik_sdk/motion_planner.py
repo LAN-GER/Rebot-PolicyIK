@@ -1,4 +1,4 @@
-"""RRT-Connect planning for the six RS hinges using the supplied collision geometry."""
+"""RRT-Connect planning for the six arm hinges using the supplied collision geometry."""
 
 from copy import copy
 
@@ -11,6 +11,54 @@ EDGE_RESOLUTION = np.deg2rad(.5)
 GEOM_PADDING = .00075  # metres per collision geom, in the planning model only
 # Scale radians into metres when solving a combined position/orientation task.
 ROTATION_WEIGHT = .10
+
+
+def _dm_wrist_tangencies(model):
+    """Identify only hulls tangent at the nominal DM wrist clearance."""
+    if not model.names.startswith(b"B601-DM\0"):
+        return frozenset()
+    # At exact right angles, J5 rotates about link4's Y axis and J6 is
+    # perpendicular to it. Thus every J6 vertex stays at least 40 mm minus
+    # its radial distance beyond the J5 mounting plane, for *all* angles.
+    try:
+        wrist = [model.body(f"link{i}") for i in (4, 5, 6)]
+    except KeyError:
+        return frozenset()
+    for parent, body, axis in zip(wrist[:-1], wrist[1:], ([-1, 0, 0], [0, 1, 0])):
+        if body.parentid[0] != parent.id or body.jntnum[0] != 1:
+            return frozenset()
+        joint = model.joint(body.jntadr[0])
+        quat = np.empty(4)
+        mujoco.mju_axisAngle2Quat(quat, np.array(axis, dtype=float), np.pi / 2)
+        if (joint.type[0] != mujoco.mjtJoint.mjJNT_HINGE or joint.pos.any()
+                or not np.array_equal(joint.axis, [0., 0., 1.])
+                or min(np.linalg.norm(body.quat - quat), np.linalg.norm(body.quat + quat)) > 2e-6):
+            return frozenset()
+
+    def hulls(body):
+        for g in np.flatnonzero((model.geom_bodyid == body.id) & (model.geom_contype != 0)):
+            if model.geom_type[g] != mujoco.mjtGeom.mjGEOM_MESH:
+                continue
+            mesh = model.geom_dataid[g]
+            start = model.mesh_vertadr[mesh]
+            vertices = model.mesh_vert[start:start + model.mesh_vertnum[mesh]]
+            rot = np.empty(9)
+            mujoco.mju_quat2Mat(rot, model.geom_quat[g])
+            yield g, vertices @ rot.reshape(3, 3).T + model.geom_pos[g]
+
+    # Reconstruct supports from the actual convex parts, without depending on
+    # their split order. Other parts of link4 extend beyond this plane.
+    link4, link5, link6 = wrist
+    faces = [(g, v[:, 1].max()) for g, v in hulls(link4)]
+    rims = [(g, np.linalg.norm(v[:, :2], axis=1).max()) for g, v in hulls(link6)]
+    pairs = set()
+    for a, face in faces:
+        for b, radius in rims:
+            gap = link5.pos[1] - face + link6.pos[2] - radius
+            # Single-precision mesh vertices at this scale resolve a few nm.
+            if abs(gap - 2 * GEOM_PADDING) <= 5e-9:
+                pairs.update(((a, b), (b, a)))
+    return frozenset(pairs)
 
 
 def edge_samples(start, end):
@@ -48,6 +96,7 @@ class JointPlanner:
         self.model = copy(env.model)
         collidable = (self.model.geom_contype | self.model.geom_conaffinity) != 0
         self.model.geom_margin[collidable] += GEOM_PADDING
+        self._wrist_tangencies = _dm_wrist_tangencies(self.model)
         self.probe = mujoco.MjData(self.model)
         self.tcp = self.probe.site("tcp")
         self.low, self.high = env.command_low, env.command_high
@@ -62,7 +111,18 @@ class JointPlanner:
     def clear_geometry(self):
         mujoco.mj_kinematics(self.model, self.probe)
         mujoco.mj_collision(self.model, self.probe)
-        return self.probe.ncon == 0
+        return self.probe.ncon == 0 or next(self.blocking_contacts(), None) is None
+
+    def blocking_contacts(self):
+        """Use the same contacts for planning, servo guards and folded departures."""
+        for c in self.probe.contact:
+            # Mesh rounding persists with exact right angles. Earlier DM
+            # scenes also encoded pi/2 as 1.5708 (up to ~0.15 um at 40 mm).
+            if (c.includemargin == 2 * GEOM_PADDING
+                    and c.dist >= c.includemargin - 2e-7
+                    and (c.geom1, c.geom2) in self._wrist_tangencies):
+                continue
+            yield c
 
     def in_bounds(self, q):
         return bool(np.all(q >= self.low) and np.all(q <= self.high))
@@ -98,7 +158,8 @@ class JointPlanner:
             if self.clear_geometry():
                 pairs = frozenset()
             else:
-                pairs = frozenset(frozenset((geom_bodies[c.geom1], geom_bodies[c.geom2])) for c in self.probe.contact)
+                pairs = frozenset(frozenset((geom_bodies[c.geom1], geom_bodies[c.geom2]))
+                                  for c in self.blocking_contacts())
             if not pairs <= remaining_pairs:
                 return None
             if start_pairs is None:

@@ -14,6 +14,90 @@ from rebot_policyik_sdk.kinematics import joint_to_pose
 
 
 class DMHardware(unittest.TestCase):
+    def test_offline_examples_reject_invalid_starts_and_use_configured_square_home(self):
+        from pathlib import Path
+        from runpy import run_path
+        from rebot_policyik_sdk.motion_planner import JointPlanner
+
+        examples = Path(__file__).resolve().parents[1] / "examples"
+        profile = "rebotarm_dm.yaml"
+        home = np.deg2rad(load_config(profile).home_deg)
+        for script, start in (("14_mit_autotune.py", np.deg2rad([0, -45, -60, 0, 0, 0])),
+                              ("15_cartesian_square_lin.py", home)):
+            with (
+                self.subTest(script=script),
+                patch("rebot_policyik_sdk.rs_bus.Controller") as bus,
+                patch("sys.argv", [script, "--config", profile, "--check-only"]),
+                patch.dict("os.environ", POLICYIK_DEBUG="0"),
+                patch.object(JointPlanner, "valid", return_value=False) as valid,
+            ):
+                with self.assertRaises(SystemExit) as result:
+                    run_path(str(examples / script), run_name="__main__")
+                self.assertEqual(result.exception.code, 1)
+                np.testing.assert_array_equal(valid.call_args_list[0].args[0], start)
+                bus.assert_not_called()
+                bus.from_dm_serial.assert_not_called()
+
+    def test_wrist_sweeps_accept_only_nominal_tangency_in_planner_and_guard(self):
+        geometry = PolicyIK(config_path="rebotarm_dm.yaml")._geometry
+        q = np.deg2rad([0., -45., -60., 0., 0., 18.])
+        for planner in (geometry.planner, geometry.guard):
+            planner.sync()
+            self.assertTrue(planner.valid(q))
+            # With exact right angles there need not be a raw contact at 18°.
+            # Inject a sub-tolerance perturbation to exercise the tie-break.
+            planner.model.body("link6").pos[2] -= 5e-8
+            self.assertTrue(planner.valid(q))
+            self.assertGreater(planner.probe.ncon, 0)
+            for contact in planner.probe.contact:
+                self.assertAlmostEqual(contact.includemargin, .0015, places=12)
+                self.assertAlmostEqual(contact.dist, .0015, delta=2e-7)
+            planner.model.body("link6").pos[2] += 5e-8
+            for amplitude in (30., 24., 18.):
+                start, end = q.copy(), q.copy()
+                start[5], end[5] = np.deg2rad([-amplitude, amplitude])
+                self.assertTrue(planner.edge_valid(start, end))
+                self.assertTrue(planner.edge_valid(end, start))
+        geometry.check_hold(q, q)
+        geometry.check_step(q, q, q, np.zeros(6))
+
+    def test_wrist_tie_break_preserves_deeper_and_simultaneous_contacts(self):
+        geometry = PolicyIK(config_path="rebotarm_dm.yaml")._geometry
+        guard = geometry.guard
+        q = np.deg2rad([0., -45., -60., 0., 0., 18.])
+        folded = q.copy()
+        folded[1:3] = 0.
+        with self.assertRaisesRegex(RuntimeError, "link2 ↔ link4"):
+            geometry.check_hold(folded, folded)
+        self.assertIsNone(guard.departure_contacts(folded, q, frozenset()))
+
+        # The old hull bridged the wrist recess at this collision-free bend.
+        bent = q.copy()
+        bent[4] = np.deg2rad(89.)
+        self.assertTrue(guard.valid(bent))
+        self.assertTrue(guard.edge_valid(q, bent))
+
+        # Narrow the *same* gap by one micron after the hulls were classified.
+        guard.model.body("link6").pos[2] -= 1e-6
+        with self.assertRaisesRegex(RuntimeError, "link4 ↔ link6"):
+            geometry.check_hold(q, q)
+        self.assertTrue(all(c.dist > 0 for c in guard.blocking_contacts()))
+        guard.model.body("link6").pos[2] -= .002
+        self.assertFalse(guard.valid(q))
+        self.assertTrue(any(c.dist < 0 for c in guard.blocking_contacts()))
+
+    def test_wrist_tie_break_requires_matching_model_and_nominal_clearance(self):
+        from rebot_policyik_sdk.motion_planner import JointPlanner
+
+        self.assertFalse(PolicyIK(config_path="rebotarm_rs.yaml")._geometry.guard._wrist_tangencies)
+        geometry = PolicyIK(config_path="rebotarm_dm.yaml")._geometry
+        # A changed mounting offset is outside the mesh rounding allowance,
+        # even if the measured contact would fall in the angular tolerance.
+        geometry.model.body("link6").pos[2] -= 1e-7
+        altered = JointPlanner(geometry)
+        self.assertFalse(altered._wrist_tangencies)
+        self.assertFalse(altered.valid(np.deg2rad([0., -45., -60., 0., 0., 18.])))
+
     def test_pose_enters_fine_without_pos_vel_delay_and_accepts_direct_arrival(self):
         from rebot_policyik_sdk.motion import PlannedMotion
         arm = PolicyIK(config_path="rebotarm_dm.yaml")

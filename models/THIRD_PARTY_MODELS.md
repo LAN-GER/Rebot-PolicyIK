@@ -1,8 +1,8 @@
 # B601 模型来源 / Model provenance
 
-RS 和 DM 的运动学 URDF、外观和碰撞 STL 均取自 Seeed 官方提交 `131dcf2c252802be54903e3f14c3222e16ce4125`。本项目按型号存放网格，URDF 中的网格路径相对于同目录的 `meshes/`。正运动学和 Pinocchio 对比均读取所选配置中的 URDF。[官方模型 / Official assets](https://github.com/Seeed-Projects/reBotArm_control_py/tree/131dcf2c252802be54903e3f14c3222e16ce4125/urdf)
+RS 和 DM 的运动学 URDF 与引用的网格来自 [Seeed-Projects/reBot-DevArm / Rebot_Arm_description](https://github.com/Seeed-Projects/reBot-DevArm/tree/12bd0fb5fc7aeb0eb3539bb0bf3e4b8de6fb0b4e/Rebot_Arm_description)（[CERN-OHL-W-2.0](LICENSE-reBot-DevArm)）。本地改动包括相对网格路径和以下几何、联动修正。六轴硬件控制、关节限位与每个几何体 0.75 mm 的规划裕量不变。
 
-Each profile selects a kinematic URDF for forward kinematics and the Pinocchio baseline. The STL files match the pinned Seeed revision. Mesh paths are relative to the packaged URDF directory. When loading geometry with Pinocchio, pass that directory in `package_dirs`. [RS URDF](rs/b601_rs.urdf) · [DM URDF](dm/b601_dm.urdf)
+The [RS](rs/b601_rs.urdf) and [DM](dm/b601_dm.urdf) kinematics and referenced meshes derive from the pinned Seeed revision with the local changes below. When loading geometry with Pinocchio, pass the URDF directory in `package_dirs`. The arm-specific identified dynamics and learned weights remain tied to their original experiments.
 
 RS 的实测辨识 URDF 位于 [config/rs_calibration](../config/rs_calibration/)，DM 的实测辨识 URDF 位于 [config/dm_calibration](../config/dm_calibration/)，均由上游动力学参数辨识仓库 [Parameter-Identification](https://github.com/hopcan/Parameter-Identification) 辨识完成后导出。SDK 直接用 Pinocchio 读取这些文件并计算前馈力矩。
 
@@ -10,15 +10,31 @@ The calibrated RS and DM URDFs under [config/rs_calibration](../config/rs_calibr
 
 ## B601-RS
 
-RS 的 URDF 总质量为 6.5503 kg，每侧手指质量为 55.9 g，行程为 0–50 mm。MuJoCo 使用相同的连杆质量、质心、惯量和关节范围。训练场景保留位置伺服和夹爪联动，SDK 将指部碰撞凸包沿两侧完整行程扫掠。更新 RS 场景后，可从仓库根目录运行 `python tools/build_sdk_collision.py` 重建避碰模型。[训练场景](rs/rs_arm.xml) · [避碰模型](rs/rs_collision.xml)
+RS 的 URDF 总质量为 6.5503 kg，每侧手指质量为 55.9 g，行程为 0–50 mm。MuJoCo 使用相同的连杆质量、质心、惯量和关节范围。训练场景保留位置伺服和夹爪联动，SDK 将指部碰撞凸包沿两侧完整行程扫掠。更新 RS 场景后，可从仓库根目录运行 `python tools/sync_rs_scene.py` 重建避碰模型。[训练场景](rs/rs_arm.xml) · [避碰模型](rs/rs_collision.xml)
 
 The MuJoCo scene uses the official link dynamics and joint frames. The project-specific position servos, gripper coupling, contact exclusions, floor and goal marker derive from the [RS Web simulation](https://github.com/LAN-GER/reBot-B601-RS-for-mujoco_sim). The auxiliary slide uses joint armature for numerical inertia. The SDK collision model sweeps the finger parts across their full travel. The bundled PPO retains its training observation scales. Commands use the intersection of the policy range and the physical joint limits.
 
+RS 两侧凸字沿局部滑轴各回退 0.10 mm，闭合时留约 0.047 mm 间隙。可用 `python tools/sync_rs_scene.py --step-dir /path/to/Rebot_Arm_description/RS` 重新导入该版本的 113 个夹爪凸包。仿真用 `joint7_servo` 驱动单指位移（米），两侧滑块同号，齿轮被动跟随。电机反馈角与几何角需要单独标定。
+
+The RS scene retains the arm proxies and uses the upstream STEP gripper hulls. Both wordmarks are recessed by 0.10 mm. The simulated pinion follows the left slide at 118.110641345 rad/m. Its inertia is numerical. Damping is distributed across the transmission. The SDK planner omits the internal gear and sweeps each moving hull. Hardware control remains six-axis.
+
 ## B601-DM
 
-DM 的 MuJoCo 场景按 URDF 加载彩色外观网格。规划使用连杆碰撞网格的凸分片，两个被动手指各自覆盖完整行程，保留底座与相邻第一连杆的装配排除。运行 `python tools/build_dm_model.py` 可从本项目的 DM 配置、URDF 和网格重建场景。两个构建工具需要 NumPy 和 SciPy，DM 工具还需要 PyYAML。[DM 场景](dm/dm_arm.xml)
+新版 DM 的单指仿真行程从 28.5 mm 增至 50 mm，规划包络覆盖完整行程。J1–J6 限位保持不变。规划器和运行时保护只对经几何校验、标称间隙为 1.5 mm 的 `link4` 与 `link6` 相切分片允许最多 0.2 µm 的数值误差。
 
-DM uses the official link inertias and end_link frame. Visual meshes carry the URDF materials. Collision checks use convex partitions of the link meshes and full-travel envelopes for the passive fingers. The bundled PPO checkpoints and inference actors are project-trained artifacts.
+The DM simulation and planning envelope cover 50 mm of travel per finger, up from 28.5 mm. J1–J6 retain their original limits. The planner and runtime guard accept up to 0.2 µm of rounding error only for geometrically verified `link4` and `link6` hull pairs tangent at the nominal 1.5 mm clearance.
+
+DM 使用精确直角。左右指碰撞 STL 由对应指身、滑座、限位件和交叉齿条重建。腕部按安装面和凸缘分片。规划使用连杆碰撞网格的凸分片，两个被动手指各自覆盖完整行程，保留底座与相邻第一连杆的装配排除。运行 `python tools/build_dm_model.py` 可从本项目的 DM 配置、URDF 和网格重建场景。两个构建工具需要 NumPy 和 SciPy，DM 工具还需要 PyYAML。[规划模型](dm/dm_arm.xml) · [动态仿真](dm/dm_reach.xml)，通过 `finger_servo` 设置左指位移（米），右指反向跟随。
+
+DM uses exact right angles and splits hulls along the wrist recess. Finger collision meshes use their own crossed racks. The dynamic scene couples the opposite slides, while the SDK sweeps all four parts per finger. Both arms verify legacy weights and identified gravity against the matching original frames on a copy. Live FK uses the configured URDF. The bundled PPO checkpoints and inference actors are project-trained artifacts.
+
+## DM 与 RS 的齿轮联动 / Rack and pinion
+
+两款夹爪均由两根交叉齿条和一个 16 齿齿轮联动，齿距约 3.324841 mm。DM 从掌座网格分离出齿轮、转子和紧固件，保留固定导轨，并按闭合时的齿槽位置校正初始相位。两款齿轮的显示网格在齿侧沿切向最多修整 0.04 mm，齿顶外径、碰撞网格和裕量不变。可用 `python tools/sync_gripper_visuals.py /path/to/Rebot_Arm_description` 从上方固定版本的原始 STL 重新生成这些显示网格。
+
+在动态场景中，只需设置 DM 的 `finger_servo` 或 RS 的 `joint7_servo`，再调用 `mj_step`。`rack_pinion` 约束使 `pinion_joint` 绕掌座局部 −X 轴被动转动，单指 50 mm 对应约 338.36°。直接写入关节位姿时，须在 `mj_forward` 前同步齿轮角度，参考 [ReachEnv.reset_gripper](../rebot_policyik/env.py)。几何转角不用于电机反馈或硬件标定。
+
+Both dynamic scenes use the same 16-tooth transmission at 118.110641345 rad/m of single-finger travel. DM retains its own rail, rotor and gear, phased at closure. Both visual pinions have up to 40 µm of tangential flank relief to clear the rack corners. The pinion uses numerical inertia only and has no actuator or separate contact hull. The six-axis SDK planning scenes retain the original swept collision envelopes.
 
 ## Six-dimensional PolicyIK
 
