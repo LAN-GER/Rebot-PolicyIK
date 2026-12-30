@@ -137,11 +137,11 @@ class ReachEnv(gym.Env):
             for name in ("joint7", "joint_left", "joint_right"):
                 self.data.joint(name).qpos[0] = GRIPPER_OPENING
             self.data.actuator("joint7_servo").ctrl[0] = GRIPPER_OPENING
-            self.data.joint("pinion_joint").qpos[0] = self.model.equality("rack_pinion").data[1] * GRIPPER_OPENING
         else:
             self.data.joint("finger_left").qpos[0] = GRIPPER_OPENING
             self.data.joint("finger_right").qpos[0] = -GRIPPER_OPENING
             self.data.actuator("finger_servo").ctrl[0] = GRIPPER_OPENING
+        self.data.joint("pinion_joint").qpos[0] = self.model.equality("rack_pinion").data[1] * GRIPPER_OPENING
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)

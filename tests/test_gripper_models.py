@@ -1,4 +1,5 @@
 """Offline gripper assembly, swept-envelope and contact regressions."""
+from importlib.util import find_spec
 from pathlib import Path
 import unittest
 import xml.etree.ElementTree as ET
@@ -10,9 +11,22 @@ from rebot_policyik_sdk import PolicyIK
 from rebot_policyik_sdk.motion_planner import GEOM_PADDING
 
 MODELS = Path(__file__).resolve().parents[1] / "models"
+RAD_PER_M = 118.110641345
 
 
 class GripperModels(unittest.TestCase):
+    @unittest.skipUnless(find_spec("gymnasium"), "simulation dependencies")
+    def test_reset_sets_pinion_phase_before_the_first_step(self):
+        from rebot_policyik.env import GRIPPER_OPENING, ReachEnv
+
+        for arm in ("dm", "rs"):
+            with self.subTest(arm=arm):
+                env = ReachEnv(arm=arm)
+                self.addCleanup(env.close)
+                env.reset(seed=0)
+                self.assertEqual(env.data.time, 0.)
+                self.assertAlmostEqual(env.data.joint("pinion_joint").qpos[0], GRIPPER_OPENING * RAD_PER_M)
+
     def test_dm_racks_and_floor_clearance(self):
         folder = MODELS / "dm"
         robot = ET.parse(folder / "b601_dm.urdf")
@@ -56,12 +70,55 @@ class GripperModels(unittest.TestCase):
                 pad = m.geom(f"gripper_{side}_{part}_pad_collision")
                 self.assertEqual(pad.margin[0], .00015)
 
+    def test_pinion_teeth_mesh_with_both_racks(self):
+        import coal
+        import pinocchio as pin
+
+        for arm in ("dm", "rs"):
+            with self.subTest(arm=arm):
+                path = MODELS / arm / f"b601_{arm}.urdf"
+                joint = ET.parse(path).find("joint[@name='pinion_joint']")
+                slide = "finger_left" if arm == "dm" else "gripper_joint1"
+                self.assertEqual(joint.find("mimic").get("joint"), slide)
+                self.assertEqual(float(joint.find("mimic").get("multiplier")), RAD_PER_M)
+                self.assertEqual(float(joint.find("mimic").get("offset")), 0.)
+                self.assertAlmostEqual(float(joint.find("limit").get("upper")), .05 * RAD_PER_M)
+                robot = pin.buildModelFromUrdf(str(path))
+                visual = pin.buildGeomFromUrdf(robot, str(path), pin.GeometryType.VISUAL,
+                                               package_dirs=[str(path.parent)])
+                data, placed = robot.createData(), pin.GeometryData(visual)
+                q = pin.neutral(robot)
+                indices = {Path(obj.meshPath).stem: i for i, obj in enumerate(visual.geometryObjects)}
+
+                def shape(stem):
+                    i = indices[stem]
+                    pose = placed.oMg[i]
+                    return visual.geometryObjects[i].geometry, coal.Transform3s(pose.rotation, pose.translation)
+
+                gear = "colored_gripper_pinion_seeed_yellow" if arm == "dm" else "step_gripper_pinion_fastener_steel"
+                rack = "colored_{}_finger_rack_metal" if arm == "dm" else "step_gripper_{}_anodized_silver"
+                # Check the real STL surfaces. The enclosed gear has no collision hull.
+                request = coal.DistanceRequest()
+                request.gjk_tolerance = 1e-12
+                for travel in np.linspace(0, .05, 81):
+                    q[6:] = travel, -travel if arm == "dm" else travel, travel * RAD_PER_M
+                    pin.updateGeometryPlacements(robot, data, visual, placed, q)
+                    for side in ("left", "right"):
+                        gap = coal.distance(*shape(gear), *shape(rack.format(side)), request, coal.DistanceResult())
+                        self.assertGreater(gap, 0, (side, travel))
+                        self.assertLess(gap, .00015, (side, travel))
+
     def test_motion_tracks_both_slides_without_independent_gear_control(self):
         for file, sign in (("rs/reach.xml", 1), ("dm/dm_reach.xml", -1)):
             with self.subTest(scene=file):
                 m = mj.MjModel.from_xml_path(str(MODELS / file))
                 d = mj.MjData(m)
                 self.assertEqual(m.nu, 7)
+                pinion = m.joint("pinion_joint")
+                np.testing.assert_array_equal(pinion.axis, [-1, 0, 0])
+                self.assertNotIn(pinion.id, m.actuator_trnid[:, 0])
+                self.assertEqual(m.equality("rack_pinion").data[1], RAD_PER_M)
+                angle = d.joint("pinion_joint").qpos
                 d.qpos[:6] = np.deg2rad([0, sign*45, sign*60, 0, 0, 0])
                 d.ctrl[:6] = d.qpos[:6]
                 mj.mj_forward(m, d)
@@ -71,10 +128,10 @@ class GripperModels(unittest.TestCase):
                         d.qfrc_applied[:6] = d.qfrc_bias[:6]
                         mj.mj_step(m, d)
                         self.assertEqual(d.ncon, 0)
-                        if sign == 1:
-                            slides = [*d.qpos[6:9], d.qpos[9]/118.110641345]
-                        else:
-                            slides = [d.qpos[6], -d.qpos[7]]
+                        slides = list(d.qpos[6:9]) if sign == 1 else [d.qpos[6], -d.qpos[7]]
+                        # The two racks must stay phased even on a full-speed reversal.
+                        self.assertLess(max(abs(x - angle[0] / RAD_PER_M) for x in slides[-2:]), 1e-5)
+                        slides.append(angle[0] / RAD_PER_M)
                         self.assertLess(max(slides) - min(slides), .00015)
                     np.testing.assert_allclose(slides, opening, atol=.00005)
                     self.assertFalse(d.warning.number.any())
@@ -95,9 +152,9 @@ class GripperModels(unittest.TestCase):
                 if sign == 1:
                     fingers = ("joint_left", "joint_right")
                     d.joint("joint7").qpos[0] = .028
-                    d.joint("pinion_joint").qpos[0] = .028 * m.equality("rack_pinion").data[1]
                 else:
                     fingers = ("finger_left", "finger_right")
+                d.joint("pinion_joint").qpos[0] = .028 * m.equality("rack_pinion").data[1]
                 left, right = (d.joint(j).qpos for j in fingers)
                 left[0], right[0] = .028, sign * .028
                 mj.mj_forward(m, d)

@@ -28,6 +28,14 @@ DM 使用精确直角。左右指碰撞 STL 由对应指身、滑座、限位件
 
 DM uses exact right angles and splits hulls along the wrist recess. Finger collision meshes use their own crossed racks. The dynamic scene couples the opposite slides, while the SDK sweeps all four parts per finger. Both arms verify legacy weights and identified gravity against the matching original frames on a copy. Live FK uses the configured URDF. The bundled PPO checkpoints and inference actors are project-trained artifacts.
 
+## DM 与 RS 的齿轮联动 / Rack and pinion
+
+两款夹爪均由两根交叉齿条和一个 16 齿齿轮联动，齿距约 3.324841 mm。DM 从掌座网格分离出齿轮、转子和紧固件，保留固定导轨，并按闭合时的齿槽位置校正初始相位。两款齿轮的显示网格在齿侧沿切向最多修整 0.04 mm，齿顶外径、碰撞网格和裕量不变。可用 `python tools/sync_gripper_visuals.py /path/to/Rebot_Arm_description` 从上方固定版本的原始 STL 重新生成这些显示网格。
+
+在动态场景中，只需设置 DM 的 `finger_servo` 或 RS 的 `joint7_servo`，再调用 `mj_step`。`rack_pinion` 约束使 `pinion_joint` 绕掌座局部 −X 轴被动转动，单指 50 mm 对应约 338.36°。直接写入关节位姿时，须在 `mj_forward` 前同步齿轮角度，参考 [ReachEnv.reset_gripper](../rebot_policyik/env.py)。几何转角不用于电机反馈或硬件标定。
+
+Both dynamic scenes use the same 16-tooth transmission at 118.110641345 rad/m of single-finger travel. DM retains its own rail, rotor and gear, phased at closure. Both visual pinions have up to 40 µm of tangential flank relief to clear the rack corners. The pinion uses numerical inertia only and has no actuator or separate contact hull. The six-axis SDK planning scenes retain the original swept collision envelopes.
+
 ## Six-dimensional PolicyIK
 
 `b601_dm_pose.pt` and `b601_rs_pose.pt` are locally trained TorchScript actors for pose refinement. Their matching `*_pose_ppo.pth` checkpoints contain the policy, value function, optimizer and model metadata. Both used seed 1612, 4096 MuJoCo forward-kinematics pairs and 200 clipped PPO updates of 4096 transitions each. Training simulates tracking delay and friction with a local approximation. The full robot and contacts are checked separately in the SDK. See the [training code](../rebot_policyik/train_pose.py) and [evaluation protocol](../docs/development-notes.en.md#6d-pose-refinement).

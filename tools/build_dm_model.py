@@ -12,6 +12,10 @@ from scipy.spatial.transform import Rotation
 from build_sdk_collision import ROOT, hull_vertices
 
 
+SLIDE_DAMPING = 8
+PINION_INERTIA = 2e-8
+
+
 def collision_parts(path, depth):
     if depth == 0:
         return [hull_vertices(path)]
@@ -93,7 +97,21 @@ def build(mesh_dir, *, dynamic=False):
             angles = [float(v) for v in origin.get("rpy").split()]
             quat = Rotation.from_euler("xyz", angles).as_quat()[[3, 0, 1, 2]]
             body.set("quat", " ".join(map(str, quat)))
-            if joint.get("type") == "revolute":
+            if name == "gripper_pinion":
+                if link.find("collision") is not None or link.find("inertial") is not None:
+                    raise ValueError("The enclosed pinion is already included in the palm")
+                if dynamic:
+                    # Match the slide's damping/mass ratio. Otherwise implicitfast
+                    # damps the rack and wheel at different rates on reversals.
+                    limit = joint.find("limit")
+                    mass = float(links["finger_left_link"].find("inertial/mass").get("value"))
+                    damping = PINION_INERTIA * SLIDE_DAMPING / mass
+                    ET.SubElement(body, "joint", name=joint.get("name"), type="hinge",
+                                  axis=joint.find("axis").get("xyz"), damping=str(damping),
+                                  range=f"{limit.get('lower')} {limit.get('upper')}")
+                    ET.SubElement(body, "inertial", pos="0 0 0", mass="1e-8",
+                                  diaginertia=" ".join([str(PINION_INERTIA)] * 3))
+            elif joint.get("type") == "revolute":
                 axis, limit = joint.find("axis"), joint.find("limit")
                 j = joint.get("name")
                 ET.SubElement(body, "joint", name=j, axis=axis.get("xyz"), damping=".5",
@@ -120,6 +138,8 @@ def build(mesh_dir, *, dynamic=False):
             ET.SubElement(body, "geom", type="mesh", mesh=mesh_name, pos=origin.get("xyz"),
                           material=visual.find("material").get("name"), group="1",
                           contype="0", conaffinity="0", mass="0")
+        if name == "gripper_pinion":
+            continue
         collision = link.find("collision")
         origin = collision.find("origin")
         if origin.get("rpy") != "0 0 0":
@@ -130,7 +150,7 @@ def build(mesh_dir, *, dynamic=False):
         parts = finger_parts(link, write_stl=not dynamic) if slide else collision_parts(mesh_dir / mesh, depth)
         if slide and dynamic:
             limits = joint.find("limit")
-            ET.SubElement(body, "joint", name=joint.get("name"), type="slide", damping="8",
+            ET.SubElement(body, "joint", name=joint.get("name"), type="slide", damping=str(SLIDE_DAMPING),
                           axis=joint.find("axis").get("xyz"),
                           range=f"{limits.get('lower')} {limits.get('upper')}")
         for index, points in enumerate(parts):
@@ -153,8 +173,15 @@ def build(mesh_dir, *, dynamic=False):
     if dynamic:
         # Internal seams are part of the same assembly. Keep external contacts.
         ET.SubElement(contact, "exclude", body1="finger_left_link", body2="finger_right_link")
-        ET.SubElement(ET.SubElement(model, "equality"), "joint", joint1="finger_right",
-                      joint2="finger_left", polycoef="0 -1 0 0 0", solref=".007 1", solimp=".9999 .9999 .001")
+        equality = ET.SubElement(model, "equality")
+        for child in ("finger_right_link", "gripper_pinion"):
+            joint = parents[child]
+            mimic = joint.find("mimic")
+            constraint = ET.SubElement(equality, "joint", joint1=joint.get("name"), joint2=mimic.get("joint"),
+                                       polycoef=f"{mimic.get('offset')} {mimic.get('multiplier')} 0 0 0",
+                                       solref=".007 1", solimp=".9999 .9999 .001")
+            if child == "gripper_pinion":
+                constraint.set("name", "rack_pinion")
         ET.SubElement(actuators, "position", name="finger_servo", joint="finger_left",
                       kp="300", kv="0", inheritrange="1", forcerange="-8 8")
     ET.SubElement(bodies["end_link"], "site", name="tcp", size=".003", rgba="1 0 0 1")
