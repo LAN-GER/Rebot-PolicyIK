@@ -6,6 +6,7 @@ import torch
 
 from .dynamics import CalibratedDynamics
 from .weights import load_actor
+from .kinematics import arm_model, legacy_dm_reference, legacy_rs_reference, matches_training_fk
 from .hardware_config import JOINTS, load_config
 from .motion_planner import ROTATION_WEIGHT
 from .pose_io import POSE_FORMAT, POSE_INPUTS, POSE_SCALE, POSE_STEP, pose_observation
@@ -33,7 +34,7 @@ class JointPolicy:
         with torch.inference_mode():
             self.pose_actor(torch.zeros(1, POSE_INPUTS, dtype=torch.float32))
         self.train_low, self.train_high = six(setup["low"]), six(setup["high"])
-        self.model = pin.buildModelFromUrdf(str(config.urdf))
+        self.model = arm_model(config.urdf)
         self.frame = config.frame
         names = [name for name in self.model.names if name in JOINTS]
         expected_frame = "end_link" if config.arm == "dm" else "gripper_end"
@@ -44,6 +45,10 @@ class JointPolicy:
             if (joint.idx_q, joint.idx_v, joint.nq, joint.nv) != (index, index, 1, 1):
                 raise ValueError(f"Unexpected model coordinates for {name}")
         self.data = self.model.createData()
+        references = [self.model]
+        legacy = (legacy_rs_reference if config.arm == "rs" else legacy_dm_reference)(self.model)
+        if legacy is not None:
+            references.append(legacy)
         self.feedforward = None
         self.tracking = None
         self.urdf_ripple = None
@@ -61,8 +66,8 @@ class JointPolicy:
             model = self.feedforward.model
             # Both built-in arms use the same joint names but have opposing axis signs.
             axes = pin.computeJointJacobians(model, self.feedforward.data, pin.neutral(model))
-            sdk_axes = pin.computeJointJacobians(self.model, self.data, pin.neutral(self.model))
-            if not np.allclose(axes, sdk_axes[:, :6], atol=1e-6):
+            if not any(np.allclose(axes, pin.computeJointJacobians(m, m.createData(), pin.neutral(m))[:, :6],
+                                   atol=1e-6, rtol=0) for m in references):
                 raise ValueError("Gravity URDF joint axes do not match the configured arm")
         tcp_frame = self.model.frames[self.model.getFrameId(self.frame)]
         # Rigid link lengths bound the radius even when all links align.
@@ -81,10 +86,9 @@ class JointPolicy:
         for i, tolerance in ((1, config.j2_positive_zero_tolerance_deg), (2, config.j3_positive_zero_tolerance_deg)):
             if self.high[i] == 0:
                 self.feedback_high[i] += np.deg2rad(tolerance)
-        for pose in setup["fk_checks"]:
-            p, r, _ = self.fk(six(pose["q"]))
-            if max(np.abs(p - pose["xyz"]).max(), np.abs(r - pose["rotation"]).max()) > 1e-5:
-                raise ValueError("SDK TCP frame disagrees with the training model")
+        checks = setup["fk_checks"]
+        if not checks or not any(matches_training_fk(m, self.frame, checks) for m in references):
+            raise ValueError("SDK TCP frame disagrees with the training model")
         # Warm TorchScript before the callback enters the owner's loop.
         with torch.inference_mode():
             for _ in range(3):

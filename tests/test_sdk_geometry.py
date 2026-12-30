@@ -6,6 +6,42 @@ import numpy as np
 
 
 class PackagedCollisionModel(unittest.TestCase):
+    def test_step_revision_and_pre_step_actor_use_distinct_frames(self):
+        import pinocchio as pin
+        from rebot_policyik_sdk.hardware_config import load_config
+        from rebot_policyik_sdk.kinematics import arm_model, legacy_dm_reference, legacy_rs_reference, matches_training_fk
+        from rebot_policyik_sdk.weights import load_actor
+
+        for arm in ("rs", "dm"):
+            config = load_config(f"rebotarm_{arm}.yaml")
+            model = arm_model(config.urdf)
+            self.assertEqual((model.nq, model.nv), (8, 8))
+            self.assertFalse(model.existJointName("pinion_joint"))
+            _, metadata = load_actor(config.actor, arm)
+            checks = metadata["fk_checks"]
+            if arm == "dm":
+                self.assertIsNone(legacy_rs_reference(model))
+                legacy_dm = legacy_dm_reference(model)
+                self.assertTrue(matches_training_fk(legacy_dm, config.frame, checks))
+                self.assertFalse(matches_training_fk(model, config.frame, checks))
+                np.testing.assert_allclose(model.jointPlacements[6].rotation,
+                                           pin.rpy.rpyToMatrix(0., np.pi/2, 0.), atol=1e-14)
+                model.jointPlacements[5].translation[0] += 1e-4
+                self.assertIsNone(legacy_dm_reference(model))
+                continue
+            legacy = legacy_rs_reference(model)
+            self.assertIsNotNone(legacy)
+            self.assertTrue(matches_training_fk(legacy, config.frame, checks))
+            self.assertFalse(matches_training_fk(model, config.frame, checks))
+            np.testing.assert_array_equal(model.jointPlacements[1].translation, [0, 0, .075])
+            np.testing.assert_array_equal(model.lowerPositionLimit[1:3], [0, 0])
+            data = model.createData()
+            pin.framesForwardKinematics(model, data, pin.neutral(model))
+            frame = data.oMf[model.getFrameId(config.frame)]
+            np.testing.assert_allclose(frame.translation, [.30171, 0., .2177461339178548], atol=1e-12)
+            model.jointPlacements[1].translation[0] += 1e-4
+            self.assertIsNone(legacy_rs_reference(model))
+
     def test_links_and_full_finger_travel(self):
         import mujoco
         import rebot_policyik_sdk

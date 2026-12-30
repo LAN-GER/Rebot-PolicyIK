@@ -205,24 +205,44 @@ class HardwarePaths(unittest.TestCase):
         self.bus.assert_not_called()
 
     def test_reported_encoder_pose_can_start_fine_control(self):
+        import pinocchio as pin
+        from rebot_policyik_sdk.kinematics import legacy_rs_reference
+        from rebot_policyik_sdk.motion import FINE_REGION
+
         g, policy = self.arm._geometry, self.arm._policy
-        goal, rotation = np.full(3, .3), np.eye(3)
-        path, _ = g.plan(np.zeros(6), goal, .001, rotation=rotation)
-        waypoint = path[-1]
         measured = np.array([-1.24065, 1.49453, .83950, .63816, -1.23873, .00115])
         xyz, measured_rotation, _ = policy.fk(measured)
-        # Replay the hold at the last reference with stationary encoder feedback.
-        policy.reset(waypoint)
-        motion = PlannedMotion(g, policy, [waypoint, waypoint], np.deg2rad(20.), goal, rotation,
-                               fine_speed=np.deg2rad(15.))
+        # The saved target and encoder sample were recorded before the STEP
+        # revision. Replay their relative transform at the new TCP as well.
+        legacy = legacy_rs_reference(policy.model)
+        data = legacy.createData()
+        pin.framesForwardKinematics(legacy, data, policy.model_q(measured))
+        old_tcp = data.oMf[legacy.getFrameId(policy.frame)]
+        recorded = pin.SE3(np.eye(3), np.full(3, .3))
+        remapped = pin.SE3(measured_rotation, xyz) * old_tcp.inverse() * recorded
         step = (measured, np.zeros(6), xyz, measured_rotation, .001)
-        motion.advance(CONTROL_DT, 0., *step)
-        self.assertFalse(motion.fine)
-        motion.advance(CONTROL_DT, CONTROL_DT, *step)
-        self.assertTrue(motion.fine)
-        self.assertGreater(np.linalg.norm(xyz - goal), .001)
-        motion.advance(CONTROL_DT, 2 * CONTROL_DT, *step)
-        self.assertGreater(np.max(np.abs(policy.reference - waypoint)), 0.)
+        for target, inside in ((recorded, False), (remapped, True)):
+            with self.subTest(remapped=inside):
+                goal, rotation = target.translation, target.rotation
+                distance = np.linalg.norm(xyz - goal)
+                self.assertGreater(distance, .001)
+                self.assertEqual(distance <= FINE_REGION, inside)
+                path, _ = g.plan(np.zeros(6), goal, .001, rotation=rotation)
+                waypoint = path[-1]
+                policy.reset(waypoint)
+                motion = PlannedMotion(g, policy, [waypoint, waypoint], np.deg2rad(20.), goal, rotation,
+                                       fine_speed=np.deg2rad(15.))
+                motion.advance(CONTROL_DT, 0., *step)
+                self.assertFalse(motion.fine)
+                motion.advance(CONTROL_DT, CONTROL_DT, *step)
+                self.assertTrue(motion.fine)
+                if inside:
+                    motion.advance(CONTROL_DT, 2 * CONTROL_DT, *step)
+                    self.assertGreater(np.max(np.abs(policy.reference - waypoint)), 0.)
+                else:
+                    with self.assertRaisesRegex(RefinementStalled, "fine-control region"):
+                        motion.advance(CONTROL_DT, 2 * CONTROL_DT, *step)
+                    np.testing.assert_array_equal(policy.reference, waypoint)
         self.bus.assert_not_called()
 
     def test_pose_hold_resets_on_gap_position_or_rotation_excursion(self):

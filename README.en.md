@@ -300,7 +300,8 @@ rebot-PolicyIK/
 │   └── assets/                 # Simulation and evaluation GIFs used in README
 ├── tests/                      # Offline unit & regression test suite (SDK + simulation)
 ├── tools/                      # Offline MJCF collision builders & optional end-effector IMU diagnostics
-│   ├── build_dm_model.py       # Build shared DM training/planning MJCF from URDF/meshes
+│   ├── build_dm_model.py       # Build separate DM simulation and planning scenes from URDF and meshes
+│   ├── sync_rs_scene.py        # Sync the RS gripper, joints and visuals, then rebuild SDK collision geometry
 │   ├── build_sdk_collision.py  # Build standalone RS SDK collision MJCF with gripper sweep
 │   └── imu_vibration_diag.py   # Optional end-effector IMU (H30MINI/N300PRO) modal calibration, audit & A/B plot tool
 ├── compare-ik.sh               # Launcher for live Pinocchio vs PolicyIK comparison

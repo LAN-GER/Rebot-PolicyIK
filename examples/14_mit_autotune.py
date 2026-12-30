@@ -646,8 +646,8 @@ def _main():
                 print(f"已保留备份 / Backup preserved at: {target_yaml.with_suffix(target_yaml.suffix + '.bak')}")
         print("\n调参完成，正在安全回零 / Auto-tune finished, homing...")
 
-    run_console_session(policy, _run)
+    return run_console_session(policy, _run)
 
 
 if __name__ == "__main__":
-    run_cli(_main)
+    raise SystemExit(run_cli(_main))
