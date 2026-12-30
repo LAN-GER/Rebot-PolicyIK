@@ -11,6 +11,7 @@ from uuid import uuid4
 from rebot_policyik_sdk import PolicyIK, __version__
 from rebot_policyik_sdk.cli import quiet_planner, run_cli
 from rebot_policyik_sdk.dynamics import CalibratedDynamics
+from rebot_policyik_sdk.kinematics import arm_model, legacy_dm_reference, legacy_rs_reference
 from rebot_policyik_sdk.hardware_config import DEFAULT_CONFIG
 from rebot_policyik_sdk.policy import JOINTS
 from rebot_policyik_sdk.servo_io import DEFAULT_J2_ZERO_DEG, DEFAULT_J3_ZERO_DEG
@@ -28,10 +29,14 @@ def _calibrated_model(xml, config, payload_kg):
     if rs:
         # The identified end link already includes the gripper. Weld the
         # collision shapes at the shadow plant's usual 20 mm opening.
+        ratio = spec.equality("rack_pinion").data[1]
         for equality in list(spec.equalities):
-            if equality.name1 == "joint7":
+            if equality.name1 in ("joint7", "pinion_joint"):
                 spec.delete(equality)
         spec.delete(spec.actuator("joint7_servo"))
+        gear = spec.joint("pinion_joint")
+        mujoco.mju_axisAngle2Quat(gear.parent.quat, gear.axis, .02 * ratio)
+        spec.delete(gear)
         for name in ("joint7", "joint_left", "joint_right"):
             joint = spec.joint(name)
             rotation = np.empty(9)
@@ -41,6 +46,23 @@ def _calibrated_model(xml, config, payload_kg):
     model = spec.compile()
     if list(rigid.names)[1:] != JOINTS or [model.joint(i).name for i in range(model.njnt)] != JOINTS:
         raise ValueError("Expected six calibrated joints in J1–J6 order")
+    # Match the private plant to the coordinate system of the actual fit.
+    # Retain the strict frame and axis checks for both model generations.
+    current = arm_model(config.urdf)
+    legacy = (legacy_rs_reference if rs else legacy_dm_reference)(current)
+    if legacy is not None and all(legacy.jointPlacements[i].isApprox(
+            rigid.jointPlacements[i], 1e-9) for i in range(1, 7)):
+        for i, name in enumerate(JOINTS, 1):
+            body = model.body(model.joint(name).bodyid[0])
+            rotation = np.empty(9)
+            mujoco.mju_quat2Mat(rotation, body.quat)
+            original = current.jointPlacements[i]
+            if (not np.allclose(body.pos, original.translation, atol=1e-9, rtol=0)
+                    or not np.allclose(rotation.reshape(3, 3), original.rotation, atol=1e-9, rtol=0)):
+                raise ValueError(f"Unexpected scene frame at {name}")
+            place = legacy.jointPlacements[i]
+            body.pos[:] = place.translation
+            mujoco.mju_mat2Quat(body.quat, np.ascontiguousarray(place.rotation).ravel())
     for i, name in enumerate(JOINTS):
         joint = model.joint(name)
         body = model.body(joint.bodyid[0])
@@ -115,6 +137,7 @@ class Plant:
             for name in ("joint7", "joint_left", "joint_right"):
                 d.joint(name).qpos[0] = .02
             d.actuator("joint7_servo").ctrl[0] = .02
+            d.joint("pinion_joint").qpos[0] = .02 * m.equality("rack_pinion").data[1]
         mujoco.mj_forward(m, d)
         self.offset = offset
         self.references = np.asarray(start).copy()

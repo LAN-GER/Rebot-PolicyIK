@@ -6,7 +6,7 @@ import torch
 
 from .dynamics import CalibratedDynamics
 from .weights import load_actor
-from .kinematics import arm_model, legacy_rs_reference, matches_training_fk
+from .kinematics import arm_model, legacy_dm_reference, legacy_rs_reference, matches_training_fk
 from .hardware_config import JOINTS, load_config
 from .motion_planner import ROTATION_WEIGHT
 from .pose_io import POSE_FORMAT, POSE_INPUTS, POSE_SCALE, POSE_STEP, pose_observation
@@ -46,10 +46,9 @@ class JointPolicy:
                 raise ValueError(f"Unexpected model coordinates for {name}")
         self.data = self.model.createData()
         references = [self.model]
-        if config.arm == "rs":
-            legacy = legacy_rs_reference(self.model)
-            if legacy is not None:
-                references.append(legacy)
+        legacy = (legacy_rs_reference if config.arm == "rs" else legacy_dm_reference)(self.model)
+        if legacy is not None:
+            references.append(legacy)
         self.feedforward = None
         self.tracking = None
         self.urdf_ripple = None

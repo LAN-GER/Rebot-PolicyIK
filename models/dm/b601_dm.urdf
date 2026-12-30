@@ -150,7 +150,7 @@
     </collision>
   </link>
   <joint name="joint2" type="revolute">
-    <origin xyz="0.020084 0.031625 0.05555" rpy="-1.5708 0 0" />
+    <origin xyz="0.020084 0.031625 0.05555" rpy="-1.5707963267948966 0 0" />
     <parent link="link1" />
     <child link="link2" />
     <axis xyz="0 0 -1" />
@@ -287,7 +287,7 @@
     </collision>
   </link>
   <joint name="joint5" type="revolute">
-    <origin xyz="0.078308 -0.0375 -0.03" rpy="-1.5708 0 0" />
+    <origin xyz="0.078308 -0.0375 -0.03" rpy="-1.5707963267948966 0 0" />
     <parent link="link4" />
     <child link="link5" />
     <axis xyz="0 0 1" />
@@ -321,7 +321,7 @@
     </collision>
   </link>
   <joint name="joint6" type="revolute">
-    <origin xyz="0.028008 0 0.04" rpy="0 1.5708 0" />
+    <origin xyz="0.028008 0 0.04" rpy="0 1.5707963267948966 0" />
     <parent link="link5" />
     <child link="link6" />
     <axis xyz="0 0 1" />
@@ -364,7 +364,7 @@
     </collision>
   </link>
   <joint name="end_joint" type="fixed">
-    <origin xyz="0 0 0.15539" rpy="0 -1.5708 3.1415" />
+    <origin xyz="0 0 0.15539" rpy="0 -1.5707963267948966 3.141592653589793" />
     <parent link="link6" />
     <child link="end_link" />
     <axis xyz="0 0 0" />

@@ -513,12 +513,14 @@
       </geometry>
     </collision>
     <visual name="step_gripper_left_wordmark_black">
+      <origin xyz="0 0 0.0001" />
       <geometry>
         <mesh filename="meshes/visual/step_gripper_left_wordmark_black.stl" />
       </geometry>
       <material name="rs_wordmark_black" />
     </visual>
     <collision name="step_gripper_left_wordmark_black_collision">
+      <origin xyz="0 0 0.0001" />
       <geometry>
         <mesh filename="meshes/visual/step_gripper_left_wordmark_black.stl" />
       </geometry>
@@ -582,12 +584,14 @@
       </geometry>
     </collision>
     <visual name="step_gripper_right_wordmark_black">
+      <origin xyz="0 0 0.0001" />
       <geometry>
         <mesh filename="meshes/visual/step_gripper_right_wordmark_black.stl" />
       </geometry>
       <material name="rs_wordmark_black" />
     </visual>
     <collision name="step_gripper_right_wordmark_black_collision">
+      <origin xyz="0 0 0.0001" />
       <geometry>
         <mesh filename="meshes/visual/step_gripper_right_wordmark_black.stl" />
       </geometry>

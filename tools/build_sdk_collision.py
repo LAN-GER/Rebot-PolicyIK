@@ -26,18 +26,28 @@ def build():
     arm = ET.parse(MODELS / "rs_arm.xml").getroot()
     scene = ET.parse(MODELS / "reach.xml").getroot()
     assets = arm.find("asset")
-    sources = {m.get("name"): m.get("file") for m in assets.findall("mesh")}
+    sources = {m.get("name"): m for m in assets.findall("mesh")}
     assets.clear()
     arm.find("compiler").attrib.pop("meshdir")
     for tag in ("actuator", "equality"):
         arm.remove(arm.find(tag))
+    # The display gear has no external contact surfaces and no independent DOF.
+    palm = arm.find(".//body[@name='gripper_end']")
+    pinion = palm.find("body[@name='gripper_pinion']")
+    if any(g.get("contype") != "0" for g in pinion.findall("geom")):
+        raise ValueError("Unexpected external pinion contact")
+    palm.remove(pinion)
     for body in arm.iter("body"):
         for g in body.findall("geom"):
             if g.get("contype") == "0" and g.get("conaffinity") == "0":
                 body.remove(g)
                 continue
             mesh = g.get("mesh")
-            points = hull_vertices(MODELS / "meshes" / sources[mesh])
+            source = sources[mesh]
+            if source.get("vertex") is not None:
+                points = np.fromstring(source.get("vertex"), sep=" ").reshape(-1, 3)
+            else:
+                points = hull_vertices(MODELS / "meshes" / source.get("file"))
             joint = body.find("joint")
             if joint is not None and joint.get("type") == "slide":
                 axis = np.fromstring(joint.get("axis"), sep=" ")

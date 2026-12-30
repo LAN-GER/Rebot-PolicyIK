@@ -9,7 +9,7 @@ class PackagedCollisionModel(unittest.TestCase):
     def test_step_revision_and_pre_step_actor_use_distinct_frames(self):
         import pinocchio as pin
         from rebot_policyik_sdk.hardware_config import load_config
-        from rebot_policyik_sdk.kinematics import arm_model, legacy_rs_reference, matches_training_fk
+        from rebot_policyik_sdk.kinematics import arm_model, legacy_dm_reference, legacy_rs_reference, matches_training_fk
         from rebot_policyik_sdk.weights import load_actor
 
         for arm in ("rs", "dm"):
@@ -21,7 +21,13 @@ class PackagedCollisionModel(unittest.TestCase):
             checks = metadata["fk_checks"]
             if arm == "dm":
                 self.assertIsNone(legacy_rs_reference(model))
-                self.assertTrue(matches_training_fk(model, config.frame, checks))
+                legacy_dm = legacy_dm_reference(model)
+                self.assertTrue(matches_training_fk(legacy_dm, config.frame, checks))
+                self.assertFalse(matches_training_fk(model, config.frame, checks))
+                np.testing.assert_allclose(model.jointPlacements[6].rotation,
+                                           pin.rpy.rpyToMatrix(0., np.pi/2, 0.), atol=1e-14)
+                model.jointPlacements[5].translation[0] += 1e-4
+                self.assertIsNone(legacy_dm_reference(model))
                 continue
             legacy = legacy_rs_reference(model)
             self.assertIsNotNone(legacy)

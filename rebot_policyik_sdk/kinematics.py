@@ -35,11 +35,29 @@ def legacy_rs_reference(model):
         "joint6": ((.0365, 0, .048), (0, half_pi, 0), (.0365, 0, .048), (0, 1.5708, 0)),
         "gripper_end": ((0, 0, .16621), (np.pi, -half_pi, 0), (0, 0, .16621), (3.1416, -1.5708, 0)),
     }
-    if not model.existFrame("gripper_end"):
+    return _legacy_reference(model, "gripper_end", revisions)
+
+
+def legacy_dm_reference(model):
+    """Recognize only the rounded B601-DM frames used to fit the bundled weights."""
+    half_pi = np.pi / 2
+    revisions = {
+        "joint2": ((.020084, .031625, .05555), (-half_pi, 0, 0), (-1.5708, 0, 0)),
+        "joint5": ((.078308, -.0375, -.03), (-half_pi, 0, 0), (-1.5708, 0, 0)),
+        "joint6": ((.028008, 0, .04), (0, half_pi, 0), (0, 1.5708, 0)),
+        "end_link": ((0, 0, .15539), (0, -half_pi, np.pi), (0, -1.5708, 3.1415)),
+    }
+    return _legacy_reference(model, "end_link", {
+        name: (xyz, rpy, xyz, old_rpy) for name, (xyz, rpy, old_rpy) in revisions.items()
+    })
+
+
+def _legacy_reference(model, frame, revisions):
+    if not model.existFrame(frame):
         return None
     legacy = model.copy()
     for name, (xyz, rpy, old_xyz, old_rpy) in revisions.items():
-        if name == "gripper_end":
+        if name == frame:
             placement = legacy.frames[legacy.getFrameId(name)].placement
         else:
             if not legacy.existJointName(name):
