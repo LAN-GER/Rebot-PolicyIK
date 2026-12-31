@@ -1,5 +1,9 @@
 <mujoco model="00_arm_rs_asm_v3">
   <compiler angle="radian" meshdir="meshes/" />
+  <custom>
+    <numeric name="finger_force_limit" data="32" />
+    <numeric name="finger_speed_limit" data="0.024" />
+  </custom>
   <asset>
     <mesh name="base_link" file="shared/base_link.STL" />
     <mesh name="link1" file="shared/link1.STL" />
@@ -399,6 +403,6 @@
     <position name="joint4_servo" joint="joint4" kp="35" kv="4" inheritrange="1" forcerange="-14 14" />
     <position name="joint5_servo" joint="joint5" kp="25" kv="3" inheritrange="1" forcerange="-14 14" />
     <position name="joint6_servo" joint="joint6" kp="18" kv="2.5" inheritrange="1" forcerange="-14 14" />
-    <position name="joint7_servo" joint="joint7" kp="300" kv="0" inheritrange="1" forcerange="-150 150" />
+    <position name="joint7_servo" joint="joint7" kp="300" kv="0" inheritrange="1" forcerange="-64 64" />
   </actuator>
 </mujoco>
