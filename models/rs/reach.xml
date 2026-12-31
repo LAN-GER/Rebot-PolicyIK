@@ -6,7 +6,6 @@
   <contact>
     <exclude body1="world" body2="link1"/>
     <exclude body1="base_link" body2="link1"/>
-    <exclude body1="link2" body2="link5"/>
     <exclude body1="link3" body2="link5"/>
   </contact>
   <worldbody>

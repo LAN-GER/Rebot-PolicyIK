@@ -117,7 +117,7 @@ Both physical arms use the same pose example.
 .venv-hardware/bin/python examples/10_policyIK_pose.py
 ```
 
-**Parking from pose control.** The controller uses the selected profile's `home_deg` and `home_tolerance_deg`. DM targets `[0, -1, -1, 0, 0, 0]°` within ±5° per joint. RS targets six zeros within ±2° per joint. The controller checks the parking pose and path, then disables the drives after all joints are within tolerance and stay at low speed for 0.2 s. [RS profile](../config/rebotarm_rs.yaml) · [DM profile](../config/rebotarm_dm.yaml)
+**Parking from pose control.** The controller checks the parking pose and path. DM targets `[0, -1, -1, 0, 0, 0]°` within ±5° per joint and requires 0.2 s at low speed. RS targets six zeros and requires fresh feedback from all six joints within ±1° after the zero commands are sent. [RS profile](../config/rebotarm_rs.yaml) · [DM profile](../config/rebotarm_dm.yaml)
 
 The read-only DM preflight samples the real encoders, rehearses a 5 mm lift on simulated motors and records the selected arm in the report.
 
@@ -166,7 +166,7 @@ The replay shows RS and DM side by side. After the first goal, both arms move to
 
 ![RS and DM reaching three XYZ goals in MuJoCo and returning to park](assets/sim-xyz.gif)
 
-Candidate endpoints come from the MuJoCo TCP Jacobian and are ranked by joint travel and limit margin. RRT-Connect searches joint space and shortcuts valid segments. Edges use at most 0.5° joint-space spacing and 0.75 mm padding per collision geometry. Checks respect MJCF collision filters and exclusions. Physical obstacles must be modelled to participate. [OMPL state and motion validation](https://ompl.kavrakilab.org/stateValidation.html)
+Candidate endpoints come from the MuJoCo TCP Jacobian and are ranked by joint travel and limit margin. RRT-Connect searches joint space and shortcuts valid segments. Edges use at most 0.5° joint-space spacing and 0.75 mm search padding per collision geometry. Only the RS Link2–Link5 pair uses a 0.5 mm clearance threshold. Checks respect MJCF collision filters and exclusions. Physical obstacles must be modelled to participate. [OMPL state and motion validation](https://ompl.kavrakilab.org/stateValidation.html)
 
 In simulation the path normally hands over near 3 mm from the goal. A separate dynamics state previews each command for a control cycle and checks each physics substep for contact and limits. A stalled or drifting refinement can trigger one closer approach. The arm holds after arrival or rejection. Returning home also uses the planner. On hardware the SDK checks each joint reference against current encoder feedback.
 
@@ -199,7 +199,7 @@ Compatibility covers example 7’s six-axis pose interface with MIT mode on both
 
 The SDK ships separate position and pose PPO actors for each arm. The public position target is absolute XYZ in metres. The controller plans from measured joints, then updates local refinement at about 30 Hz. The device profile sets the command rate, gains and transport. Pinocchio supplies forward kinematics and gravity feedforward for MIT.
 
-Motion and homing check the full joint path, measured pose, previous and proposed references, and a one-cycle velocity projection. The collision model includes the base, links, floor and empty gripper swept over its stroke. Keep workspace fixtures, payloads and added tools clear of the planned motion. Endpoint accuracy is estimated from encoders.
+Motion and homing check the full joint path, measured pose, previous and proposed references, and a one-cycle velocity projection. The collision model includes the base, links, floor and empty gripper swept over its stroke. RS Link2 and Link5 use 110 and 25 convex parts respectively. The planner and servo use `rs_link2_link5_margin` (0.5 mm) only between these two bodies. Keep workspace fixtures, payloads and added tools clear of the planned motion. Endpoint accuracy is estimated from encoders.
 
 Install the SDK from the repository root in a Python 3.10 environment. MotorBridge supplies SocketCAN transport for RS and serial transport for DM. The package includes both device profiles and runtime models.
 
@@ -230,7 +230,7 @@ with PolicyIK() as arm:
 - Startup reads all six encoders and validates the hold path before switching to MIT mode and enabling the drives in sequence. After each enable acknowledgement it refreshes all six positions, checks the hold reference and sends holds to the enabled axes. RS reads position registers in parallel and DM requests fresh state frames. `start()` returns after fresh feedback arrives from all six axes after takeover.
 - `move_to_ik(x, y, z, *, tolerance=0.001, timeout=15.0)` blocks for solving, planning and execution. It returns `True` after stable arrival, or `False` on timeout while holding. A recoverable motion failure raises `MotionRejected`. Planning runs in the caller while the servo loop continues holding.
 - `get_position()` returns XYZ from the latest valid feedback.
-- In pose control, `end()` follows a collision-checked RRT-Connect path to `home_deg`. Each segment uses a quintic curve with speed and acceleration limits. `PolicyIK` sets the homing speed independently through `max_home_speed`, which defaults to 0.05 rad/s. The controller waits up to 3 s after sending the final reference and disables when all axes stay within `home_tolerance_deg` and at or below 0.05 rad/s for 0.2 s.
+- In pose control, `end()` follows a collision-checked RRT-Connect path to `home_deg`. Each segment uses a quintic curve with speed and acceleration limits. `PolicyIK` sets the homing speed independently through `max_home_speed`, which defaults to 0.05 rad/s. RS caps this speed at 45°/s. It waits up to 0.5 s after writing all six zero commands for new readings from every joint. Each error must be within the tighter of 1° and `home_tolerance_deg`, with each speed at or below 0.05 rad/s. DM waits up to 3 s and requires all axes to stay within the configured tolerance and at or below 0.05 rad/s for 0.2 s.
 - An application exception leaving an active context can raise `PositionHoldingError` while the servo loop continues holding. Catch it outside the context and keep the controller available. Blocked homing can raise `HomeHoldingError`. Retry `end()` after clearing the path, or support the arm before explicitly calling `end(home=False)`. In the supplied examples Ctrl+C requests home. When a hold becomes impossible the software attempts to disable the drives.
 - `PolicyIK(actor_path=..., max_joint_speed=...)` accepts a compatible actor and a speed limit. The direct SDK defaults to its bundled actor and 0.05 rad/s per joint.
 
@@ -389,7 +389,7 @@ This section documents the end-to-end engineering roadmap, root-cause telemetry 
 | Endpoint Refinement (PolicyIK) | 30 Hz XYZ PPO / 6D PPO + **250 Hz quintic blending and feedforward** | Same (200 Hz `stream_fine`) |
 | Dynamics & Feedforward | Identified URDF RNEA dynamics + `<dynamics friction>`/integral shaping + **rotor-phase-locked multi-harmonic `<torque_ripple>` FF** | Calibrated URDF RNEA dynamics + **per-axis `<dynamics friction>` FF** + `<torque_ripple>` + host extra damping + `DM_KI` |
 | Hand Guiding (Example 9) | MIT session, gravity FF + low-damping follow (aligned with Seeed) | Same (unified MIT session loading `config/dm_calibration/`) |
-| Example 10 parking | 45°/s cap, six zeros, ±2° per joint | 45°/s cap, `[0, -1, -1, 0, 0, 0]°`, ±5° per joint |
+| Example 10 parking | 45°/s cap, six zeros, fresh low-speed readings within ±1° per joint | 45°/s cap, `[0, -1, -1, 0, 0, 0]°`, ±5° per joint |
 
 > **Why RS stays on MIT instead of motor-internal POS mode:** On-robot testing showed RobStride `POS_VEL` performs poorly at low speeds compared with MIT. The B601-RS roadmap therefore focuses on **MIT + calibrated dynamics + multi-harmonic cogging cancellation**.
 

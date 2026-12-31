@@ -1,7 +1,7 @@
 """Update the training scene from the packaged Seeed URDF and rebuild SDK collision data.
 
-Use --step-dir with the upstream RS directory to refresh the inline
-gripper hulls. Normal rebuilds use the packaged data without a checkout.
+Use --step-dir with the upstream RS directory to refresh the inline Link2,
+Link5 and gripper hulls. Normal rebuilds use the packaged data without a checkout.
 """
 
 import argparse
@@ -14,28 +14,36 @@ from scipy.spatial.transform import Rotation
 from build_sdk_collision import MODELS, build
 
 
-def import_gripper(root, directory):
+def import_contacts(root, directory):
     step = ET.parse(directory / "mjcf/rs_arm.xml")
-    hulls = ET.parse(directory / "meshes/collision/gripper.xml").getroot()
+    hulls = {}
+    for group in ("arm", "gripper"):
+        parts = ET.parse(directory / f"meshes/collision/{group}.xml")
+        hulls.update((m.get("name"), m) for m in parts.findall("mesh"))
     assets = root.find("asset")
-    for mesh in assets.findall("mesh"):
-        if mesh.get("name").startswith("gripper_"):
-            assets.remove(mesh)
-    assets.extend(hulls.findall("mesh"))
     names = set()
-    for name in ("gripper_end", "gripper_left", "gripper_right"):
+    for name, count in (("link2", 110), ("link5", 25), ("gripper_end", 27),
+                        ("gripper_left", 43), ("gripper_right", 43)):
         key = f".//body[@name='{name}']"
         body = root.find(key)
         for g in body.findall("geom[@contype='1']"):
             body.remove(g)
-        for g in step.findall(key + "/geom[@contype='1']"):
-            # Retain the existing 0.15 mm extra skin over the finger surfaces.
-            if any(token in g.get("name") for token in ("_front_", "_rear_", "_heel_")):
+        parts = step.findall(key + "/geom[@contype='1']")
+        if len(parts) != count:
+            raise ValueError(f"Expected {count} STEP hulls on {name}")
+        for g in parts:
+            mesh = g.get("mesh")
+            if mesh not in hulls or mesh in names or g.get("name") != mesh:
+                raise ValueError(f"Missing or duplicate STEP part on {name}: {mesh}")
+            # Keep the 0.15 mm extra skin on the original gripper surfaces only.
+            if name.startswith("gripper_") and any(token in mesh for token in ("_front_", "_rear_", "_heel_")):
                 g.set("margin", "0.00015")
             body.append(g)
-            names.add(g.get("mesh"))
-    if len(names) != 113 or names != {m.get("name") for m in hulls.findall("mesh")}:
-        raise ValueError("Expected 113 STEP gripper hulls")
+            names.add(mesh)
+    for mesh in assets.findall("mesh"):
+        if mesh.get("name") in names:
+            assets.remove(mesh)
+    assets.extend(mesh for name, mesh in hulls.items() if name in names)
 
 
 def sync(step_dir=None):
@@ -43,7 +51,7 @@ def sync(step_dir=None):
     scene = MODELS / "rs_arm.xml"
     root = ET.parse(scene).getroot()
     if step_dir:
-        import_gripper(root, step_dir)
+        import_contacts(root, step_dir)
     assets = root.find("asset")
     keep = {g.get("mesh") for g in root.iter("geom") if g.get("contype") != "0"}
     for asset in list(assets):

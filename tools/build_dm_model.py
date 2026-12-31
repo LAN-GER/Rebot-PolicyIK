@@ -75,6 +75,13 @@ def build(mesh_dir, *, dynamic=False):
     model = ET.Element("mujoco", model="B601-DM")
     ET.SubElement(model, "compiler", angle="radian")
     ET.SubElement(model, "option", timestep=str(1 / 300), integrator="implicitfast")
+    left = robot.find("joint[@name='finger_left']/limit")
+    right = robot.find("joint[@name='finger_right']/limit")
+    if any(float(left.get(k)) != float(right.get(k)) for k in ("effort", "velocity")):
+        raise ValueError("The coupled DM fingers must have matching force and speed limits")
+    custom = ET.SubElement(model, "custom")
+    ET.SubElement(custom, "numeric", name="finger_force_limit", data=left.get("effort"))
+    ET.SubElement(custom, "numeric", name="finger_speed_limit", data=left.get("velocity"))
     assets = ET.SubElement(model, "asset")
     for material in robot.findall("material"):
         ET.SubElement(assets, "material", name=material.get("name"), rgba=material.find("color").get("rgba"))
@@ -182,8 +189,10 @@ def build(mesh_dir, *, dynamic=False):
                                        solref=".007 1", solimp=".9999 .9999 .001")
             if child == "gripper_pinion":
                 constraint.set("name", "rack_pinion")
+        # Both opposed racks travel 1:1, so their forces add at the driven slide.
+        force = 2 * float(left.get("effort"))
         ET.SubElement(actuators, "position", name="finger_servo", joint="finger_left",
-                      kp="300", kv="0", inheritrange="1", forcerange="-8 8")
+                      kp="300", kv="0", inheritrange="1", forcerange=f"-{force:g} {force:g}")
     ET.SubElement(bodies["end_link"], "site", name="tcp", size=".003", rgba="1 0 0 1")
     ET.indent(model)
     filename = "dm_reach.xml" if dynamic else "dm_arm.xml"

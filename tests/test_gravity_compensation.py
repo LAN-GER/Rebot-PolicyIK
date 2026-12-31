@@ -223,6 +223,63 @@ class HandGuiding(unittest.TestCase):
         finally:
             arm.end(home=False)
 
+    def test_rs_guided_return_shares_probes_only_within_a_step(self):
+        arm = PolicyIK(config_path="rebotarm_rs.yaml", hand_guiding=True)
+        g = arm._geometry
+        g.set_hand_guiding(True)
+        q = np.zeros(6)
+        with patch.object(g.guard, "clear_geometry", wraps=g.guard.clear_geometry) as probe:
+            g.check_step(q, q, q, q)
+            self.assertEqual(probe.call_count, 1)
+            g.check_step(q, q, q, q)
+            self.assertEqual(probe.call_count, 2)
+        with self.assertRaises(MotionRejected):
+            g.check_step(q, q, q, np.array([0., 0., 0., -.2, 0., 0.]))
+        outside = g.command_high + .01
+        with self.assertRaises(MotionRejected):
+            g.check_step(q, outside, q, q)
+        with self.assertRaises(MotionRejected):
+            g.check_step(q, q, outside, q)
+
+    def test_rs_guided_confirmation_checks_every_stamp_without_a_velocity_gate(self):
+        arm = PolicyIK(config_path="rebotarm_rs.yaml", hand_guiding=True)
+        arm._geometry.set_hand_guiding(True)
+        arm._policy.reference = np.zeros(6)
+        arm._previous_q = np.full(6, np.deg2rad(1.))
+        arm._velocity = np.full(6, .051)
+        path = SimpleNamespace(zero_sent_at=10.)
+        arm._axis_stamps = np.linspace(10.01, 10.5, 6)
+        arm._stamp = min(arm._axis_stamps)
+        self.assertTrue(arm._rs_home_confirmed(path))
+        arm._axis_stamps[4] = 10.501
+        self.assertFalse(arm._rs_home_confirmed(path))
+        arm._axis_stamps[4] = arm._stamp = 10.
+        self.assertFalse(arm._rs_home_confirmed(path))
+        arm._axis_stamps[4] = arm._stamp = 10.01
+        arm._previous_q[3] = np.deg2rad(1.001)
+        self.assertFalse(arm._rs_home_confirmed(path))
+
+    @patch("rebot_policyik_sdk.rs_bus.Controller")
+    def test_rs_guided_return_holds_if_direct_home_crosses_obstacle(self, driver):
+        arm = PolicyIK(config_path="rebotarm_rs.yaml", hand_guiding=True, max_home_speed=np.deg2rad(45.))
+        q = np.array([1.80752, 1.64755, .25369, -.20045, 1.26156, -1.47582])
+        motors = [RecordingMotor(value) for value in q]
+        driver.return_value.add_robstride_motor.side_effect = motors
+        arm._bus.channel = f"guide-{uuid4().hex}"
+        try:
+            arm.start()
+            with patch.object(arm._geometry, "can_join_first_edge", side_effect=AssertionError("whole path")), \
+                    self.assertRaisesRegex(HomeHoldingError, "collision"):
+                arm.end()
+            self.assertFalse(arm.homed_and_disabled)
+            self.assertTrue(all(m.enabled and not m.disabled for m in motors))
+            # A blocked step holds the latest pose, without retreating to the
+            # starting angle or sending the blocked reference.
+            with arm._changed:
+                np.testing.assert_allclose([m.reference for m in motors], arm._previous_q, atol=.01)
+        finally:
+            arm.end(home=False)
+
     @patch("rebot_policyik_sdk.rs_bus.Controller")
     def test_guided_session_allows_free_start_fast_motion_and_direct_home(self, driver):
         # DM strict zero violates the 1.5 mm collision margin; hand guiding must still start,

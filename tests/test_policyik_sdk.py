@@ -202,6 +202,11 @@ class PolicyIKTest(TestCase):
         np.testing.assert_array_equal([m.reference for m in self.motors], np.zeros(6))
 
     def test_single_j4_lag_during_motion_does_not_drop_the_drives(self):
+        # At the folded fixture this lag hits Link2. Keep the same lag and
+        # velocity projection in a pose with room for the wrist to turn.
+        self.motors[2].pos = self.motors[2].reference = np.deg2rad(40.)
+        self.ctrl = PolicyIK(config_path="rebotarm_rs.yaml", max_home_speed=np.deg2rad(45.))
+        self.ctrl._bus.channel = f"memory-{uuid4().hex}"
         sample = self.ctrl._bus.feedback
         injected = []
         def lag_once(after=None):
@@ -237,8 +242,8 @@ class PolicyIKTest(TestCase):
         self.assertFalse(self.ctrl.homed_and_disabled)
         self.assertTrue(all(m.disabled for m in self.motors))
 
-    def test_home_accepts_both_two_degree_boundaries(self):
-        for axis, angle in ((0, -2.), (5, 2.)):
+    def test_rs_home_accepts_both_one_degree_boundaries(self):
+        for axis, angle in ((0, -1.), (5, 1.)):
             motor = self.motors[axis]
             motor.pos = np.deg2rad(angle)
             def hold_reading(*args, send=motor.send_mit, m=motor, reading=motor.pos):
@@ -249,11 +254,29 @@ class PolicyIKTest(TestCase):
             self.assertFalse(any(m.disabled for m in self.motors))
         self.assertTrue(self.ctrl.homed_and_disabled)
         self.assertTrue(all(m.disabled and m.reference == 0. for m in self.motors))
-        np.testing.assert_array_equal([self.motors[i].pos for i in (0, 5)], np.deg2rad([-2., 2.]))
+        np.testing.assert_array_equal([self.motors[i].pos for i in (0, 5)], np.deg2rad([-1., 1.]))
+
+    def test_rs_zero_confirmation_needs_a_complete_write_and_new_quiet_feedback(self):
+        arm = self.ctrl
+        path = SimpleNamespace(zero_sent_at=None)
+        arm._policy.reference = arm._previous_q = np.zeros(6)
+        arm._velocity = np.zeros(6)
+        arm._stamp = 10.
+        arm._axis_stamps = np.full(6, 10.01)
+        self.assertFalse(arm._rs_home_confirmed(path))
+        path.zero_sent_at = 10.
+        self.assertFalse(arm._rs_home_confirmed(path))  # oldest sample predates completion
+        arm._stamp = 10.01
+        self.assertTrue(arm._rs_home_confirmed(path))
+        arm._velocity[4] = .051
+        self.assertFalse(arm._rs_home_confirmed(path))
+        arm._velocity.fill(0.)
+        arm._axis_stamps[4] = 10.501
+        self.assertFalse(arm._rs_home_confirmed(path))
 
     def test_stuck_encoder_never_reports_home(self):
         motor = self.motors[5]
-        motor.pos = outside = np.deg2rad(2.001)
+        motor.pos = outside = np.deg2rad(1.001)
         send = motor.send_mit
 
         def stuck(*args):
@@ -265,7 +288,7 @@ class PolicyIKTest(TestCase):
             with self.ctrl:
                 pass
         self.assertFalse(any(m.disabled for m in self.motors))
-        self.assertGreater(motor.pos, np.deg2rad(2.))
+        self.assertGreater(motor.pos, np.deg2rad(1.))
         self.assertFalse(self.ctrl.homed_and_disabled)
         with self.assertRaisesRegex(RuntimeError, "shutting down"):
             self.ctrl.move_to_pose(.30, 0., .25)
@@ -319,6 +342,7 @@ class PolicyIKTest(TestCase):
         self.assertFalse(any(m.enabled or m.in_mode or m.disabled for m in self.motors))
 
     def test_zero_feedback_and_all_mit_position_targets(self):
+        self.motors[3].pos = np.deg2rad(2.)  # Keep Link5 clear while testing negative feedback.
         self.motors[1].pos = np.deg2rad(-.05)
         self.motors[2].pos = np.deg2rad(-.01953)
         commands = [[], []]
@@ -347,6 +371,7 @@ class PolicyIKTest(TestCase):
             self.assertTrue(policy.feedback_violations(q)[i])
 
     def test_j3_confirmed_zero_changes_only_its_feedback_minimum(self):
+        self.motors[3].pos = np.deg2rad(2.)
         arm = PolicyIK(config_path="rebotarm_rs.yaml", j3_zero_tolerance_deg=.10)
         arm._bus.channel = self.ctrl._bus.channel
         default, extended = self.ctrl._policy, arm._policy
@@ -396,6 +421,11 @@ class PolicyIKTest(TestCase):
             arm.start()
         self.assertFalse(any(m.in_mode or m.enabled for m in self.motors))
         motor.pos = np.deg2rad(-.17334)
+        # Inside the feedback limits, but folded into the J2 motor at this wrist angle.
+        with self.assertRaisesRegex(RuntimeError, "link2 ↔ link5"):
+            arm.start()
+        self.assertFalse(any(m.in_mode or m.enabled for m in self.motors))
+        self.motors[3].pos = np.deg2rad(2.)
         motor.send_mit = mock.Mock(wraps=motor.send_mit)
         try:
             arm.start()
@@ -406,6 +436,7 @@ class PolicyIKTest(TestCase):
         self.assertGreaterEqual(min(targets), 0.)
 
     def test_confirmed_j2_j3_zero_lower_bounds_and_commands(self):
+        self.motors[3].pos = np.deg2rad(2.)
         with self.assertRaisesRegex(ValueError, "j2_zero_tolerance_deg"):
             PolicyIK(config_path="rebotarm_rs.yaml", j2_zero_tolerance_deg=.126)
         arm = PolicyIK(config_path="rebotarm_rs.yaml", j2_zero_tolerance_deg=.10, j3_zero_tolerance_deg=.125)
