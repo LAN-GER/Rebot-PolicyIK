@@ -88,6 +88,7 @@ class RefinementStalled(MotionRejected):
 
 class HardwareGeometry:
     def __init__(self, policy):
+        self.arm = policy.config.arm
         self.home = np.deg2rad(policy.config.home_deg)
         self.home_tolerance = np.deg2rad(policy.config.home_tolerance_deg)
         self.model = mujoco.MjModel.from_xml_path(str(policy.config.collision_model))
@@ -122,8 +123,8 @@ class HardwareGeometry:
         self.command_low[:] = self.model_low if enabled else self.ik_low
         self.command_high[:] = self.model_high if enabled else self.ik_high
 
-    def check_hold(self, q, reference, *, initial_contact_pairs=frozenset()):
-        if self.hand_guiding:
+    def check_hold(self, q, reference, *, initial_contact_pairs=frozenset(), parking=False):
+        if self.hand_guiding and not (parking and self.arm == "rs"):
             return frozenset()
         if initial_contact_pairs:
             measured_pairs = self.guard.departure_contacts(q, reference, initial_contact_pairs)
@@ -139,8 +140,8 @@ class HardwareGeometry:
             contact = min(blocked or contacts, key=lambda c: c.dist)
             a, b = (model.body(model.geom_bodyid[i]).name for i in contact.geom)
             kind = "模型间距不足" if contact.dist > 0 else "模型接触或重叠"
-            reason += (f" · {a} ↔ {b} {kind} · gap={1000 * contact.dist:.3f} mm"
-                       f", margin={1000 * contact.includemargin:.3f} mm · J3={np.rad2deg(q[2]):+.3f}°")
+            reason += (f" · {a} ↔ {b} {kind} · gap={1000 * contact.dist:.5f} mm"
+                       f", margin={1000 * self.guard.contact_margin(contact):.3f} mm · J3={np.rad2deg(q[2]):+.3f}°")
         raise RuntimeError(reason)
 
     def check_guided_step(self, measured, previous, target, velocity):
@@ -149,7 +150,9 @@ class HardwareGeometry:
         return
 
     def check_step(self, measured, previous, target, velocity):
-        if self.hand_guiding:
+        # Manual following uses check_guided_step. The subsequent automatic
+        # RS return still needs both the reference and the coast checks.
+        if self.hand_guiding and self.arm != "rs":
             return
         guard = self.guard
         q = np.clip(measured, self.command_low, self.command_high)
@@ -488,6 +491,7 @@ class PlannedMotion:
         self.geometry, self.policy, self.speed = geometry, policy, speed
         self.fine_speed = min(speed, fine_speed)
         self.goal = goal
+        self.zero_sent_at = None
         self.rotation = rotation
         self.progress_error = np.inf
         self.last_progress = None

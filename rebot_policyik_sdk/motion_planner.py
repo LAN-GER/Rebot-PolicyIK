@@ -97,6 +97,18 @@ class JointPlanner:
         collidable = (self.model.geom_contype | self.model.geom_conaffinity) != 0
         self.model.geom_margin[collidable] += GEOM_PADDING
         self._wrist_tangencies = _dm_wrist_tangencies(self.model)
+        # Keep the full search distance on both links. Reducing their geom
+        # margins would also weaken checks against the floor and other links.
+        self._pair_margins = {}
+        try:
+            margin = self.model.numeric("rs_link2_link5_margin").data[0]
+        except KeyError:
+            pass
+        else:
+            if not 0 < margin <= 2 * GEOM_PADDING:
+                raise ValueError("Invalid RS Link2/Link5 collision margin")
+            a, b = self.model.body("link2").id, self.model.body("link5").id
+            self._pair_margins = {(a, b): margin, (b, a): margin}
         self.probe = mujoco.MjData(self.model)
         self.tcp = self.probe.site("tcp")
         self.low, self.high = env.command_low, env.command_high
@@ -113,9 +125,17 @@ class JointPlanner:
         mujoco.mj_collision(self.model, self.probe)
         return self.probe.ncon == 0 or next(self.blocking_contacts(), None) is None
 
+    def contact_margin(self, contact):
+        """Effective minimum clearance for the two bodies, in metres."""
+        bodies = self.model.geom_bodyid
+        pair = (bodies[contact.geom1], bodies[contact.geom2])
+        return self._pair_margins.get(pair, contact.includemargin)
+
     def blocking_contacts(self):
         """Use the same contacts for planning, servo guards and folded departures."""
         for c in self.probe.contact:
+            if self._pair_margins and self.contact_margin(c) <= c.dist < c.includemargin:
+                continue
             # Mesh rounding persists with exact right angles. Earlier DM
             # scenes also encoded pi/2 as 1.5708 (up to ~0.15 um at 40 mm).
             if (c.includemargin == 2 * GEOM_PADDING

@@ -224,6 +224,23 @@ class HandGuiding(unittest.TestCase):
             arm.end(home=False)
 
     @patch("rebot_policyik_sdk.rs_bus.Controller")
+    def test_rs_guided_return_holds_if_direct_home_crosses_obstacle(self, driver):
+        arm = PolicyIK(config_path="rebotarm_rs.yaml", hand_guiding=True)
+        q = np.array([1.80752, 1.64755, .25369, -.20045, 1.26156, -1.47582])
+        motors = [RecordingMotor(value) for value in q]
+        driver.return_value.add_robstride_motor.side_effect = motors
+        arm._bus.channel = f"guide-{uuid4().hex}"
+        try:
+            arm.start()
+            with self.assertRaisesRegex(HomeHoldingError, "direct homing path"):
+                arm.end()
+            self.assertFalse(arm.homed_and_disabled)
+            self.assertTrue(all(m.enabled and not m.disabled for m in motors))
+            np.testing.assert_array_equal([m.reference for m in motors], q)
+        finally:
+            arm.end(home=False)
+
+    @patch("rebot_policyik_sdk.rs_bus.Controller")
     def test_guided_session_allows_free_start_fast_motion_and_direct_home(self, driver):
         # DM strict zero violates the 1.5 mm collision margin; hand guiding must still start,
         # follow fast operator moves without velocity-projection faults, and directly home.

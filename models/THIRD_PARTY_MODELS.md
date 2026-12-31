@@ -1,6 +1,6 @@
 # B601 模型来源 / Model provenance
 
-RS 和 DM 的运动学 URDF 与引用的网格来自 [Seeed-Projects/reBot-DevArm / Rebot_Arm_description](https://github.com/Seeed-Projects/reBot-DevArm/tree/12bd0fb5fc7aeb0eb3539bb0bf3e4b8de6fb0b4e/Rebot_Arm_description)（[CERN-OHL-W-2.0](LICENSE-reBot-DevArm)）。本地改动包括相对网格路径和以下几何、联动修正。六轴硬件控制、关节限位与每个几何体 0.75 mm 的规划裕量不变。
+RS 和 DM 的运动学 URDF 与引用的网格来自 [Seeed-Projects/reBot-DevArm / Rebot_Arm_description](https://github.com/Seeed-Projects/reBot-DevArm/tree/12bd0fb5fc7aeb0eb3539bb0bf3e4b8de6fb0b4e/Rebot_Arm_description)（[CERN-OHL-W-2.0](LICENSE-reBot-DevArm)）。本地改动包括相对网格路径和以下几何、联动修正。关节限位不变。规划时，每个碰撞体增加 0.75 mm 搜索余量，RS 的 Link2 与 Link5 之间单独判定。
 
 The [RS](rs/b601_rs.urdf) and [DM](dm/b601_dm.urdf) kinematics and referenced meshes derive from the pinned Seeed revision with the local changes below. When loading geometry with Pinocchio, pass the URDF directory in `package_dirs`. The arm-specific identified dynamics and learned weights remain tied to their original experiments.
 
@@ -10,13 +10,17 @@ The calibrated RS and DM URDFs under [config/rs_calibration](../config/rs_calibr
 
 ## B601-RS
 
+RS 的 Link2、Link5 碰撞体和夹爪参数取自 [Seeed 6c41810](https://github.com/Seeed-Projects/reBot-DevArm/tree/6c4181072bb7d371caf1bd7dc5b5a7aa642cb342/Rebot_Arm_description/RS)。两条连杆之间的最小规划间隙为 0.5 mm。夹爪单指参数为 32 N 和 0.024 m/s。共用位置伺服的输出上限为 ±64 N，实际输出取决于位置误差。调用方需要按速度参数限制位移指令的变化率。
+
+RS uses the Link2 and Link5 collision parts and gripper limits from Seeed 6c41810. Only the Link2–Link5 pair uses 0.5 mm minimum planning clearance. Each finger is rated at 32 N and 0.024 m/s in the model. The shared position servo limits output to ±64 N. Actual force depends on position error. Callers must rate-limit position targets using the speed metadata.
+
 RS 的 URDF 总质量为 6.5503 kg，每侧手指质量为 55.9 g，行程为 0–50 mm。MuJoCo 使用相同的连杆质量、质心、惯量和关节范围。训练场景保留位置伺服和夹爪联动，SDK 将指部碰撞凸包沿两侧完整行程扫掠。更新 RS 场景后，可从仓库根目录运行 `python tools/sync_rs_scene.py` 重建避碰模型。[训练场景](rs/rs_arm.xml) · [避碰模型](rs/rs_collision.xml)
 
 The MuJoCo scene uses the official link dynamics and joint frames. The project-specific position servos, gripper coupling, contact exclusions, floor and goal marker derive from the [RS Web simulation](https://github.com/LAN-GER/reBot-B601-RS-for-mujoco_sim). The auxiliary slide uses joint armature for numerical inertia. The SDK collision model sweeps the finger parts across their full travel. The bundled PPO retains its training observation scales. Commands use the intersection of the policy range and the physical joint limits.
 
-RS 两侧凸字沿局部滑轴各回退 0.10 mm，闭合时留约 0.047 mm 间隙。可用 `python tools/sync_rs_scene.py --step-dir /path/to/Rebot_Arm_description/RS` 重新导入该版本的 113 个夹爪凸包。仿真用 `joint7_servo` 驱动单指位移（米），两侧滑块同号，齿轮被动跟随。电机反馈角与几何角需要单独标定。
+RS 两侧凸字沿局部滑轴各回退 0.10 mm，闭合时留约 0.047 mm 间隙。可用 `python tools/sync_rs_scene.py --step-dir /path/to/Rebot_Arm_description/RS` 重新导入 Link2 的 110 个、Link5 的 25 个和夹爪的 113 个凸包。仿真用 `joint7_servo` 驱动单指位移（米），两侧滑块同号，齿轮被动跟随。电机反馈角与几何角需要单独标定。
 
-The RS scene retains the arm proxies and uses the upstream STEP gripper hulls. Both wordmarks are recessed by 0.10 mm. The simulated pinion follows the left slide at 118.110641345 rad/m. Its inertia is numerical. Damping is distributed across the transmission. The SDK planner omits the internal gear and sweeps each moving hull. Hardware control remains six-axis.
+The remaining arm links retain their original collision geometry. Both wordmarks are recessed by 0.10 mm. The simulated pinion follows the left slide at 118.110641345 rad/m. Its inertia is numerical. Damping is distributed across the transmission. The SDK planner omits the internal gear and sweeps each moving hull. Hardware control remains six-axis.
 
 ## B601-DM
 

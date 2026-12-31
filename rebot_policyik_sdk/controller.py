@@ -15,7 +15,7 @@ from .hardware_config import DEFAULT_CONFIG, load_config
 from .policy import JOINTS, JointPolicy, six
 import pinocchio as pin
 from .motion import (ContinuousTrajectoryMotion, HardwareGeometry, HOME_REST_SPEED, HOME_SETTLE_TIMEOUT,
-                     HOME_TOLERANCE, JointTrajectorySegment, MotionRejected, PlannedMotion, RefinementStalled,
+                     JointTrajectorySegment, MotionRejected, PlannedMotion, RefinementStalled,
                      WAYPOINT_TOLERANCE, make_ei_shaper, make_zvd_shaper)
 from .motion_planner import rotation_error
 from .rs_bus import DMBus, DriveFeedbackFault, RSBus
@@ -26,6 +26,9 @@ from .servo_io import CONTROL_DT, FIRST_TRIAL_SPEED, DEFAULT_J2_ZERO_DEG, DEFAUL
 PATH_FEEDBACK_DT = .01  # 100 Hz feedback during paths, refinement and homing
 GUIDE_DT = .01  # 100 Hz feedback and gravity update during hand guiding
 GUIDE_HOME_SETTLE = .5  # seconds to hold home after guided minimum-jerk return
+RS_HOME_SPEED = np.deg2rad(45.)
+RS_HOME_TOLERANCE = np.deg2rad(1.)
+RS_ZERO_WAIT = .5  # seconds after the first complete six-axis zero write
 DM_KI = np.array([25., 25., 25., 12., 8., 6.])  # cruise-speed integral for DM MIT
 DM_KI_STATIC = np.array([140., 190., 175., 55., 38., 32.])  # low-speed/arrival integral (~1.4 s tau) to clear 40:1 stiction
 DM_I_LIMIT = np.array([2.0, 1.5, 1.8, .50, .30, .25])
@@ -1269,7 +1272,9 @@ class PolicyIK:
                 self._update_ripple_guard(q, elapsed)
             if self._guide_origin is not None:
                 self._follow_measured(stamp, q)
-            self._geometry.check_hold(q, self._policy.reference)
+            if self._home is not None and self._geometry.hand_guiding and self.hardware_config.arm == "rs":
+                self._check_guided_home_start(q)
+            self._geometry.check_hold(q, self._policy.reference, parking=self._home is not None)
             self._xyz, self._rotation, _ = self._policy.fk(q)
         except Exception as exc:
             self._xyz = None
@@ -1544,6 +1549,13 @@ class PolicyIK:
             else:
                 self._bus.send(self._policy.reference, self._gravity, self._stamp,
                                guide_blend=self._guide_blend)
+            # Timestamp a completed write, never the computation of a target
+            # or a partial motor batch. RS feedback uses the oldest axis stamp.
+            if (self._home is not None and self.hardware_config.arm == "rs"
+                    and self._home.holding_zero and self._home.zero_sent_at is None
+                    and np.array_equal(self._policy.reference, self._geometry.home)):
+                self._home.zero_sent_at = monotonic()
+                self._changed.notify_all()
             if (tracking and self._move_trace is not None and self._goal is not None
                     and isinstance(motion, PlannedMotion)):
                 self._move_trace.record_send(monotonic(), self._policy.reference, self._previous_q,
@@ -1719,7 +1731,18 @@ class PolicyIK:
         if self._fault:
             raise ControlFault(f"PolicyIK control fault: {self._fault}")
 
+    def _rs_home_confirmed(self, path):
+        """Require all six post-write readings, including for a guided return."""
+        tolerance = min(self._geometry.home_tolerance, RS_HOME_TOLERANCE)
+        return (path.zero_sent_at is not None
+                and self._stamp > path.zero_sent_at
+                and np.max(self._axis_stamps) <= path.zero_sent_at + RS_ZERO_WAIT
+                and np.array_equal(self._policy.reference, self._geometry.home)
+                and np.max(np.abs(self._previous_q - self._geometry.home)) <= tolerance
+                and np.max(np.abs(self._velocity)) <= HOME_REST_SPEED)
+
     def _return_home(self):
+        rs = self.hardware_config.arm == "rs"
         with self._changed:
             if self._stop.is_set():
                 raise RuntimeError("Joint homing interrupted")
@@ -1731,12 +1754,19 @@ class PolicyIK:
                 self._guide_origin = None
             guided = self._geometry.hand_guiding
             epoch = self._hold_epoch
-            measured = self._previous_q.copy()
+            start = self._previous_q.copy()
+            if guided and rs:
+                self._check_guided_home_start(start)
+                start = np.clip(start, self._geometry.command_low, self._geometry.command_high)
+                self._geometry.check_hold(self._previous_q, start, parking=True)
+                self._policy.reference = start
         if guided:
-            route = [measured, self._geometry.home]
+            route = [start, self._geometry.home]
+            if rs and not self._geometry.can_join_first_edge(start, route):
+                raise MotionRejected("RS direct homing path violates the collision model")
             spline_knots = None
         else:
-            route, _ = self._geometry.plan(measured, None, 0.)
+            route, _ = self._geometry.plan(start, None, 0.)
             spline_knots = self._geometry.smooth_path(route)
         with self._changed:
             self._check_running()
@@ -1745,23 +1775,31 @@ class PolicyIK:
             if self._hold_epoch != epoch:
                 raise MotionRejected(self._hold_reason or "回零规划期间进入保持")
             self._hold_reason = self._hold_notice = None
-            path = self._install_path(route, self._home_speed, None, spline_knots=spline_knots)
+            speed = min(self._home_speed, RS_HOME_SPEED) if rs else self._home_speed
+            path = self._install_path(route, speed, None, spline_knots=spline_knots)
             self._home = path
             self._changed.notify_all()
 
             def interrupted():
                 return self._home_error is not None or self._stop.is_set() or not self._running
 
-            self._changed.wait_for(lambda: path.holding_zero or interrupted(), timeout=path.timeout)
-            if path.holding_zero:
+            def reached_reference():
+                return path.zero_sent_at is not None if rs else path.holding_zero
+
+            self._changed.wait_for(lambda: reached_reference() or interrupted(), timeout=path.timeout)
+            if rs and path.zero_sent_at is not None:
+                remaining = max(0., path.zero_sent_at + RS_ZERO_WAIT - monotonic())
+                self._changed.wait_for(lambda: self._rs_home_confirmed(path) or interrupted(), timeout=remaining)
+            elif not rs and path.holding_zero:
                 settle_timeout = GUIDE_HOME_SETTLE if guided else HOME_SETTLE_TIMEOUT
                 self._changed.wait_for(lambda: path.done or interrupted(), timeout=settle_timeout)
             if self._home_error is not None:
                 raise self._home_error
             if interrupted():
                 raise RuntimeError("Joint homing interrupted")
-            if not guided:
-                if not path.done:
+            if rs or not guided:
+                confirmed = self._rs_home_confirmed(path) if rs else path.done
+                if not confirmed:
                     stage = "holding zero" if path.holding_zero else f"waypoint {path.index+1}/{len(path.waypoints)}"
                     measured_deg = np.rad2deg(self._previous_q).round(2).tolist()
                     ref_deg = np.rad2deg(self._policy.reference).round(2).tolist()
