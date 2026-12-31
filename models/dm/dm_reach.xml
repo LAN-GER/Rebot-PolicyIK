@@ -1,6 +1,10 @@
 <mujoco model="B601-DM">
   <compiler angle="radian" />
   <option timestep="0.0033333333333333335" integrator="implicitfast" />
+  <custom>
+    <numeric name="finger_force_limit" data="32" />
+    <numeric name="finger_speed_limit" data="0.024" />
+  </custom>
   <asset>
     <material name="gripper_finger_black" rgba="0.066667 0.074510 0.070588 1" />
     <material name="gripper_carriage_grey" rgba="0.239 0.278 0.271 1" />
@@ -371,7 +375,7 @@
     <position name="joint4_servo" joint="joint4" kp="60" kv="4.2" forcerange="-7 7" />
     <position name="joint5_servo" joint="joint5" kp="42" kv="2.2" forcerange="-7 7" />
     <position name="joint6_servo" joint="joint6" kp="52" kv="2.2" forcerange="-7 7" />
-    <position name="finger_servo" joint="finger_left" kp="300" kv="0" inheritrange="1" forcerange="-8 8" />
+    <position name="finger_servo" joint="finger_left" kp="300" kv="0" inheritrange="1" forcerange="-64 64" />
   </actuator>
   <contact>
     <exclude body1="base_link" body2="link1" />

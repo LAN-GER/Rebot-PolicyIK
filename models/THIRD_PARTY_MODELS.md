@@ -24,6 +24,10 @@ The remaining arm links retain their original collision geometry. Both wordmarks
 
 ## B601-DM
 
+DM 的夹爪限值取自 [Seeed 的 DM URDF](https://github.com/Seeed-Projects/reBot-DevArm/blob/a5dc7d8b2c822d90ede0bb0dd4796822a998216d/Rebot_Arm_description/DM/urdf/ReBot_Arm_DM.urdf)。单指为 32 N、0.024 m/s，从动齿轮为 2.83465539228 rad/s。两个 MuJoCo 场景从 URDF 读取单指限值。动态场景的共用位置伺服合计限幅为 ±64 N，实际输出取决于位置误差。调用方需按速度参数限制位置指令的变化率。
+
+The DM URDF follows Seeed's per-finger limits of 32 N and 0.024 m/s and a passive pinion limit of 2.83465539228 rad/s. Both MuJoCo scenes carry the per-finger metadata from the URDF. The dynamic scene caps the shared position servo at ±64 N. Actual force depends on position error. Callers must rate-limit position commands.
+
 新版 DM 的单指仿真行程从 28.5 mm 增至 50 mm，规划包络覆盖完整行程。J1–J6 限位保持不变。规划器和运行时保护只对经几何校验、标称间隙为 1.5 mm 的 `link4` 与 `link6` 相切分片允许最多 0.2 µm 的数值误差。
 
 The DM simulation and planning envelope cover 50 mm of travel per finger, up from 28.5 mm. J1–J6 retain their original limits. The planner and runtime guard accept up to 0.2 µm of rounding error only for geometrically verified `link4` and `link6` hull pairs tangent at the nominal 1.5 mm clearance.

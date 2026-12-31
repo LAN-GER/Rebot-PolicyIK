@@ -15,6 +15,28 @@ RAD_PER_M = 118.110641345
 
 
 class GripperModels(unittest.TestCase):
+    def test_dm_finger_and_pinion_limits(self):
+        folder = MODELS / "dm"
+        robot = ET.parse(folder / "b601_dm.urdf")
+        for side, travel in (("left", [0., .05]), ("right", [-.05, 0.])):
+            limit = robot.find(f"joint[@name='finger_{side}']/limit")
+            self.assertEqual([float(limit.get(k)) for k in ("lower", "upper", "effort", "velocity")],
+                             [*travel, 32., .024])
+        pinion = robot.find("joint[@name='pinion_joint']/limit")
+        self.assertEqual(float(pinion.get("effort")), 0.)
+        self.assertAlmostEqual(float(pinion.get("velocity")), .024 * RAD_PER_M)
+
+        for scene in ("dm_arm.xml", "dm_reach.xml"):
+            m = mj.MjModel.from_xml_path(str(folder / scene))
+            self.assertEqual(m.numeric("finger_force_limit").data[0], 32.)
+            self.assertEqual(m.numeric("finger_speed_limit").data[0], .024)
+            if scene == "dm_reach.xml":
+                servo = m.actuator("finger_servo")
+                np.testing.assert_array_equal(servo.ctrlrange, [0., .05])
+                np.testing.assert_array_equal(servo.forcerange, [-64., 64.])
+            else:
+                self.assertEqual(m.nu, 6)
+
     @unittest.skipUnless(find_spec("gymnasium"), "simulation dependencies")
     def test_reset_sets_pinion_phase_before_the_first_step(self):
         from rebot_policyik.env import GRIPPER_OPENING, ReachEnv
