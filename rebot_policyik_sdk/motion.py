@@ -157,8 +157,17 @@ class HardwareGeometry:
         guard = self.guard
         q = np.clip(measured, self.command_low, self.command_high)
         coast = np.clip(q + CONTROL_DT * velocity, self.command_low, self.command_high)
-        if not (guard.measured_edge_valid(measured, target) and guard.edge_valid(previous, target)
-                and guard.measured_edge_valid(measured, coast) and guard.edge_valid(coast, target)):
+        if self.hand_guiding:
+            # These four sweeps share endpoints. Reuse only exact matches
+            # within this RS return step, never across feedback packets.
+            checked = set()
+            edges = ((measured, target), (previous, target), (measured, coast), (coast, target))
+            clear = (all(guard.in_bounds(p) for p in (previous, target, coast))
+                     and all(guard.collision_free_edge(a, b, checked=checked) for a, b in edges))
+        else:
+            clear = (guard.measured_edge_valid(measured, target) and guard.edge_valid(previous, target)
+                     and guard.measured_edge_valid(measured, coast) and guard.edge_valid(coast, target))
+        if not clear:
             raise MotionRejected("Next reference or one-tick velocity projection failed collision/limit checks")
 
     def can_join_first_edge(self, reference, path):

@@ -1739,7 +1739,7 @@ class PolicyIK:
                 and np.max(self._axis_stamps) <= path.zero_sent_at + RS_ZERO_WAIT
                 and np.array_equal(self._policy.reference, self._geometry.home)
                 and np.max(np.abs(self._previous_q - self._geometry.home)) <= tolerance
-                and np.max(np.abs(self._velocity)) <= HOME_REST_SPEED)
+                and (self._geometry.hand_guiding or np.max(np.abs(self._velocity)) <= HOME_REST_SPEED))
 
     def _return_home(self):
         rs = self.hardware_config.arm == "rs"
@@ -1761,9 +1761,9 @@ class PolicyIK:
                 self._geometry.check_hold(self._previous_q, start, parking=True)
                 self._policy.reference = start
         if guided:
+            # RS hand guiding uses the direct quintic. stream_path checks the
+            # measured edge, next command and coast before each reference change.
             route = [start, self._geometry.home]
-            if rs and not self._geometry.can_join_first_edge(start, route):
-                raise MotionRejected("RS direct homing path violates the collision model")
             spline_knots = None
         else:
             route, _ = self._geometry.plan(start, None, 0.)
@@ -1806,9 +1806,15 @@ class PolicyIK:
                     raise RuntimeError(f"Joint homing timed out ({stage}). "
                                        f"Reference J1–J6 (deg): {ref_deg}. Measured: {measured_deg}")
                 self._require_feedback()
-                if (not np.array_equal(self._policy.reference, self._geometry.home)
-                        or np.max(np.abs(self._previous_q - self._geometry.home)) > self._geometry.home_tolerance
-                        or np.max(np.abs(self._velocity)) > HOME_REST_SPEED):
+                # Use the same confirmation rule after the freshness check.
+                # The ordinary pose controller retains its rest-speed condition.
+                if rs:
+                    still_home = self._rs_home_confirmed(path)
+                else:
+                    still_home = (np.array_equal(self._policy.reference, self._geometry.home)
+                                  and np.max(np.abs(self._previous_q - self._geometry.home)) <= self._geometry.home_tolerance
+                                  and np.max(np.abs(self._velocity)) <= HOME_REST_SPEED)
+                if not still_home:
                     raise RuntimeError("Home no longer confirmed by the latest encoder sample")
             else:
                 if not path.holding_zero:

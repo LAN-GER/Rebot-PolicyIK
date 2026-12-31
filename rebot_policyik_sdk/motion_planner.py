@@ -159,11 +159,17 @@ class JointPlanner:
         """Check the sweep from feedback (already validated) to a legal command."""
         return self.in_bounds(end) and self.collision_free_edge(start, end)
 
-    def collision_free_edge(self, start, end):
+    def collision_free_edge(self, start, end, *, checked=None):
         for q in edge_samples(start, end):
+            if checked is not None:
+                key = q.tobytes()
+                if key in checked:
+                    continue
             self.probe.qpos[self.env.q_idx] = q
             if not self.clear_geometry():
                 return False
+            if checked is not None:
+                checked.add(key)
         return True
 
     def departure_contacts(self, start, end, allowed_pairs):

@@ -216,7 +216,7 @@ DM uses **MIT mode** uniformly for six-axis IK, holding, hand guiding, and homin
 
 The DM profile accepts zero-position readings up to +2° for J2 and +3° for J3. Both joints have a 0° position command ceiling. On exit from pose control, DM targets `home_deg: [0, -1, -1, 0, 0, 0]` with a per-joint settling tolerance of `home_tolerance_deg: 5.0`, in degrees.
 
-**RS parking** targets six zeros. Once all six zero commands have been sent, the controller waits up to 0.5 s for fresh feedback from every joint. Each axis must be within 1° of zero and at or below 0.05 rad/s. A tighter configured tolerance takes precedence. If confirmation fails, the controller maintains a verified hold when possible and awaits operator input.
+**RS parking** targets six zeros. Once all six zero commands have been sent, the controller waits up to 0.5 s for fresh feedback from every joint. Each axis must be within 1° of zero. A tighter configured tolerance takes precedence. Pose control also requires all axes to be at or below 0.05 rad/s. Example 9 confirms guided returns using fresh positions alone. If confirmation fails, the controller maintains a verified hold when possible and awaits operator input.
 
 At six zeros the modeled RS Link2–Link5 gap is about 0.793 mm. Only this pair uses a minimum clearance of 0.5 mm. All other checked pairs retain their previous margins. Small wrist rotations or zero offsets can still trip the guard even within the encoder feedback limits.
 
@@ -241,7 +241,7 @@ Example 9 starts a separate MIT session for either arm and computes the joint gr
 
 Enter `tau` to show the six model feedforward torques in N·m, `hold` to hold the current posture, or `guide` to resume hand guiding. With the arm still and the return path clear, enter `q` to return to park at a per-joint reference speed cap of 45°/s. Hand guiding uses the compliance gains under `gravity_compensation`, and holding restores the profile's per-joint MIT gains.
 
-Hand guiding and stationary hold use the measured joint angles directly. Example 9 follows a direct quintic return from the measured pose to the configured parking pose. RS checks this path first and rejects a blocked return without taking a detour. Supervise the return and check clearance along the path.
+Hand guiding and stationary hold use the measured joint angles directly. Example 9 follows a direct quintic return from the measured pose to the configured parking pose. RS checks each new reference and the projected coasting motion during the return. A blocked step pauses the return and requests a hold without taking a detour. Supervise the return and check clearance along the path.
 
 If a software error occurs during guiding or homing, the controller holds the current posture when all six readings remain valid and a safe hold command can be sent. The terminal displays the reason. Enter `guide` to resume paused guiding or `q` to retry paused homing. If feedback expires, a drive faults, or the controller cannot safely sustain the hold, it requests drive disable.
 
