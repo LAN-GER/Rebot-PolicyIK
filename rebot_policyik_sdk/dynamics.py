@@ -47,7 +47,13 @@ def _load_fused(model, ext):
         return values
 
     idx = vector("static_idx_g", 10, int)
-    if sorted(idx) != [5, 6, 9, 10, 13, 14, 17, 18, 21, 22]:
+    frame = ext.get("static_frame")
+    if frame not in (None, "step"):
+        raise ValueError("Unexpected RS static frame")
+    # Exact quarter turns in the STEP wrist make columns 19/14 and 23/17
+    # equivalent. Compare labels only, keeping each fitted weight with its pivot.
+    equivalent = {19: 14, 23: 17} if frame == "step" else {}
+    if sorted(equivalent.get(i, i) for i in idx) != [5, 6, 9, 10, 13, 14, 17, 18, 21, 22]:
         raise ValueError("Unexpected RS gravity columns")
     weights = vector("static_pi_g", 10)
     bias = vector("static_offset", 6)

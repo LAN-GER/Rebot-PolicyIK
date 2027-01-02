@@ -12,7 +12,7 @@ friction_scale: [0.70, 0.60, 0.95, 0.90, 0.80, 0.60]
 # 外环积分比例 (0.0~2.0)；0.0 可关闭外环积分，低速建议 0.0~0.3 / Outer integral scale (0.0–2.0).
 ki_scale: 0.2
 # 分轴谐波齿槽前馈比例 (0.0~1.0，支持单值或 6 轴数组)；消除 J1/J3 齿槽过补 / Per-axis harmonic ripple FF scale.
-ripple_scale: [[0.75, 0.60], 0.70, 0.75, [1.00, 0.65], [1.00, 0.30], [0.60, 0.95]]
+ripple_scale: [[0.75, 0.60], 0.70, 0.75, [1.00, 0.65], 1.00, [0.60, 0.95]]
 ripple_lead_s: [0.0040, 0.0020, 0.0050, 0.0040, 0.0045, 0.0045]
 # 手动拖动 / Hand guiding (example 9)
 gravity_compensation: {kp: 15.0, kd: 0.1, transition_s: 0.5, tau_scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]}

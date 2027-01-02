@@ -42,6 +42,29 @@ class PackagedCollisionModel(unittest.TestCase):
             model.jointPlacements[1].translation[0] += 1e-4
             self.assertIsNone(legacy_rs_reference(model))
 
+    def test_bundled_rs_calibration_matches_arm_frames_and_limits(self):
+        import pinocchio as pin
+        from rebot_policyik_sdk.hardware_config import load_config
+        from rebot_policyik_sdk.kinematics import arm_model
+        from rebot_policyik_sdk.rs_tracking import load_urdf_ripple
+
+        config = load_config("rebotarm_rs.yaml")
+        kin = arm_model(config.urdf)
+        fit = pin.buildModelFromUrdf(str(config.gravity_urdf))
+        self.assertEqual(list(fit.names)[1:], list(kin.names)[1:7])
+        np.testing.assert_array_equal(fit.lowerPositionLimit, kin.lowerPositionLimit[:6])
+        np.testing.assert_array_equal(fit.upperPositionLimit, kin.upperPositionLimit[:6])
+        for i in range(1, 7):
+            np.testing.assert_allclose(fit.jointPlacements[i].homogeneous,
+                                       kin.jointPlacements[i].homogeneous, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(fit.frames[fit.getFrameId("end_link")].placement.homogeneous,
+                                   kin.frames[kin.getFrameId(config.frame)].placement.homogeneous,
+                                   atol=1e-12, rtol=0)
+        ripple = load_urdf_ripple(config.gravity_urdf)
+        for i, scale in enumerate(config.ripple_scale):
+            if isinstance(scale, tuple):
+                self.assertEqual(len(scale), len(ripple.joint_harmonics(i)), f"RS J{i + 1}")
+
     def test_links_and_full_finger_travel(self):
         import mujoco
         import rebot_policyik_sdk
