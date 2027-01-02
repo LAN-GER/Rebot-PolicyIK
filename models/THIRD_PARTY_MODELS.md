@@ -10,6 +10,10 @@ The calibrated RS and DM URDFs under [config/rs_calibration](../config/rs_calibr
 
 ## B601-RS
 
+随包 RS 标定模型的关节坐标、限位、固定末端和 link1 网格偏移已与 [Hopcan 固定夹爪模型](https://github.com/hopcan/Parameter-Identification/blob/b7fda9b10dbfb496b41e1b132d32cc1034b23375/Dynamic-Parameter-Identification/reBot-B601-RS_fixend/urdf/ReBot_Arm_RS_sim.urdf) 对齐。保留了原实验的惯量、摩擦和齿槽系数，未重新采集或拟合。坐标更新会略微改变动力学前馈。真机使用时，请使用同一台机械臂的辨识与标定结果。
+
+The bundled RS calibration uses the joint frames, limits, fixed TCP and link1 mesh offsets from the [Hopcan fixed-gripper model](https://github.com/hopcan/Parameter-Identification/blob/b7fda9b10dbfb496b41e1b132d32cc1034b23375/Dynamic-Parameter-Identification/reBot-B601-RS_fixend/urdf/ReBot_Arm_RS_sim.urdf). It retains the original identified inertias, friction and cogging coefficients without refitting. The frame correction slightly changes feedforward torque. Use matching identification and calibration data from your own arm for hardware operation.
+
 RS 的 Link2、Link5 碰撞体和夹爪参数取自 [Seeed 6c41810](https://github.com/Seeed-Projects/reBot-DevArm/tree/6c4181072bb7d371caf1bd7dc5b5a7aa642cb342/Rebot_Arm_description/RS)。两条连杆之间的最小规划间隙为 0.5 mm。夹爪单指参数为 32 N 和 0.024 m/s。共用位置伺服的输出上限为 ±64 N，实际输出取决于位置误差。调用方需要按速度参数限制位移指令的变化率。
 
 RS uses the Link2 and Link5 collision parts and gripper limits from Seeed 6c41810. Only the Link2–Link5 pair uses 0.5 mm minimum planning clearance. Each finger is rated at 32 N and 0.024 m/s in the model. The shared position servo limits output to ±64 N. Actual force depends on position error. Callers must rate-limit position targets using the speed metadata.

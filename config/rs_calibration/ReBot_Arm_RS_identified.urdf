@@ -45,14 +45,14 @@
       <inertia ixx="0.00072241" ixy="-0.00000000" ixz="-0.00000000" iyy="0.00072241" iyz="-0.00000000" izz="0.00020000" />
     </inertial>
     <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="-0.00034283 -0.00098683 0" rpy="0 0 0" />
       <geometry>
         <mesh filename="../meshes_rs/link1.STL" />
       </geometry>
       <material name="rs_anodized_silver" />
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="-0.00034283 -0.00098683 0" rpy="0 0 0" />
       <geometry>
         <mesh filename="../meshes_rs/link1.STL" />
       </geometry>
@@ -305,7 +305,7 @@
     </collision>
   </link>
   <joint name="joint1" type="revolute">
-    <origin xyz="-0.00034283 -0.00098683 0.075" rpy="0 0 0" />
+    <origin xyz="0 0 0.075" rpy="0 0 0" />
     <parent link="base_link" />
     <child link="link1" />
     <axis xyz="0 0 -1" />
@@ -317,7 +317,7 @@
     </torque_ripple>
   </joint>
   <joint name="joint2" type="revolute">
-    <origin xyz="0.020343 0.027237 0.07" rpy="-1.5708 0 0" />
+    <origin xyz="0.02 0.02625 0.07" rpy="-1.5707963267948966 0 0" />
     <parent link="link1" />
     <child link="link2" />
     <axis xyz="0 0 1" />
@@ -339,11 +339,11 @@
     </torque_ripple>
   </joint>
   <joint name="joint4" type="revolute">
-    <origin xyz="0.228 -0.072746 0.0045" rpy="0 0 0" />
+    <origin xyz="0.228 -0.0727461339178548 0.0045" rpy="0 0 0" />
     <parent link="link3" />
     <child link="link4" />
     <axis xyz="0 0 -1" />
-    <limit lower="-1.8" upper="1.57" effort="14" velocity="40" />
+    <limit lower="-1.57" upper="1.57" effort="14" velocity="40" />
     <dynamics damping="0.000000" friction="0.141079" />
     <torque_ripple offset_nm="0.0">
       <harmonic order="140" cos_nm="0.006001" sin_nm="-0.100544" />
@@ -351,7 +351,7 @@
     </torque_ripple>
   </joint>
   <joint name="joint5" type="revolute">
-    <origin xyz="0.087 -0.048 -0.03075" rpy="-1.5708 0 0" />
+    <origin xyz="0.087 -0.048 -0.03075" rpy="-1.5707963267948966 0 0" />
     <parent link="link4" />
     <child link="link5" />
     <axis xyz="0 0 -1" />
@@ -362,11 +362,11 @@
     </torque_ripple>
   </joint>
   <joint name="joint6" type="revolute">
-    <origin xyz="0.0365 0 0.048" rpy="0 1.5708 0" />
+    <origin xyz="0.0365 0 0.048" rpy="0 1.5707963267948966 0" />
     <parent link="link5" />
     <child link="link6" />
     <axis xyz="0 0 -1" />
-    <limit lower="-1.57" upper="1.57" effort="14" velocity="40" />
+    <limit lower="-3.14" upper="3.14" effort="14" velocity="40" />
     <dynamics damping="0.000000" friction="0.162245" />
     <torque_ripple offset_nm="0.0">
       <harmonic order="140" cos_nm="-0.189888" sin_nm="0.048062" />
@@ -374,7 +374,7 @@
     </torque_ripple>
   </joint>
   <joint name="end_joint" type="fixed">
-    <origin xyz="0 0 0.16621" rpy="3.1416 -1.5708 0" />
+    <origin xyz="0 0 0.16621" rpy="3.141592653589793 -1.5707963267948966 0" />
     <parent link="link6" />
     <child link="end_link" />
     <axis xyz="0 0 0" />
