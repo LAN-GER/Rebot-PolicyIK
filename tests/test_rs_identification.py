@@ -7,14 +7,12 @@ from tempfile import TemporaryDirectory
 import unittest
 import xml.etree.ElementTree as ET
 
-import mujoco
 import numpy as np
 import pinocchio as pin
 
 from rs_fixture import BIAS, WEIGHTS, fitted_model, synthetic_profile
 
-from rebot_policyik.sdk_shadow_plant import Plant
-from rebot_policyik_sdk.dynamics import CalibratedDynamics
+from rebot_policyik_sdk.dynamics import CalibratedDynamics, identification_digest
 from rebot_policyik_sdk.hardware_config import load_config
 from rebot_policyik_sdk.mit_autotune import estimate_initial_mit
 from rebot_policyik_sdk.rs_tracking import load_urdf_ripple
@@ -64,6 +62,41 @@ class RSIdentification(unittest.TestCase):
                                        atol=1e-10, rtol=0)
         self.assertTrue(all(j.armature == 0 for j in estimate_initial_mit(self.cfg).joints))
 
+    def _set_gravity_columns(self, columns, frame="step"):
+        tree = ET.parse(self.path)
+        ext = tree.find("rebot_identification")
+        if frame is None:
+            ext.attrib.pop("static_frame", None)
+        else:
+            ext.set("static_frame", frame)
+        ext.find("static_idx_g").text = " ".join(map(str, columns))
+        ext.set("sha256", identification_digest(tree.getroot(), ext))
+        tree.write(self.path, encoding="utf-8")
+
+    def test_step_gravity_keeps_exported_column_and_weight_order(self):
+        q = np.deg2rad([12., 45., 65., -20., 15., 30.])
+        zero = np.zeros(6)
+        model = fitted_model(self.path)
+        reg = pin.computeJointTorqueRegressor(model, model.createData(), q, zero, zero).copy()
+        # Use Hopcan's non-sorted pivot order and the corresponding Pinocchio columns.
+        expected = reg[:, [51, 31, 52, 21, 12, 41, 22, 32, 42, 11]] @ WEIGHTS + BIAS
+        for a, pin_a in ((14, 32), (19, 43)):
+            for b, pin_b in ((17, 41), (23, 53)):
+                with self.subTest(pivots=(a, b)):
+                    self._set_gravity_columns([21, 13, 22, 9, 6, b, 10, a, 18, 5])
+                    dyn = CalibratedDynamics(self.path)
+                    np.testing.assert_array_equal(dyn.static_fit[0],
+                                                  [51, 31, 52, 21, 12, pin_b, 22, pin_a, 42, 11])
+                    np.testing.assert_allclose(dyn.gravity(q), expected, atol=1e-12, rtol=0)
+
+    def test_invalid_gravity_columns_are_rejected_even_with_valid_checksum(self):
+        for a, b, frame in ((14, 14, "step"), (14, 19, "step"), (17, 23, "step"),
+                            (14, 24, "step"), (19, 23, None), (14, 17, "unknown")):
+            with self.subTest(pivots=(a, b), frame=frame):
+                self._set_gravity_columns([5, 6, 9, 10, 13, a, b, 18, 21, 22], frame)
+                with self.assertRaisesRegex(ValueError, "Unexpected RS"):
+                    CalibratedDynamics(self.path)
+
     def test_ripple_write_preserves_fit_and_detects_later_corruption(self):
         example = Path(__file__).resolve().parents[1] / "examples/13_ripple_calibrate.py"
         write = runpy.run_path(str(example))["_write_ripple_urdf"]
@@ -83,6 +116,9 @@ class RSIdentification(unittest.TestCase):
                 CalibratedDynamics(path)
 
     def test_shadow_uses_fitted_gravity_without_canceling_motion_or_payload(self):
+        import mujoco
+        from rebot_policyik.sdk_shadow_plant import Plant
+
         q0 = np.zeros(6)
         empty = Plant(q0, q0, self.cfg.rate, self.cfg)
         loaded = Plant(q0, q0, self.cfg.rate, self.cfg, payload_kg=.1)
